@@ -1282,6 +1282,11 @@ impl ModelClient {
             });
         }
         let is_openai = self.state.provider.info().is_openai();
+        // hcodex: providers without Responses extensions get agent messages as
+        // plain user messages (see `render_agent_messages_as_plain_text`).
+        if !self.state.provider.info().supports_responses_extensions() {
+            crate::client_common::render_agent_messages_as_plain_text(&mut input);
+        }
         let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
         let mut prefix = Vec::new();
         let tools = if model_info.use_responses_lite {
