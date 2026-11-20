@@ -1524,6 +1524,13 @@ impl App {
         } else if turn_stopped {
             self.agents_mut().mark_stopped(thread_id);
         }
+        // hcodex: keep the live sub-agents block under the status row current.
+        if notification
+            .as_ref()
+            .is_none_or(Self::notification_affects_agents_live_block)
+        {
+            self.refresh_agents_live_block();
+        }
 
         // Apply metadata in receive order so a queued title cannot overwrite a later edit.
         if let Some(ServerNotification::ThreadNameUpdated(update)) = &notification

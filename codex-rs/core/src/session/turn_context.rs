@@ -980,9 +980,10 @@ impl TurnContext {
         config.model_reasoning_effort = reasoning_effort.clone();
 
         let available_models = models_manager
-            .list_models(
+            .list_models_with_config(
                 RefreshStrategy::OnlineIfUncached,
                 config.http_client_factory(),
+                &config.to_models_manager_config(),
             )
             .await;
         let model_info = Arc::new(model_info);
@@ -1231,7 +1232,9 @@ impl Session {
                 session_configuration.app_server_client_version.clone(),
             );
         let session_source = session_configuration.session_source.clone();
-        let available_models = models_manager.try_list_models().unwrap_or_default();
+        let available_models = models_manager
+            .try_list_models_with_config(&per_turn_config.to_models_manager_config())
+            .unwrap_or_default();
 
         let mut per_turn_config = per_turn_config;
         if let Some(budget) = super::token_budget::model_defaults(&per_turn_config, model_info) {

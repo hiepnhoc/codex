@@ -163,7 +163,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                         Some("policy_capacity_unavailable") => {
                             return CodexErr::new(CodexErrorDetails::PolicyCapacityUnavailable);
                         }
-                        Some("server_is_overloaded") => return CodexErr::ServerOverloaded,
+                        Some("server_is_overloaded") => {
+                            return CodexErr::ServerOverloaded.with_http_response_origin();
+                        }
                         Some("slow_down") => {
                             return CodexErr::new(CodexErrorDetails::RateLimitExceeded(
                                 error
@@ -171,7 +173,8 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                                     .and_then(Value::as_str)
                                     .unwrap_or_default()
                                     .to_owned(),
-                            ));
+                            ))
+                            .with_http_response_origin();
                         }
                         _ => {}
                     }
@@ -281,7 +284,8 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                                     rate_limits,
                                     promo_message: headers.as_ref().and_then(parse_promo_message),
                                     rate_limit_reached_type,
-                                });
+                                })
+                                .with_http_response_origin();
                             }
                         } else if error_type == Some("usage_not_included") {
                             return CodexErr::UsageNotIncluded;
@@ -310,6 +314,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                             .map(str::to_owned),
                     })
                     .with_subreason(subreason)
+                    .with_http_response_origin()
                 } else {
                     let mut response = UnexpectedResponseError {
                         status,

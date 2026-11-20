@@ -116,6 +116,8 @@ use codex_model_provider_info::OLLAMA_CHAT_PROVIDER_REMOVED_ERROR;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
 use codex_model_provider_info::merge_configured_model_providers;
+use codex_models_manager::MODEL_OVERRIDES_FILE;
+use codex_models_manager::ModelOverrides;
 use codex_models_manager::ModelsManagerConfig;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::MemoryVersion;
@@ -979,6 +981,12 @@ pub struct Config {
     /// Whether to color status line items with colors from the active syntax theme.
     pub tui_status_line_use_colors: bool,
 
+    /// hcodex: providers merged into the `/model` picker (`[tui] model_picker_providers`).
+    pub tui_model_picker_providers: Option<Vec<String>>,
+
+    /// hcodex: per-provider glob filters for the merged `/model` picker.
+    pub tui_model_picker_models: Option<HashMap<String, Vec<String>>>,
+
     /// Ordered list of terminal title item identifiers for the TUI.
     ///
     /// When unset, the TUI defaults to: `activity` and `project`.
@@ -1189,6 +1197,9 @@ pub struct Config {
     /// Optional full model catalog loaded from `model_catalog_json`.
     /// When set, this replaces the bundled catalog for the current process.
     pub model_catalog: Option<ModelsResponse>,
+
+    /// Per-provider and per-model metadata loaded from `model_overrides.toml`.
+    pub model_overrides: ModelOverrides,
 
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
     pub model_verbosity: Option<Verbosity>,
@@ -2048,6 +2059,8 @@ impl Config {
             }),
             personality: self.personality,
             model_catalog: self.model_catalog.clone(),
+            model_provider_id: Some(self.model_provider_id.clone()),
+            model_overrides: self.model_overrides.clone(),
         }
     }
 
@@ -2131,6 +2144,7 @@ impl Config {
                 && codex_runtime_agent_instance::is_openai_api_url(&self.chatgpt_base_url))
             .then_some(self.runtime_auth_mode),
         )
+        .with_marketplace_auto_upgrade(self.features.enabled(Feature::PluginMarketplaceAutoUpgrade))
     }
 
     /// Applies managed MCP requirements to servers supplied by one plugin.
@@ -4446,7 +4460,8 @@ impl Config {
         let mut model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
             .or(model_provider)
             .or(cfg.model_provider)
-            .unwrap_or_else(|| OPENAI_PROVIDER_ID.to_owned());
+            // hcodex: the harness default is the local proxy, not OpenAI.
+            .unwrap_or_else(|| codex_model_provider_info::LOCAL_PROXY_PROVIDER_ID.to_owned());
         // A saved selection can name a provider defined only by the required server.
         // Use the local default to fetch policy. Sessions require the applied bundle
         // and resolve the original selection again against its providers.
@@ -4609,7 +4624,11 @@ impl Config {
 
         let forced_login_method = cfg.forced_login_method;
 
-        let model = model.or(cfg.model);
+        let model = model.or(cfg.model).or_else(|| {
+            // hcodex harness: sensible default for the built-in local proxy.
+            (model_provider_id == codex_model_provider_info::LOCAL_PROXY_PROVIDER_ID)
+                .then(|| codex_model_provider_info::LOCAL_PROXY_DEFAULT_MODEL.to_string())
+        });
         let notices = cfg.notice.unwrap_or_default();
         let service_tier = match service_tier_override {
             Some(Some(service_tier)) => Some(service_tier),
@@ -4759,6 +4778,8 @@ impl Config {
 
         let check_for_update_on_startup = cfg.check_for_update_on_startup.unwrap_or(true);
         let model_catalog = load_model_catalog(cfg.model_catalog_json.clone())?;
+        let model_overrides =
+            ModelOverrides::load_optional(&codex_home.join(MODEL_OVERRIDES_FILE))?;
 
         let log_dir = cfg
             .log_dir
@@ -5182,6 +5203,7 @@ impl Config {
             plan_mode_reasoning_effort: cfg.plan_mode_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
             model_catalog,
+            model_overrides,
             model_verbosity: cfg.model_verbosity,
             chatgpt_base_url_is_explicit,
             chatgpt_base_url: cfg
@@ -5323,6 +5345,14 @@ impl Config {
                 .as_ref()
                 .map(|t| t.status_line_use_colors)
                 .unwrap_or(true),
+            tui_model_picker_providers: cfg
+                .tui
+                .as_ref()
+                .and_then(|t| t.model_picker_providers.clone()),
+            tui_model_picker_models: cfg
+                .tui
+                .as_ref()
+                .and_then(|t| t.model_picker_models.clone()),
             tui_terminal_title: cfg.tui.as_ref().and_then(|t| t.terminal_title.clone()),
             tui_theme: cfg.tui.as_ref().and_then(|t| t.theme.clone()),
             tui_pet: cfg.tui.as_ref().and_then(|t| t.pet.clone()),
@@ -5853,3 +5883,7 @@ mod provider_and_auth_tests;
 #[cfg(test)]
 #[path = "runtime_settings_tests.rs"]
 mod runtime_settings_tests;
+
+#[cfg(test)]
+#[path = "config_hcodex_tests.rs"]
+mod hcodex_tests;

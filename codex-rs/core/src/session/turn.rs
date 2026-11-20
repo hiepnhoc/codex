@@ -2401,6 +2401,13 @@ async fn run_sampling_request(
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(err);
                 }
+                // hcodex: on a third-party provider a usage limit is a 429 that clears; it is
+                // retried below instead of ending the turn.
+                CodexErrorDetails::UsageLimitReached(_)
+                    if !turn_context.provider.info().requires_openai_auth =>
+                {
+                    err
+                }
                 CodexErrorDetails::UsageLimitReached(UsageLimitReachedError {
                     rate_limits,
                     ..

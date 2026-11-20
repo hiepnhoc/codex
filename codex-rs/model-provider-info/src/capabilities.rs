@@ -23,6 +23,15 @@ pub struct ModelProviderCapabilities {
     #[serde(skip)]
     #[schemars(skip)]
     pub tool_search_fallback: bool,
+    /// hcodex: whether the provider understands the OpenAI-only parts of the
+    /// Responses API (`namespace` tool specs, `agent_message` input items).
+    /// Proxies that translate to other vendors drop them, so non-OpenAI
+    /// providers default to flat function tools and plain-text agent messages;
+    /// set `true` for a provider that speaks the full dialect.
+    pub responses_extensions: Option<bool>,
+    /// hcodex: whether this provider's models are listed in the merged `/model`
+    /// picker (default true). Set `false` to keep a provider out of the list.
+    pub list_models: Option<bool>,
 }
 
 /// Remote context-compaction protocols supported by a model provider.
