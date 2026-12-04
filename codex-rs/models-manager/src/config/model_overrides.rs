@@ -226,7 +226,7 @@ impl ModelMetadataOverride {
             let messages = model
                 .model_messages
                 .get_or_insert_with(empty_model_messages);
-            messages.instructions_template = Some(instructions);
+            messages.instructions_template = Some(instructions.into());
         }
     }
 }

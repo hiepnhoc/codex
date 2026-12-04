@@ -26,7 +26,7 @@ async fn proxy_provider_normalizes_static_model_catalog_instructions() {
         .as_mut()
         .expect("fallback model messages")
         .instructions_template =
-        Some("You are Codex, a coding agent based on GPT-5.\n\nKeep proxy guidance.".to_string());
+        Some("You are Codex, a coding agent based on GPT-5.\n\nKeep proxy guidance.".into());
 
     let manager = provider.models_manager_without_cache(Some(ModelsResponse {
         models: vec![model],
