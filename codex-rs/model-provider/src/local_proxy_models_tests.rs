@@ -8,7 +8,7 @@ fn model_with_instructions(slug: &str, instructions: &str) -> ModelInfo {
         .model_messages
         .as_mut()
         .expect("fallback model messages")
-        .instructions_template = Some(instructions.to_string());
+        .instructions_template = Some(instructions.into());
     model
 }
 

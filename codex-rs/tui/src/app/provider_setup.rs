@@ -234,7 +234,7 @@ impl App {
             .await;
             return;
         };
-        if self.pending_server_profiles.contains_key(&thread_id) {
+        if self.threads.pending_server_profiles.contains_key(&thread_id) {
             self.chat_widget.add_error_message(
                 "Wait for permissions to update before switching provider.".into(),
             );
@@ -377,11 +377,14 @@ impl App {
                     first = presets.first().map(|p| p.model.as_str()),
                     "hcodex: model catalog reloaded for provider switch"
                 );
-                let modes = self.model_catalog.collaboration_modes.clone();
-                self.model_catalog = std::sync::Arc::new(
-                    crate::model_catalog::ModelCatalog::new(presets)
-                        .with_collaboration_modes(modes),
-                );
+                // Upstream keys the catalog by provider and ties it to a backend; keep
+                // both and only swap the list. An unscoped catalog stays unscoped.
+                let mut catalog = (*self.model_catalog).clone();
+                if catalog.provider().is_some() {
+                    catalog.select_provider(provider_id.to_string());
+                }
+                catalog.set_models(presets);
+                self.model_catalog = std::sync::Arc::new(catalog);
                 return;
             }
             Ok(Ok(_)) => "returned no models".to_string(),

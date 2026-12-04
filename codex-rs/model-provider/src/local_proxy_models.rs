@@ -344,7 +344,12 @@ fn normalize_proxy_model_instructions(mut info: ModelInfo) -> ModelInfo {
         return info;
     }
 
-    instructions.replace_range(..opening_end, HCODEX_INSTRUCTIONS_OPENING);
+    // `instructions_template` is an interned string upstream; build the new text and swap it in.
+    let rewritten = format!(
+        "{HCODEX_INSTRUCTIONS_OPENING}{}",
+        &instructions[opening_end..]
+    );
+    *instructions = rewritten.into();
     info
 }
 

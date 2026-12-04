@@ -118,7 +118,7 @@ pub(super) fn ago_label(since: Instant) -> String {
 
 /// Model/activity snapshot of a sub-agent thread for the picker, if its events are buffered.
 pub(super) fn glance_thread(app: &App, thread_id: ThreadId) -> AgentGlance {
-    app.thread_event_channels
+    app.threads.thread_event_channels
         .get(&thread_id)
         .and_then(|channel| channel.store.try_lock().ok().map(|store| glance(&store)))
         .unwrap_or_default()
@@ -130,6 +130,7 @@ impl App {
     pub(super) fn refresh_agents_live_block(&mut self) {
         let primary = self.primary_thread_id;
         let threads = self
+            .threads
             .agent_navigation
             .ordered_path_backed_subagent_threads(primary);
         let mut started_guard = STARTED_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,6 +154,7 @@ impl App {
                 .trim_start_matches("/root/")
                 .to_string();
             let glance = self
+                .threads
                 .thread_event_channels
                 .get(&thread_id)
                 .and_then(|channel| channel.store.try_lock().ok().map(|store| glance(&store)))
