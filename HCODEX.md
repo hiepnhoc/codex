@@ -517,9 +517,18 @@ chi tiết, có danh sách subtask, và một bảng background task. Làm trong
 | Gộp file đã sửa | `FileGroup`: các `fileChange` liên tiếp → "Created 3 files +72"; mỗi file là `FileRow` mở ra `FileSection` (dùng lại của tab Changes). `FileUpdateChange.diff` có thể chỉ là hunk nên `withHeader()` chèn `diff --git`/mode cho parser |
 | Tab Tasks | `TasksPane.tsx` + kind `tasks` trong `lib/panes.ts`: mọi `commandExecution`, `mcpToolCall`, `subAgentActivity(started)` của cây agent (`useAllItems`), chia Running / Finished, thời gian, badge Failed (exit code ≠ 0, `failed`, `declined`), bấm xem output; dòng sub-agent bấm là xem thread của nó |
 
-Chưa test với lượt thật trên máy bàn (Fusebox chưa có account); giao diện tĩnh và tab Tasks lên
-không lỗi console (dev qua `HCODEX_APP_WS` trong browser pane). Cần kiểm khi có model: đồng hồ
-dừng đúng lúc lượt xong, plan đổi trạng thái sống, diff file `add` hiện đủ dòng.
+Đã test lượt thật trên máy bàn (05/12, hibox trên fly.dev, `gpt-6.1-sol`, dev qua `HCODEX_APP_WS`
+trong browser pane): đồng hồ chạy và dừng đúng lúc lượt xong (khối cũ giữ 1m 32s, 29s khi resume vì
+lịch sử có `startedAtMs`/`completedAtMs`), checklist hiện và đổi trạng thái sống, Tasks hiện
+Running/Finished với badge Failed. Hai điều rút ra:
+
+- Model chỉ gọi `update_plan` khi tool được bật: `config.toml` cần `[tools.update_plan]
+  enabled = true` (dạng bảng, `update_plan = true` bị từ chối). Đã bật trên máy bàn; Mac tự thêm
+  nếu muốn checklist.
+- Trên Windows, model qua proxy gọi `apply_patch` như một lệnh PowerShell nên thất bại (codex chỉ
+  chặn `apply_patch` trong lệnh bash); file viết bằng `Set-Content` thì không sinh item
+  `fileChange`, nên nhóm "Created N files" chưa thấy trong lượt thật, mới kiểm bằng `tsc`.
+  `displayCommand()` rút gọn vỏ `powershell.exe -Command` / `cmd /c` (kể cả đường dẫn có `\`).
 
 ## Máy bàn Windows chạy hcodex + hcodex-app (28/11/2026)
 
