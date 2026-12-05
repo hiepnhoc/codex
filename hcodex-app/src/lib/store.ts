@@ -26,6 +26,8 @@ import type { ItemCompletedNotification } from "../protocol/v2/ItemCompletedNoti
 import type { AgentMessageDeltaNotification } from "../protocol/v2/AgentMessageDeltaNotification";
 import type { CommandExecutionOutputDeltaNotification } from "../protocol/v2/CommandExecutionOutputDeltaNotification";
 import type { TurnStartedNotification } from "../protocol/v2/TurnStartedNotification";
+import type { TurnPlanUpdatedNotification } from "../protocol/v2/TurnPlanUpdatedNotification";
+import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
 import type { TurnCompletedNotification } from "../protocol/v2/TurnCompletedNotification";
 import type { TurnDiffUpdatedNotification } from "../protocol/v2/TurnDiffUpdatedNotification";
 import type { ThreadStartedNotification } from "../protocol/v2/ThreadStartedNotification";
@@ -35,7 +37,18 @@ import type { ThreadTokenUsageUpdatedNotification } from "../protocol/v2/ThreadT
 import type { CommandExecutionRequestApprovalParams } from "../protocol/v2/CommandExecutionRequestApprovalParams";
 import type { FileChangeRequestApprovalParams } from "../protocol/v2/FileChangeRequestApprovalParams";
 
-export type UiItem = { item: ThreadItem; stream: string; done: boolean };
+export type UiItem = {
+  item: ThreadItem;
+  stream: string;
+  done: boolean;
+  /** Epoch ms when the item started (server time when given, else when it arrived); 0 when unknown (history). */
+  startedAt: number;
+  /** Epoch ms when it finished; null while running or unknown. */
+  completedAt: number | null;
+};
+
+/** The agent's task list for a turn, from `turn/plan/updated`. */
+export type Plan = { turnId: string; explanation: string | null; steps: TurnPlanStep[] };
 
 /** What the agent list shows for one thread. */
 export type AgentState = "running" | "waiting" | "idle" | "done" | "error" | "closed" | "notLoaded";
@@ -54,6 +67,8 @@ export type ThreadMeta = {
   state: AgentState;
   /** Epoch ms when the running turn started; null when no turn is running. */
   turnStartedAt: number | null;
+  /** Id of the running or last turn; a plan is shown only for this turn. */
+  turnId: string | null;
   /** Duration of the last finished turn. */
   lastTurnMs: number | null;
   /** Current command, or the last thing the agent said or did. */
@@ -82,11 +97,12 @@ type State = {
   errors: Record<string, string>;
   usage: Record<string, Usage>;
   approvals: Approval[];
+  plans: Record<string, Plan>;
 };
 
 const EMPTY_ITEMS: UiItem[] = [];
 
-let state: State = { threads: {}, items: {}, diffs: {}, errors: {}, usage: {}, approvals: [] };
+let state: State = { threads: {}, items: {}, diffs: {}, errors: {}, usage: {}, approvals: [], plans: {} };
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<State>) {
@@ -134,6 +150,7 @@ function placeholder(id: string, parentId: string | null): ThreadMeta {
     path: null,
     state: "idle",
     turnStartedAt: null,
+    turnId: null,
     lastTurnMs: null,
     activity: "",
     known: false,
@@ -225,8 +242,13 @@ function upsertItem(threadId: string, item: ThreadItem, done: boolean) {
   const list = state.items[threadId] ?? EMPTY_ITEMS;
   const i = list.findIndex((x) => x.item.id === item.id);
   const next = list.slice();
-  if (i < 0) next.push({ item, stream: "", done });
-  else next[i] = { ...next[i], item, done: done || next[i].done };
+  const now = Date.now();
+  if (i < 0) {
+    next.push({ item, stream: "", done, startedAt: item.startedAtMs ?? now, completedAt: done ? (item.completedAtMs ?? now) : null });
+  } else {
+    const prev = next[i];
+    next[i] = { ...prev, item, done: done || prev.done, completedAt: prev.completedAt ?? (done ? (item.completedAtMs ?? now) : null) };
+  }
   set({ items: { ...state.items, [threadId]: next } });
   registerChildren(threadId, item);
   const activity = activityOf(item);
@@ -244,7 +266,7 @@ function appendStream(threadId: string, itemId: string, delta: string) {
 }
 
 function itemsFromTurns(turns: Turn[]): UiItem[] {
-  return turns.flatMap((t) => t.items.map((item) => ({ item, stream: "", done: true })));
+  return turns.flatMap((t) => t.items.map((item) => ({ item, stream: "", done: true, startedAt: item.startedAtMs ?? 0, completedAt: item.completedAtMs ?? null })));
 }
 
 /** Replace a thread's items with its persisted history, keeping live items not yet persisted. */
@@ -280,9 +302,9 @@ export function wireStore() {
     if (state.threads[threadId]) patchThread(threadId, { state: "closed", turnStartedAt: null });
   });
   rpc.onNotification("turn/started", (p) => {
-    const { threadId } = p as TurnStartedNotification;
+    const { threadId, turn } = p as TurnStartedNotification;
     ensureThread(threadId);
-    patchThread(threadId, { state: "running", turnStartedAt: Date.now() });
+    patchThread(threadId, { state: "running", turnStartedAt: Date.now(), turnId: turn.id });
     const { [threadId]: _dropped, ...errors } = state.errors;
     set({ errors });
   });
@@ -297,6 +319,10 @@ export function wireStore() {
       turnStartedAt: null,
     });
     if (failed) set({ errors: { ...state.errors, [threadId]: turn.error?.message ?? "turn failed" } });
+  });
+  rpc.onNotification("turn/plan/updated", (p) => {
+    const { threadId, turnId, explanation, plan } = p as TurnPlanUpdatedNotification;
+    set({ plans: { ...state.plans, [threadId]: { turnId, explanation, steps: plan } } });
   });
   rpc.onNotification("turn/diff/updated", (p) => {
     const { threadId, diff } = p as TurnDiffUpdatedNotification;
@@ -519,6 +545,15 @@ export function useThread(id: string | null): ThreadMeta | null {
 
 export function useItems(id: string | null): UiItem[] {
   return useSyncExternalStore(subscribe, () => (id ? (state.items[id] ?? EMPTY_ITEMS) : EMPTY_ITEMS));
+}
+
+/** Every thread's items, for views that span the session (the Tasks pane). */
+export function useAllItems(): Record<string, UiItem[]> {
+  return useSyncExternalStore(subscribe, () => state.items);
+}
+
+export function usePlan(id: string | null): Plan | null {
+  return useSyncExternalStore(subscribe, () => (id ? (state.plans[id] ?? null) : null));
 }
 
 export function useDiff(id: string | null): string | null {

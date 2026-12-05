@@ -8,7 +8,7 @@ const PREVIEW_LINES = 400;
 
 const STATUS_WORD = { added: "new", deleted: "deleted", modified: "" } as const;
 
-function FileSection({ file, onOpen }: { file: FileDiff; onOpen?: (path: string) => void }) {
+export function FileSection({ file, onOpen }: { file: FileDiff; onOpen?: (path: string) => void }) {
   const [open, setOpen] = useState(true);
   const [all, setAll] = useState(false);
   const lines = all ? file.lines : file.lines.slice(0, PREVIEW_LINES);
