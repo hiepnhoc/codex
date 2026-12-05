@@ -36,7 +36,8 @@ Three columns: sidebar, conversation, workspace pane.
   the command, a tool, a sub-agent) with its own duration, opening to show the detail. Files
   changed in one go are grouped ("Created 3 files +72"); a file opens its coloured diff in
   place, with a button to the editor. The agent's task list (`turn/plan/updated`) shows at the
-  top of the turn's block with pending / running / done marks. The composer holds the model picker and the
+  top of the turn's block with pending / running / done marks (the model only gets the tool
+  when `config.toml` has `[tools.update_plan] enabled = true`). The composer holds the model picker and the
   share of the context window in use. Enter sends, Shift+Enter adds a line.
 - **Workspace pane** (Code only, toggled from the conversation header). Tasks lists every
   command, tool call and sub-agent of the session, running first, with durations and failures

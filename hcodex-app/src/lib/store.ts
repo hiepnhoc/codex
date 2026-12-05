@@ -202,10 +202,18 @@ function ensureThread(id: string, parentId: string | null = null, patch?: Partia
 
 // ---------------------------------------------------------------- items
 
-/** The agent runs commands through `zsh -lc '…'`; show what it actually ran. */
+/**
+ * The agent runs commands through a shell (`zsh -lc '…'` on macOS, `powershell.exe -Command …`
+ * or `cmd.exe /c …` on Windows); show what it actually ran.
+ */
 export function displayCommand(command: string): string {
-  const m = command.match(/^(?:\S*\/)?(?:zsh|bash|sh)\s+-l?c\s+(['"])([\s\S]*)\1$/);
-  return m ? m[2] : command;
+  const posix = command.match(/^(?:\S*\/)?(?:zsh|bash|sh)\s+-l?c\s+(['"])([\s\S]*)\1$/);
+  if (posix) return posix[2];
+  const win = command.match(/^"?(?:[A-Za-z]:\\+(?:[^"\\]+\\+)*)?(?:powershell|pwsh|cmd)(?:\.exe)?"?\s+(?:-NoProfile\s+|-NoLogo\s+|-NonInteractive\s+|-ExecutionPolicy\s+\S+\s+)*(?:-Command|-c|\/c)\s+([\s\S]*)$/i);
+  if (!win) return command;
+  const inner = win[1].trim();
+  const quoted = inner.match(/^(['"])([\s\S]*)\1$/);
+  return quoted ? quoted[2] : inner;
 }
 
 function activityOf(item: ThreadItem): string | null {
