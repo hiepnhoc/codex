@@ -31,10 +31,16 @@ Three columns: sidebar, conversation, workspace pane.
   `workspace-write` and `on-request` approvals. A Chat session runs in `<hcodex home>/chat`
   with a read-only sandbox and approvals off, so it can answer but not change anything; its
   history is listed by day, and it has no workspace pane. Each mode keeps its own open session.
-- **Conversation**. What the agent does is one line per action (thought, command, file edit,
-  sub-agent, tool); a line opens to show output. The composer holds the model picker and the
+- **Conversation**. Everything the agent does between two messages sits in one "Thinking ·
+  2m 14s" block (the clock runs while it works): one line per step (the thought's first line,
+  the command, a tool, a sub-agent) with its own duration, opening to show the detail. Files
+  changed in one go are grouped ("Created 3 files +72"); a file opens its coloured diff in
+  place, with a button to the editor. The agent's task list (`turn/plan/updated`) shows at the
+  top of the turn's block with pending / running / done marks. The composer holds the model picker and the
   share of the context window in use. Enter sends, Shift+Enter adds a line.
-- **Workspace pane** (Code only, toggled from the conversation header). Changes shows the
+- **Workspace pane** (Code only, toggled from the conversation header). Tasks lists every
+  command, tool call and sub-agent of the session, running first, with durations and failures
+  (like a background-task monitor). Changes shows the
   workspace's uncommitted git diff, re-read when a turn ends and when watched files change;
   outside a git repository it falls back to the turn's own patch. Files is the explorer plus
   editor. Terminal starts a shell on first use and keeps it while hidden. The session's agents

@@ -505,6 +505,22 @@ Lưu ý Windows native: hooks, `scripts/*.sh`, `ocr-safe.sh` của harness là b
 **Git for Windows** để có `bash` trên PATH; sandbox dùng helper Windows đi kèm zip. Bản
 Linux/WSL2 không còn trong release (build từ source theo mục dưới nếu cần).
 
+## hcodex-app: khối Thinking, checklist subtask, diff tại chỗ, tab Tasks (05/12/2026)
+
+User muốn app "tường minh" như Claude Code: biết agent đang nghĩ gì, làm gì, bấm từng bước xem
+chi tiết, có danh sách subtask, và một bảng background task. Làm trong `hcodex-app/src/`:
+
+| Phần | Cách làm |
+|---|---|
+| Khối "Thinking · 2m 14s" | `ChatPane.tsx`: item giữa hai message gom thành `ActivityBlock` (`<details>` mở sẵn), đồng hồ chạy khi lượt còn sống (`lib/time.ts`), mỗi dòng có thời gian riêng từ `startedAt`/`completedAt` mà store gắn vào `UiItem` (giờ server nếu có, không thì lúc nhận). Dòng Thought lấy **dòng đầu của summary** làm nhãn (codex không có "mô tả" cho từng lệnh như Claude Code, nên lệnh hiện chính câu lệnh) |
+| Checklist subtask | store nghe `turn/plan/updated` (từng bước + `pending/inProgress/completed`), nhớ `turnId` của lượt đang chạy; `PlanCard` chỉ hiện cho lượt đó, đặt đầu khối hoạt động đầu tiên sau tin nhắn của user |
+| Gộp file đã sửa | `FileGroup`: các `fileChange` liên tiếp → "Created 3 files +72"; mỗi file là `FileRow` mở ra `FileSection` (dùng lại của tab Changes). `FileUpdateChange.diff` có thể chỉ là hunk nên `withHeader()` chèn `diff --git`/mode cho parser |
+| Tab Tasks | `TasksPane.tsx` + kind `tasks` trong `lib/panes.ts`: mọi `commandExecution`, `mcpToolCall`, `subAgentActivity(started)` của cây agent (`useAllItems`), chia Running / Finished, thời gian, badge Failed (exit code ≠ 0, `failed`, `declined`), bấm xem output; dòng sub-agent bấm là xem thread của nó |
+
+Chưa test với lượt thật trên máy bàn (Fusebox chưa có account); giao diện tĩnh và tab Tasks lên
+không lỗi console (dev qua `HCODEX_APP_WS` trong browser pane). Cần kiểm khi có model: đồng hồ
+dừng đúng lúc lượt xong, plan đổi trạng thái sống, diff file `add` hiện đủ dòng.
+
 ## Máy bàn Windows chạy hcodex + hcodex-app (28/11/2026)
 
 Đã dựng xong trên máy bàn (Windows 11, không WSL). Những gì khác Mac:
@@ -518,7 +534,8 @@ Linux/WSL2 không còn trong release (build từ source theo mục dưới nếu
 | App trên Windows | Terminal mở PowerShell; Changes/Files chạy script qua `C:/Program Files/Git/bin/bash.exe` (Git for Windows). `command/exec` của app-server **không tìm được program viết bằng dấu `\`**, phải dùng `/`; `bash.exe` theo PATH có thể trúng launcher WSL nên dùng đường dẫn tuyệt đối. Trang Proxies chỉ Accounts/Settings dùng được (start/stop là launchd) |
 | Smoke | `CODEX_BIN=… node scripts/smoke-fs-process.mjs` qua hết trên Windows (fs/*, PTY PowerShell, resize, kill) |
 
-Lưu ý: ổ C: của máy bàn chỉ còn ~1 GB sau khi cài Build Tools, `gh run download` ghi zip tạm vào `%TEMP%` nên hết chỗ; đặt `TMP`/`TEMP` sang ổ khác khi tải artifact lớn. Cargo target của máy bàn ở `D:ust	arget` (`CARGO_TARGET_DIR`).
+Lưu ý: ổ C: của máy bàn chỉ còn ~1 GB sau khi cài Build Tools, `gh run download` ghi zip tạm vào `%TEMP%` nên hết chỗ; đặt `TMP`/`TEMP` sang ổ khác khi tải artifact lớn. Cargo target của máy bàn ở `D:
+ust	arget` (`CARGO_TARGET_DIR`).
 
 GitHub lại tắt Actions trên fork sau 3 tuần không chạy ("due to the scale of GitHub Actions usage"); bật lại ở tab Actions rồi `gh workflow run hcodex-release -f version=X.Y.Z` vì tag đã push trong lúc tắt không tạo run. Workflow từng hỏng YAML từ 07/11 (chuỗi `printf` bị tách dòng), sửa ở 066b563d45.
 

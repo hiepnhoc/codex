@@ -2,11 +2,12 @@
 import type { IconName } from "../components/Icon";
 
 /** What the "+" menu can open. Changes and Files exist once; every pick of Terminal or Browser is a new tab. */
-export type PaneKind = "changes" | "files" | "terminal" | "browser";
+export type PaneKind = "changes" | "files" | "tasks" | "terminal" | "browser";
 
 export type PaneTab =
   | { id: string; kind: "changes" }
   | { id: string; kind: "files" }
+  | { id: string; kind: "tasks" }
   | { id: string; kind: "terminal"; n: number }
   | { id: string; kind: "browser"; n: number; url: string }
   | { id: string; kind: "file"; path: string };
@@ -18,6 +19,7 @@ export const PANE_KINDS: Array<{ kind: PaneKind; label: string; icon: IconName; 
   { kind: "changes", label: "Changes", icon: "diff", key: "d", shift: true, keys: "⇧⌘D" },
   { kind: "browser", label: "Browser", icon: "globe", key: "b", shift: true, keys: "⇧⌘B" },
   { kind: "files", label: "Files", icon: "folder", key: "f", shift: true, keys: "⇧⌘F" },
+  { kind: "tasks", label: "Tasks", icon: "pulse", key: "t", shift: true, keys: "⇧⌘T" },
   { kind: "terminal", label: "Terminal", icon: "terminal", key: "j", shift: false, keys: "⌘J" },
 ];
 
@@ -37,7 +39,7 @@ const fileId = (path: string) => `file:${path}`;
  * terminal or browser; without it (a shortcut) the last one of that kind is reused.
  */
 export function openPane(panes: Panes, kind: PaneKind, fresh = false): Panes {
-  if (kind === "changes" || kind === "files") {
+  if (kind === "changes" || kind === "files" || kind === "tasks") {
     if (panes.tabs.some((t) => t.id === kind)) return { ...panes, active: kind };
     return { tabs: [...panes.tabs, { id: kind, kind }], active: kind };
   }
@@ -84,6 +86,8 @@ export function paneLabel(tab: PaneTab): string {
       return "Changes";
     case "files":
       return "Files";
+    case "tasks":
+      return "Tasks";
     case "terminal":
       return tab.n === 1 ? "Terminal" : `Terminal ${tab.n}`;
     case "browser":
@@ -106,7 +110,7 @@ export function loadPanes(): Panes {
     if (!saved || !Array.isArray(saved.tabs)) return DEFAULT;
     const tabs: PaneTab[] = [];
     for (const t of saved.tabs) {
-      if (t?.kind === "changes" || t?.kind === "files") {
+      if (t?.kind === "changes" || t?.kind === "files" || t?.kind === "tasks") {
         if (!tabs.some((x) => x.id === t.kind)) tabs.push({ id: t.kind, kind: t.kind });
       } else if (t?.kind === "terminal" && Number.isInteger(t.n)) {
         tabs.push({ id: `terminal-${t.n}`, kind: "terminal", n: t.n });

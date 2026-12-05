@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { agentLabel, useAgentRows, type AgentRow, type AgentState } from "../lib/store";
 import { Icon } from "./Icon";
+import { elapsed, useNow } from "../lib/time";
 
 type Props = {
   rootId: string | null;
@@ -17,24 +18,6 @@ const STATE_WORD: Record<AgentState, string> = {
   closed: "closed",
   notLoaded: "done",
 };
-
-function elapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
-}
-
-/** Re-render every second while something is running, so elapsed times tick. */
-function useNow(active: boolean): number {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!active) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [active]);
-  return now;
-}
 
 function detail(row: AgentRow, now: number): string {
   const parts = [STATE_WORD[row.state]];

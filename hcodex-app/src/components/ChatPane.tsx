@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   agentLabel,
   displayCommand,
@@ -11,15 +11,20 @@ import {
   useApprovals,
   useError,
   useItems,
+  usePlan,
   useThread,
   useThreads,
   useUsage,
   type Approval,
   type ModelChoice,
+  type Plan,
   type SessionKind,
   type UiItem,
 } from "../lib/store";
 import { basename } from "../lib/fs";
+import { parseDiff, type FileDiff } from "../lib/diff";
+import { elapsed, useNow } from "../lib/time";
+import { FileSection } from "./DiffView";
 import type { Catalog } from "../lib/models";
 import { FileIcon, Icon, Logo } from "./Icon";
 import { Markdown } from "./Markdown";
@@ -58,6 +63,9 @@ export function ChatPane(props: Props) {
   const shownError = useError(shownId);
   const approvals = useApprovals(rootId);
   const usage = useUsage(rootId);
+  const planRaw = usePlan(shownId);
+  // A plan belongs to one turn: show it for the running or last turn only.
+  const plan = planRaw && shown?.turnId && planRaw.turnId === shown.turnId ? planRaw : null;
   const agents = useAgentRows(rootId).filter((r) => r.depth > 0);
   const [input, setInput] = useState("");
   const [localError, setLocalError] = useState("");
@@ -111,9 +119,7 @@ export function ChatPane(props: Props) {
   const active = agents.filter((a) => a.state === "running" || a.state === "waiting").length;
   const finished = agents.length - active;
   const percent = usage?.window ? Math.min(100, Math.round((usage.used / usage.window) * 100)) : null;
-  // The agent is busy but nothing is streaming: between a tool result and the next answer.
   const shownRunning = watchingSub ? shown?.state === "running" : running;
-  const waiting = shownRunning && (items.length === 0 || items[items.length - 1].done);
 
   return (
     <section className="chat">
@@ -163,17 +169,7 @@ export function ChatPane(props: Props) {
             </div>
           )}
           {watchingSub && items.length === 0 && <div className="muted small">Nothing from this agent yet.</div>}
-          {items.map((ui) => (
-            <ItemView key={ui.item.id} ui={ui} onOpenFile={onOpenFile} onOpenAgent={onViewChange} />
-          ))}
-          {waiting && (
-            <div className="working" aria-live="polite">
-              <i />
-              <i />
-              <i />
-              Working
-            </div>
-          )}
+          <Transcript items={items} running={!!shownRunning} plan={plan} onOpenFile={onOpenFile} onOpenAgent={onViewChange} />
           {error && <div className="error small">{error}</div>}
         </div>
       </div>
@@ -264,7 +260,226 @@ const Caret = () => (
   </span>
 );
 
-type ItemProps = { ui: UiItem; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+type ItemProps = { ui: UiItem; time?: string; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+
+const Working = () => (
+  <div className="working" aria-live="polite">
+    <i />
+    <i />
+    <i />
+    Working
+  </div>
+);
+
+type Block = { kind: "msg"; ui: UiItem } | { kind: "act"; items: UiItem[] };
+
+/** Messages stay on their own; everything the agent did between two messages is one activity block. */
+function toBlocks(items: UiItem[]): Block[] {
+  const blocks: Block[] = [];
+  for (const ui of items) {
+    const t = ui.item.type;
+    if (t === "userMessage" || t === "agentMessage") {
+      blocks.push({ kind: "msg", ui });
+    } else {
+      const last = blocks[blocks.length - 1];
+      if (last?.kind === "act") last.items.push(ui);
+      else blocks.push({ kind: "act", items: [ui] });
+    }
+  }
+  return blocks;
+}
+
+type TranscriptProps = { items: UiItem[]; running: boolean; plan: Plan | null; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+
+function Transcript({ items, running, plan, onOpenFile, onOpenAgent }: TranscriptProps) {
+  const blocks = useMemo(() => toBlocks(items), [items]);
+  let lastUser = -1;
+  blocks.forEach((b, i) => {
+    if (b.kind === "msg" && b.ui.item.type === "userMessage") lastUser = i;
+  });
+  // The plan goes at the top of the current turn's first activity block.
+  const planAt = plan ? blocks.findIndex((b, i) => i > lastUser && b.kind === "act") : -1;
+  const last = blocks.length - 1;
+  return (
+    <>
+      {blocks.map((b, i) =>
+        b.kind === "msg" ? (
+          <ItemView key={b.ui.item.id} ui={b.ui} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+        ) : (
+          <ActivityBlock key={b.items[0].item.id} items={b.items} live={running && i === last} plan={i === planAt ? plan : null} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+        ),
+      )}
+      {plan && planAt < 0 && <PlanCard plan={plan} />}
+      {running && (blocks.length === 0 || blocks[last].kind !== "act") && <Working />}
+    </>
+  );
+}
+
+type ActivityProps = { items: UiItem[]; live: boolean; plan: Plan | null; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+
+type Row = { kind: "files"; items: UiItem[] } | { kind: "item"; ui: UiItem };
+
+/** How long one step took, or has been running; nothing when its start is unknown (history). */
+function rowTime(ui: UiItem, now: number): string | undefined {
+  if (!ui.startedAt) return undefined;
+  const end = ui.completedAt ?? (ui.done ? null : now);
+  return end == null ? undefined : elapsed(end - ui.startedAt);
+}
+
+/** "Thinking · 2m 14s": the steps of one stretch of work, each a line that opens on click. */
+function ActivityBlock({ items, live, plan, onOpenFile, onOpenAgent }: ActivityProps) {
+  const settled = items.every((x) => x.done);
+  const now = useNow(live || !settled);
+  const started = items.reduce((m, x) => (x.startedAt && (!m || x.startedAt < m) ? x.startedAt : m), 0);
+  const ended = items.reduce((m, x) => (x.completedAt && x.completedAt > m ? x.completedAt : m), 0);
+  const ms = started ? (live || !settled ? now : ended || now) - started : null;
+  const rows: Row[] = [];
+  for (const ui of items) {
+    const prev = rows[rows.length - 1];
+    if (ui.item.type === "fileChange") {
+      if (prev?.kind === "files") prev.items.push(ui);
+      else rows.push({ kind: "files", items: [ui] });
+    } else {
+      rows.push({ kind: "item", ui });
+    }
+  }
+  return (
+    <details className="turn-block" open>
+      <summary>
+        <span className={`think ${live ? "live" : ""}`}>
+          <Icon name="spark" size={14} />
+        </span>
+        Thinking
+        {ms != null && <span className="muted">{elapsed(ms)}</span>}
+        <Caret />
+      </summary>
+      <div className="turn-rows">
+        {plan && <PlanCard plan={plan} />}
+        {rows.map((r) =>
+          r.kind === "files" ? (
+            <FileGroup key={r.items[0].item.id} items={r.items} onOpenFile={onOpenFile} />
+          ) : (
+            <ItemView key={r.ui.item.id} ui={r.ui} time={rowTime(r.ui, now)} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+          ),
+        )}
+        {live && settled && <Working />}
+      </div>
+    </details>
+  );
+}
+
+/** The agent's task list, as it updates it (`update_plan`). */
+function PlanCard({ plan }: { plan: Plan }) {
+  if (!plan.steps.length) return null;
+  return (
+    <div className="plan-card" title={plan.explanation ?? undefined}>
+      {plan.steps.map((s, i) => (
+        <div key={i} className={`plan-step ${s.status}`}>
+          <span className="plan-icon">
+            {s.status === "completed" ? (
+              <span className="ok">
+                <Icon name="check" size={13} />
+              </span>
+            ) : s.status === "inProgress" ? (
+              <i className="spin" />
+            ) : (
+              <i className="dot" />
+            )}
+          </span>
+          <span>{s.step}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+type Change = { path: string; kind: "add" | "delete" | "update"; diff: string };
+
+/** `FileUpdateChange.diff` may be hunks only; give the parser the header it expects. */
+function withHeader(c: Change): string {
+  if (c.diff.startsWith("diff --git ")) return c.diff;
+  const mode = c.kind === "add" ? "new file mode 100644\n" : c.kind === "delete" ? "deleted file mode 100644\n" : "";
+  const body = c.diff.startsWith("---") || c.diff.startsWith("@@") ? c.diff : `@@ -0,0 +1 @@\n${c.diff}`;
+  return `diff --git a/${c.path} b/${c.path}\n${mode}--- a/${c.path}\n+++ b/${c.path}\n${body}`;
+}
+
+/** Files changed in one go: one group with the total; each file opens its diff in place. */
+function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: string) => void }) {
+  const files = useMemo(() => {
+    const out: Array<{ c: Change; file: FileDiff | null }> = [];
+    for (const ui of items) {
+      if (ui.item.type !== "fileChange") continue;
+      for (const ch of ui.item.changes) {
+        const c: Change = { path: ch.path, kind: ch.kind.type, diff: ch.diff };
+        out.push({ c, file: parseDiff(withHeader(c))[0] ?? null });
+      }
+    }
+    return out;
+  }, [items]);
+  const status = items.some((ui) => ui.item.type === "fileChange" && ui.item.status === "inProgress")
+    ? "applying…"
+    : items.some((ui) => ui.item.type === "fileChange" && (ui.item.status === "failed" || ui.item.status === "declined"))
+      ? "failed"
+      : "";
+  if (files.length === 0) return null;
+  if (files.length === 1) return <FileRow c={files[0].c} file={files[0].file} status={status} onOpenFile={onOpenFile} />;
+  const kinds = new Set(files.map((f) => f.c.kind));
+  const word = kinds.size === 1 ? CHANGE_WORD[files[0].c.kind] : "Changed";
+  const added = files.reduce((n, f) => n + (f.file?.added ?? diffStat(f.c.diff).added), 0);
+  const removed = files.reduce((n, f) => n + (f.file?.removed ?? diffStat(f.c.diff).removed), 0);
+  return (
+    <details className="act file-group" open>
+      <summary>
+        <Icon name="diff" size={14} />
+        <span className="name">
+          {word} {files.length} files
+        </span>
+        {added > 0 && <span className="plus">+{added}</span>}
+        {removed > 0 && <span className="minus">-{removed}</span>}
+        {status && <span className="muted">{status}</span>}
+        <Caret />
+      </summary>
+      {files.map((f) => (
+        <FileRow key={f.c.path} c={f.c} file={f.file} status="" onOpenFile={onOpenFile} />
+      ))}
+    </details>
+  );
+}
+
+function FileRow({ c, file, status, onOpenFile }: { c: Change; file: FileDiff | null; status: string; onOpenFile: (p: string) => void }) {
+  const { added, removed } = file ? { added: file.added, removed: file.removed } : diffStat(c.diff);
+  return (
+    <details className="act file-row">
+      <summary>
+        <span className="tile">
+          <FileIcon name={c.path} />
+        </span>
+        <span className="muted">{CHANGE_WORD[c.kind]}</span>
+        <span className="name ellipsis">{basename(c.path)}</span>
+        {added > 0 && <span className="plus">+{added}</span>}
+        {removed > 0 && <span className="minus">-{removed}</span>}
+        {status && <span className="muted">{status}</span>}
+        <span className="grow" />
+        {c.kind !== "delete" && (
+          <button
+            className="icon-btn"
+            title="Open the file"
+            aria-label={`Open ${c.path}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenFile(c.path);
+            }}
+          >
+            <Icon name="edit" size={13} />
+          </button>
+        )}
+        <Caret />
+      </summary>
+      <div className="inline-diff">{file ? <FileSection file={file} onOpen={onOpenFile} /> : <pre className="diff-raw mono">{c.diff}</pre>}</div>
+    </details>
+  );
+}
 
 /** Added and removed line counts of a unified diff. */
 function diffStat(diff: string): { added: number; removed: number } {
@@ -279,10 +494,11 @@ function diffStat(diff: string): { added: number; removed: number } {
 
 const CHANGE_WORD = { add: "Created", delete: "Deleted", update: "Edited" } as const;
 
-function ItemView({ ui, onOpenFile, onOpenAgent }: ItemProps) {
+function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
   const { item, stream, done } = ui;
   const threads = useThreads();
   const agentName = (id: string) => (threads[id] ? agentLabel(threads[id]) : `agent ${id.slice(-6)}`);
+  const T = time ? <span className="row-time">{time}</span> : null;
   switch (item.type) {
     case "userMessage":
       return <div className="msg user">{item.content.map((c) => ("text" in c ? c.text : `[${c.type}]`)).join("")}</div>;
@@ -297,15 +513,26 @@ function ItemView({ ui, onOpenFile, onOpenAgent }: ItemProps) {
           )}
         </div>
       );
-    case "reasoning":
-      return item.summary.length ? (
+    case "reasoning": {
+      if (!item.summary.length) return null;
+      // The summary's first line says what the agent was thinking about; the rest opens on click.
+      const text = item.summary.join("\n").replace(/\*\*/g, "").trim();
+      const first = text.split("\n").find((l) => l.trim()) ?? "";
+      const title = first.length > 120 ? `${first.slice(0, 120)}…` : first || "Thought";
+      return (
         <details className="act">
           <summary>
-            <Icon name="spark" size={14} /> Thought <Caret />
+            <Icon name="spark" size={14} />
+            <span className="title" title={first}>
+              {title}
+            </span>
+            <Caret />
+            {T}
           </summary>
-          <div className="act-body muted">{item.summary.join("\n")}</div>
+          <div className="act-body muted">{text}</div>
         </details>
-      ) : null;
+      );
+    }
     case "commandExecution": {
       const output = done ? (item.aggregatedOutput ?? stream) : stream;
       return (
@@ -316,6 +543,8 @@ function ItemView({ ui, onOpenFile, onOpenAgent }: ItemProps) {
               {displayCommand(item.command)}
             </span>
             {item.status !== "completed" && <span className="muted"> {item.status === "inProgress" ? "running…" : item.status}</span>}
+            <Caret />
+            {T}
           </summary>
           {output && <pre className="act-body mono">{output}</pre>}
         </details>
@@ -356,6 +585,7 @@ function ItemView({ ui, onOpenFile, onOpenAgent }: ItemProps) {
           <Icon name="agent" size={14} />
           Sub-agent {item.kind} <span className="mono">{item.agentPath || agentName(item.agentThreadId)}</span>
           {item.model && <span className="muted"> · {item.model}</span>}
+          {T}
         </div>
       );
     case "collabAgentToolCall":
@@ -382,6 +612,7 @@ function ItemView({ ui, onOpenFile, onOpenAgent }: ItemProps) {
           <Icon name="tool" size={14} />
           Tool <span className="mono">{item.server}.{item.tool}</span>
           {item.status !== "completed" && <span className="muted"> {item.status}</span>}
+          {T}
         </div>
       );
     default:
@@ -389,6 +620,7 @@ function ItemView({ ui, onOpenFile, onOpenAgent }: ItemProps) {
         <details className="act">
           <summary>
             <Icon name="tool" size={14} /> {item.type} <Caret />
+            {T}
           </summary>
           <pre className="act-body mono">{JSON.stringify(item, null, 1)}</pre>
         </details>

@@ -14,6 +14,7 @@ import { DiffView } from "./DiffView";
 import { Editor, useReloadOnChange, type OpenFile } from "./Editor";
 import { FileTree, type TreeChanges } from "./FileTree";
 import { Terminal } from "./Terminal";
+import { TasksPane } from "./TasksPane";
 
 type Props = {
   kind: SessionKind;
@@ -253,6 +254,7 @@ export function RightPane(props: Props) {
               </div>
             ))}
           {code && active?.kind === "files" && <FileTree root={cwd} selected={null} onOpen={props.onOpenFile} version={version} changes={changes} />}
+          {code && active?.kind === "tasks" && <TasksPane rootId={props.rootId} onSelectAgent={props.onSelectAgent} />}
           {panes.tabs.map((t) =>
             t.kind === "terminal" && started.includes(t.id) ? (
               <div key={t.id} className={`terminal-host ${t.id === panes.active ? "" : "hidden"}`}>
