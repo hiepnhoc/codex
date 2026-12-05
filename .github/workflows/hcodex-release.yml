@@ -3,7 +3,8 @@
 #
 #   git tag hcodex-v0.1.0 && git push origin hcodex-v0.1.0
 #
-# or run it by hand from the Actions tab with a version. Install / update:
+# or run it by hand from the Actions tab with a version. The harness test suite runs on
+# both built binaries first; nothing is published unless it passes. Install / update:
 #
 #   macOS:   curl -fsSL https://github.com/hiepnhoc/codex/releases/latest/download/install.sh | sh
 #   Windows: irm https://github.com/hiepnhoc/codex/releases/latest/download/install.ps1 | iex
@@ -204,9 +205,74 @@ jobs:
           # The release keeps the files; the artifact is only a hand-off to the publish job.
           retention-days: 2
 
+  verify:
+    name: Harness tests on ${{ matrix.target }}
+    needs: [version, build]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: hcodex-${{ matrix.target }}
+          path: dist
+
+      - name: Unpack the built binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            7z x -obin "dist/hcodex-${{ matrix.target }}.zip" >/dev/null
+            echo "HCODEX_BIN=${GITHUB_WORKSPACE}/bin/hcodex.exe" >> "$GITHUB_ENV"
+          else
+            tar -xzf "dist/hcodex-${{ matrix.target }}.tar.gz" -C bin
+            echo "HCODEX_BIN=${GITHUB_WORKSPACE}/bin/hcodex" >> "$GITHUB_ENV"
+          fi
+
+      # The suite needs no network and no provider: a release is published only when every
+      # harness behaviour still holds on the binary that is about to ship.
+      - name: Run the harness test suite on the built binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HCODEX_BIN" --version
+          python3 scripts/harness-tests/run.py --jobs 4 2>&1 | tee harness-tests.log
+          {
+            echo "## Harness tests on ${{ matrix.target }} ($("$HCODEX_BIN" --version))"
+            echo
+            echo '```'
+            grep -Ev '^ok ' harness-tests.log | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: harness-tests-${{ matrix.target }}
+          path: harness-tests.log
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: [version, build]
+    needs: [version, build, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write

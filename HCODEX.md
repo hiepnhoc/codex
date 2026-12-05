@@ -505,6 +505,36 @@ Lưu ý Windows native: hooks, `scripts/*.sh`, `ocr-safe.sh` của harness là b
 **Git for Windows** để có `bash` trên PATH; sandbox dùng helper Windows đi kèm zip. Bản
 Linux/WSL2 không còn trong release (build từ source theo mục dưới nếu cần).
 
+## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
+
+Trọng tâm của hcodex là phần harness (vá lõi + quy ước với provider + hợp đồng app-server), nên
+bộ test `scripts/harness-tests` được nâng thành hàng rào: **không có đường nào ra binary mà không
+qua nó**. Bản đồ bất biến → mã test nằm ở `scripts/harness-tests/README.md`.
+
+| Khi nào | Ở đâu | Chặn gì |
+|---|---|---|
+| Mỗi push `my-harness` đụng `codex-rs/`, `scripts/harness-tests/`, `hcodex-app/` | `.github/workflows/hcodex-harness-ci.yml`: build hcodex trên Linux (cache cargo), chạy suite, chạy `cargo test` 4 nhóm harness giống gate của `sync-upstream.sh` | CI đỏ, tóm tắt ca fail trong Step Summary |
+| Mỗi tag `hcodex-v*` | job `verify` trong `hcodex-release.yml`: tải artifact Mac và Windows vừa build, chạy suite trên **đúng binary sắp phát hành** | job `release` cần `verify` xanh |
+| Mỗi lần sync trên Mac | `sync-upstream.sh` (như trước) | không cài binary mới |
+
+Thêm cho app (AS36–AS40, `test_app_ui.py`): `turn/plan/updated` mang từng bước có trạng thái;
+tool `update_plan` chỉ xuất hiện khi `[tools.update_plan] enabled = true`; item trong
+`thread/read {includeTurns}` có `startedAtMs`/`completedAtMs`; trên Windows `command/exec` nhận
+program viết bằng `/` và `process/spawn` mở được PowerShell trong pty.
+
+Chạy trên Windows lần đầu (05/12, hcodex 0.1.4): 21 ca đỏ, toàn bộ là bộ test chưa di động chứ
+không phải harness sai. Đã sửa trong suite:
+
+- `Sandbox` đặt `HOME` (và `USERPROFILE` trên Windows) vào thư mục riêng của test, nên
+  `~/.agents/skills` thật không lọt vào test nữa; home tạm nằm ở `%LOCALAPPDATA%\hcodex-tests`
+  vì hcodex từ chối tạo helper dưới `%TEMP%` và in cảnh báo ra stdout (làm hỏng `provider-credential`).
+- Đường dẫn trong TOML và cho bash dùng `/`; `hc-find-session.sh` đọc rollout bằng UTF-8
+  (trên Windows mặc định là cp1252 → `UnicodeDecodeError`); `pnpm`/`node` resolve qua `which`.
+- Skip có lý do, hiện trong summary: ID02–ID06 (hcodex lấy home qua shell folder API, không theo
+  `USERPROFILE`, nên lượt "không config" trên Windows sẽ đụng `~/.hcodex` thật), TN03–TN06, AS18,
+  AS33 (không có Windows sandbox service thì mọi lệnh phải xin duyệt), AS29 (PowerShell có AS40),
+  AS35 (launchd). Kết quả cuối: xem bảng tổng của lần chạy trong log CI.
+
 ## hcodex-app: khối Thinking, checklist subtask, diff tại chỗ, tab Tasks (05/12/2026)
 
 User muốn app "tường minh" như Claude Code: biết agent đang nghĩ gì, làm gì, bấm từng bước xem
@@ -1680,7 +1710,7 @@ scripts/harness-test.sh path/to/hcodex  # test một binary khác (bản vừa b
 | `MD` model | 16 | `test_models.py` | danh sách model lấy từ provider, không trộn catalog OpenAI; gộp id `-effort-*`; effort mặc định; `context_window` và `input_modalities` từ `/models`; `model_overrides.toml` (chung, theo provider, `instructions`, `instructions_file`); `/models` hỏng vẫn chạy được turn |
 | `PV` provider | 11 | `test_providers.py` | turn chỉ tới đúng provider; `-c model_provider=`; profile `<tên>.config.toml`; `provider-credential`; key qua `auth.command` gửi cả ở `/responses` lẫn `/models`; `env_key`; `experimental_bearer_token`; key không lọt sang provider khác; các cờ harness nạp sạch |
 | `AG` sub-agent | 8 | `test_agents.py` | task tới sub-agent dưới dạng message `user` thuần; không còn item `agent_message`; cha nhận được câu trả lời của con; `default_subagent_model`; role chạy trên provider riêng khi bật `agent_role_provider` và bị bỏ qua khi tắt; `developer_instructions` của role |
-| `AS` hợp đồng app-server của app desktop | 35 | `test_app_server.py` | đúng các lệnh `hcodex-app` gọi: `initialize`, phiên Chat chỉ đọc, phiên Code ghi được, xin duyệt khi lệnh đòi thoát sandbox, item và token của một turn, lỗi provider, `turn/interrupt`, `thread/list` mọi provider và lọc theo thư mục, `thread/read`, resume sau khi khởi động lại, fork sang provider khác giữ hội thoại và giữ quyền, đổi model theo turn, sub-agent hiện trong thread cha, `fs/*`, `fs/watch`, `command/exec`, terminal `process/*`, trang Skills/Plugins/MCP, lệnh không sandbox hỏi được launchd (trang Proxies) |
+| `AS` hợp đồng app-server của app desktop | 40 | `test_app_server.py` | đúng các lệnh `hcodex-app` gọi: `initialize`, phiên Chat chỉ đọc, phiên Code ghi được, xin duyệt khi lệnh đòi thoát sandbox, item và token của một turn, lỗi provider, `turn/interrupt`, `thread/list` mọi provider và lọc theo thư mục, `thread/read`, resume sau khi khởi động lại, fork sang provider khác giữ hội thoại và giữ quyền, đổi model theo turn, sub-agent hiện trong thread cha, `fs/*`, `fs/watch`, `command/exec`, terminal `process/*`, trang Skills/Plugins/MCP, lệnh không sandbox hỏi được launchd (trang Proxies) |
 | `SC` script | 11 | `test_scripts.py` | mọi script harness qua `bash -n` và có quyền chạy; `hc-find-session.sh`; skill trong `docs/hcodex-skills` đúng định dạng; app `hcodex-app` type-check với giao thức sinh từ binary đang test, và luôn gửi quyền Chat/Code khi start, resume, fork; `proxies/fusebox` đủ file và không có config, key hay dữ liệu tài khoản nào nằm trong git; app và `fusebox.sh` khai cùng một job, địa chỉ, provider |
 | `LV` máy thật (`--live`) | 22 | `test_live.py` | `~/.hcodex/config.toml` hợp lệ và hcodex nạp được; provider nào cũng có `base_url`; profile và role trỏ tới provider có thật; **model của từng role và `default_subagent_model` có trong `/models` của provider đó** (hỏi provider thật, provider chết thì bỏ qua); `auth.command` chạy được và có key; file token mode 600; skill không có symlink gãy; `hcodex` trên PATH đúng là bản đã cài; job kiểm upstream hằng đêm còn chạy; Fusebox đang chạy bằng job launchd và `hibox` liệt kê được model. Chỉ đọc, không in key |
 

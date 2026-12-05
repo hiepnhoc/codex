@@ -45,8 +45,8 @@ class Request(HarnessTest):
     def mcp_config(self):
         return (
             "[mcp_servers.echo]\n"
-            f'command = "{sys.executable}"\n'
-            f'args = ["{os.path.join(HERE, "mcp_echo.py")}"]\n'
+            f'command = "{sys.executable.replace(chr(92), "/")}"\n'
+            f'args = ["{os.path.join(HERE, "mcp_echo.py").replace(chr(92), "/")}"]\n'
         )
 
     def test_RQ04_mcp_tools_are_flattened(self):

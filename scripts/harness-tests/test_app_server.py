@@ -4,8 +4,9 @@ import base64
 import json
 import os
 import time
+import unittest
 
-from harness_lib import HarnessTest, RpcError, call, http_error, provider_toml, say, system_texts
+from harness_lib import MACOS, WINDOWS, HarnessTest, RpcError, call, http_error, provider_toml, say, system_texts
 from test_agents import ROOT, TASK, V2, is_root, scripted
 
 CHAT = {"approvalPolicy": "never", "sandbox": "read-only"}
@@ -204,6 +205,7 @@ class AppServerContract(HarnessTest):
         again.initialize()
         return again.request("thread/resume", {"threadId": thread, **resume_params})
 
+    @unittest.skipIf(WINDOWS, "workspace-write needs the Windows sandbox service")
     def test_AS18_resume_with_code_permissions_is_writable(self):
         """After a restart, resuming with the Code permissions gives a workspace-write session again.
 
@@ -221,6 +223,7 @@ class AppServerContract(HarnessTest):
         self.assertEqual(resumed["sandbox"]["type"], "readOnly")
         self.assertEqual(resumed["approvalPolicy"], "never")
 
+    @unittest.skipIf(WINDOWS, "workspace-write needs the Windows sandbox service")
     def test_AS33_fork_with_code_permissions_is_writable(self):
         """Forking a Code session to another provider with the Code permissions keeps it writable."""
         _a, _b, sandbox, server = self.setup()
@@ -338,12 +341,14 @@ class AppServerContract(HarnessTest):
         _a, _b, sandbox, server = self.setup()
         result = server.request(
             "command/exec",
-            {"command": ["/bin/sh", "-c", "echo diff-out-8124; pwd"], "cwd": sandbox.cwd, "timeoutMs": 15000,
+            {"command": ["cmd.exe", "/c", "echo diff-out-8124 && cd"] if WINDOWS else ["/bin/sh", "-c", "echo diff-out-8124; pwd"],
+             "cwd": sandbox.cwd, "timeoutMs": 15000,
              "outputBytesCap": 2000000, "env": {"GIT_OPTIONAL_LOCKS": "0"}},
         )
         self.assertEqual(result["exitCode"], 0)
         self.assertIn("diff-out-8124", result["stdout"])
 
+    @unittest.skipIf(WINDOWS, "the Terminal tab opens PowerShell on Windows (AS-40)")
     def test_AS29_terminal_round_trip(self):
         """`process/spawn` with a pty echoes typed input back (`process/outputDelta`) and exits on kill."""
         _a, _b, sandbox, server = self.setup()
@@ -362,6 +367,7 @@ class AppServerContract(HarnessTest):
         server.request("process/kill", {"processHandle": handle})
         server.wait_for("process/exited", lambda p: p.get("processHandle") == handle, timeout=10)
 
+    @unittest.skipUnless(MACOS, "launchd is macOS only")
     def test_AS35_unsandboxed_command_can_query_launchd(self):
         """`command/exec` with `sandboxPolicy: dangerFullAccess` can ask launchd about a job (the Proxies page's status)."""
         _a, _b, _sandbox, server = self.setup()

@@ -14,7 +14,7 @@ find "$root" -name 'rollout-*.jsonl' -mtime -"$days" -print0 2>/dev/null \
   python3 - "$f" <<'PY'
 import json,sys,os
 f=sys.argv[1]; cwd=None; sid=None; first=None; ts=None
-with open(f) as fh:
+with open(f, encoding="utf-8", errors="replace") as fh:
     for line in fh:
         try: o=json.loads(line)
         except Exception: continue

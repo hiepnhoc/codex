@@ -3,7 +3,9 @@
 import json
 import os
 
-from harness_lib import HarnessTest, call, output_for, say, user_texts
+import unittest
+
+from harness_lib import WINDOWS, HarnessTest, call, output_for, say, user_texts
 
 
 class Turn(HarnessTest):
@@ -21,6 +23,7 @@ class Turn(HarnessTest):
         sandbox.exec("PROMPT-MARKER-5512")
         self.assertTrue(any("PROMPT-MARKER-5512" in text for text in user_texts(provider.turns()[0])))
 
+    @unittest.skipIf(WINDOWS, "without the Windows sandbox service every command asks for approval, which exec rejects")
     def test_TN03_shell_tool_round_trip(self):
         """A shell call from the model runs, and its output goes back in the next request."""
         provider, sandbox = self.single(replies=[call("exec_command", {"cmd": "echo harness-ok-17"}, "sh-1"), say("done")])
@@ -30,6 +33,7 @@ class Turn(HarnessTest):
         self.assertIn("harness-ok-17", output_for(turns[1], "sh-1") or "")
         self.assertEqual(result.last_message.strip(), "done")
 
+    @unittest.skipIf(WINDOWS, "no sandbox on Windows without the sandbox service: commands are rejected, not sandboxed")
     def test_TN04_read_only_sandbox_blocks_writes(self):
         """In the default read-only sandbox a shell call cannot create a file in the workspace."""
         provider, sandbox = self.single(replies=[call("exec_command", {"cmd": "touch blocked.txt"}, "sh-1"), say("done")])
@@ -37,12 +41,14 @@ class Turn(HarnessTest):
         self.assertEqual(len(provider.turns()), 2)
         self.assertFalse(os.path.exists(os.path.join(sandbox.cwd, "blocked.txt")))
 
+    @unittest.skipIf(WINDOWS, "no sandbox on Windows without the sandbox service")
     def test_TN05_workspace_write_allows_writes_inside_the_workspace(self):
         """With `--sandbox workspace-write` a shell call can create a file in the workspace."""
         provider, sandbox = self.single(replies=[call("exec_command", {"cmd": "echo hi > made.txt"}, "sh-1"), say("done")])
         result = sandbox.exec("write a file", "--sandbox", "workspace-write")
         self.assertTrue(os.path.exists(os.path.join(sandbox.cwd, "made.txt")), result.output[-800:])
 
+    @unittest.skipIf(WINDOWS, "no sandbox on Windows without the sandbox service")
     def test_TN06_workspace_write_blocks_writes_outside_the_workspace(self):
         """With `--sandbox workspace-write` a shell call cannot write outside the workspace."""
         outside = os.path.join(os.path.expanduser("~"), f".hcodex-test-outside-{os.getpid()}")

@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -31,6 +32,18 @@ BIN = (
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TURN_TIMEOUT = float(os.environ.get("HCODEX_TEST_TIMEOUT", "60"))
+WINDOWS = sys.platform == "win32"
+MACOS = sys.platform == "darwin"
+
+
+def test_root_dir() -> str | None:
+    """Where throwaway homes go. hcodex refuses to create its helper binaries under the system
+    temporary directory (and says so on stdout), so on Windows they go under %LOCALAPPDATA%."""
+    if not WINDOWS:
+        return None
+    base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "hcodex-tests")
+    os.makedirs(base, exist_ok=True)
+    return base
 
 
 # ------------------------------------------------------------------ provider replies
@@ -281,22 +294,26 @@ class Sandbox:
     """A throwaway hcodex home and working directory. Never touches ~/.hcodex or ~/.codex."""
 
     def __init__(self, config: str = ""):
-        self.root = tempfile.mkdtemp(prefix="hcodex-test-")
+        self.root = tempfile.mkdtemp(prefix="hcodex-test-", dir=test_root_dir())
         self.home = os.path.join(self.root, "home")
         self.cwd = os.path.join(self.root, "work")
+        # A private user home too: hcodex reads ~/.agents/skills and friends from it, and the
+        # real one must never leak into (or be touched by) a test.
+        self.userhome = os.path.join(self.root, "userhome")
         os.makedirs(self.home)
         os.makedirs(self.cwd)
+        os.makedirs(self.userhome)
         self.write_config(config)
         self._servers: list[AppServer] = []
 
     def write_config(self, config: str):
-        with open(os.path.join(self.home, "config.toml"), "w") as f:
+        with open(os.path.join(self.home, "config.toml"), "w", encoding="utf-8", newline="\n") as f:
             f.write(config)
 
     def write(self, relative: str, text: str, base: str | None = None) -> str:
         path = os.path.join(base or self.home, relative)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         return path
 
@@ -307,11 +324,15 @@ class Sandbox:
         for name in ("HCODEX_PROXY_URL", "HCODEX_PROXY_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"):
             env.pop(name, None)
         env["CODEX_HOME"] = self.home
+        env["HOME"] = self.userhome
         for key, value in (extra or {}).items():
             if value is None:
                 env.pop(key, None)
             else:
                 env[key] = value
+        if WINDOWS:
+            # Rust's home_dir() reads USERPROFILE on Windows; keep it in step with HOME.
+            env["USERPROFILE"] = env.get("HOME", self.userhome)
         return env
 
     def run(self, *args: str, env: dict | None = None, timeout: float = TURN_TIMEOUT, cwd: str | None = None):
@@ -340,7 +361,7 @@ class Sandbox:
         )
         message = ""
         if os.path.exists(last):
-            with open(last) as f:
+            with open(last, encoding="utf-8", errors="replace") as f:
                 message = f.read()
         return ExecResult(code, output, message)
 

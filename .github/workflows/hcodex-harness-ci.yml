@@ -1,0 +1,156 @@
+# hcodex harness CI: on every push to my-harness, build hcodex on Linux and run the
+# harness test suite (scripts/harness-tests) against it, plus the Rust unit tests of
+# the harness patches. The suite needs no network and no real provider (MockProvider).
+#
+# This is the guard rail for the harness: a rebase that drops a patch, or an upstream
+# change that moves a hook point, fails here instead of on a real provider half a day
+# later. The release workflow runs the same suite on the macOS and Windows binaries.
+
+name: hcodex-harness-ci
+
+on:
+  push:
+    branches: ["my-harness"]
+    paths:
+      - "codex-rs/**"
+      - "scripts/harness-tests/**"
+      - "scripts/harness-test.sh"
+      - "hcodex-app/**"
+      - "docs/hcodex-skills/**"
+      - ".github/workflows/hcodex-harness-ci.yml"
+      - ".github/actions/setup-rusty-v8/**"
+  workflow_dispatch:
+
+concurrency:
+  group: hcodex-harness-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  harness-tests:
+    name: Harness test suite (Linux build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        working-directory: codex-rs
+        run: |
+          set -euo pipefail
+          channel="$(grep -E '^channel' rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain install "$channel" --profile minimal --no-self-update -c clippy -c rustfmt -c rust-src
+          rustc --version && cargo --version
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: codex-rs
+          key: hcodex-harness-ci-release
+          cache-on-failure: true
+
+      - name: Configure rusty_v8 prebuilt artifacts
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: Build hcodex (release)
+        shell: bash
+        working-directory: codex-rs
+        run: |
+          set -euo pipefail
+          STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
+          export STABLE_GIT_COMMIT
+          cargo build --release --bin hcodex --bin codex-code-mode-host
+          ./target/release/hcodex --version
+
+      # SC07 type-checks hcodex-app against the protocol of this very binary.
+      - name: Set up pnpm for the app type check
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          (cd hcodex-app && pnpm install --frozen-lockfile)
+
+      - name: Run the harness test suite
+        shell: bash
+        env:
+          HCODEX_BIN: ${{ github.workspace }}/codex-rs/target/release/hcodex
+        run: |
+          set -euo pipefail
+          python3 scripts/harness-tests/run.py --jobs 4 2>&1 | tee harness-tests.log
+          {
+            echo "## Harness tests (Linux, $(./codex-rs/target/release/hcodex --version))"
+            echo
+            echo '```'
+            grep -Ev '^ok ' harness-tests.log | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: harness-tests-log
+          path: harness-tests.log
+          retention-days: 7
+
+  harness-unit:
+    name: Rust unit tests of the harness patches
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        working-directory: codex-rs
+        run: |
+          set -euo pipefail
+          channel="$(grep -E '^channel' rust-toolchain.toml | cut -d'"' -f2)"
+          rustup toolchain install "$channel" --profile minimal --no-self-update -c clippy -c rustfmt -c rust-src
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: codex-rs
+          key: hcodex-harness-ci-debug
+          cache-on-failure: true
+
+      - name: Configure rusty_v8 prebuilt artifacts
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      # The same groups scripts/sync-upstream.sh gates an install on.
+      - name: cargo test (harness groups)
+        shell: bash
+        working-directory: codex-rs
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: |
+          set -euo pipefail
+          cargo test -q -p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
+          cargo test -q -p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests
+          cargo test -q -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -- --skip credential_export --skip credential_files_scope_token
+          cargo test -q -p codex-tui -- provider_setup command_popup

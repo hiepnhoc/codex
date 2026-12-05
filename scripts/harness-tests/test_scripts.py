@@ -7,7 +7,14 @@ import shutil
 import subprocess
 import unittest
 
-from harness_lib import BIN, REPO, HarnessTest, say
+from harness_lib import BIN, REPO, WINDOWS, HarnessTest, say
+
+BASH = shutil.which("bash") or "bash"
+
+
+def posix(path: str) -> str:
+    """A path bash on Windows (Git Bash) accepts: forward slashes."""
+    return path.replace("\\", "/")
 
 SCRIPTS = os.path.join(REPO, "scripts")
 APP = os.path.join(REPO, "hcodex-app")
@@ -24,7 +31,7 @@ class Scripts(HarnessTest):
         for script in SHELL_SCRIPTS:
             with self.subTest(script=os.path.basename(script)):
                 self.assertTrue(os.path.exists(script), f"missing {script}")
-                done = subprocess.run(["bash", "-n", script], capture_output=True, text=True)
+                done = subprocess.run([BASH, "-n", posix(script)], capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_SC02_shell_scripts_are_executable(self):
@@ -38,7 +45,7 @@ class Scripts(HarnessTest):
         _provider, sandbox = self.single(replies=[say("the answer mentions zebra-crossing-4417")])
         sandbox.exec("first question")
         done = subprocess.run(
-            [os.path.join(SCRIPTS, "hc-find-session.sh"), "zebra-crossing-4417"],
+            [BASH, posix(os.path.join(SCRIPTS, "hc-find-session.sh")), "zebra-crossing-4417"],
             env=sandbox.env(), capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -49,7 +56,7 @@ class Scripts(HarnessTest):
         _provider, sandbox = self.single()
         sandbox.exec("first question")
         done = subprocess.run(
-            [os.path.join(SCRIPTS, "hc-find-session.sh"), "no-such-keyword-9981"],
+            [BASH, posix(os.path.join(SCRIPTS, "hc-find-session.sh")), "no-such-keyword-9981"],
             env=sandbox.env(), capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -61,7 +68,7 @@ class Scripts(HarnessTest):
         self.assertTrue(skills, "no skills found under docs/hcodex-skills")
         for path in skills:
             with self.subTest(skill=os.path.basename(os.path.dirname(path))):
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     text = f.read()
                 self.assertTrue(text.startswith("---\n"), "SKILL.md has no front matter")
                 front = text.split("---\n", 2)[1]
@@ -70,7 +77,7 @@ class Scripts(HarnessTest):
 
     def test_SC08_app_sends_permissions_on_start_resume_and_fork(self):
         """The app passes its Chat/Code permissions on `thread/start`, `thread/resume` and `thread/fork` (see AS-18)."""
-        with open(os.path.join(APP, "src", "lib", "store.ts")) as f:
+        with open(os.path.join(APP, "src", "lib", "store.ts"), encoding="utf-8") as f:
             source = f.read()
         for method in ("thread/start", "thread/resume", "thread/fork"):
             with self.subTest(method=method):
@@ -83,7 +90,7 @@ class Scripts(HarnessTest):
         for name in ("Cargo.toml", "Cargo.lock", "LICENSE", "NOTICE", "src/main.rs"):
             with self.subTest(file=name):
                 self.assertTrue(os.path.exists(os.path.join(proxy, name)), f"missing proxies/fusebox/{name}")
-        with open(os.path.join(REPO, "proxies", "fusebox.upstream")) as f:
+        with open(os.path.join(REPO, "proxies", "fusebox.upstream"), encoding="utf-8") as f:
             meta = dict(line.strip().split("=", 1) for line in f if "=" in line and not line.startswith("#"))
         self.assertRegex(meta.get("url", ""), r"^https://")
         self.assertTrue(meta.get("ref"))
@@ -91,9 +98,9 @@ class Scripts(HarnessTest):
 
     def test_SC11_app_and_script_agree_on_the_bundled_proxy(self):
         """The app's built-in Fusebox entry and scripts/fusebox.sh name the same launchd job, address and provider."""
-        with open(os.path.join(APP, "src", "lib", "proxies.ts")) as f:
+        with open(os.path.join(APP, "src", "lib", "proxies.ts"), encoding="utf-8") as f:
             app = f.read()
-        with open(os.path.join(SCRIPTS, "fusebox.sh")) as f:
+        with open(os.path.join(SCRIPTS, "fusebox.sh"), encoding="utf-8") as f:
             script = f.read()
         for value in ("com.fusebox.proxy", "http://127.0.0.1:8317", "hibox", "Library/Logs/fusebox.log", ".local/bin/fusebox"):
             with self.subTest(value=value):
@@ -112,7 +119,7 @@ class Scripts(HarnessTest):
         """The desktop app's node scripts pass `node --check`."""
         for script in sorted(glob.glob(os.path.join(APP, "scripts", "*.mjs"))):
             with self.subTest(script=os.path.basename(script)):
-                done = subprocess.run(["node", "--check", script], capture_output=True, text=True)
+                done = subprocess.run([shutil.which("node") or "node", "--check", script], capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr)
 
     @unittest.skipUnless(
@@ -122,7 +129,9 @@ class Scripts(HarnessTest):
     def test_SC07_app_type_checks_against_this_binary(self):
         """The desktop app type-checks against the protocol types generated from this binary."""
         env = dict(os.environ, CODEX_BIN=BIN if os.path.isabs(BIN) else (shutil.which(BIN) or BIN))
-        generated = subprocess.run(["node", "scripts/gen-protocol.mjs"], cwd=APP, env=env, capture_output=True, text=True, timeout=180)
+        node = shutil.which("node") or "node"
+        pnpm = shutil.which("pnpm") or "pnpm"
+        generated = subprocess.run([node, "scripts/gen-protocol.mjs"], cwd=APP, env=env, capture_output=True, text=True, timeout=180)
         self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
-        checked = subprocess.run(["pnpm", "-s", "exec", "tsc", "--noEmit"], cwd=APP, env=env, capture_output=True, text=True, timeout=300)
+        checked = subprocess.run([pnpm, "-s", "exec", "tsc", "--noEmit"], cwd=APP, env=env, capture_output=True, text=True, timeout=300)
         self.assertEqual(checked.returncode, 0, (checked.stdout + checked.stderr)[-3000:])
