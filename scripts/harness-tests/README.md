@@ -1,0 +1,56 @@
+# hcodex harness tests
+
+What hcodex adds on top of upstream codex, checked from the outside: the suite runs the
+built `hcodex` binary against a scripted OpenAI-compatible provider (`MockProvider` in
+`harness_lib.py`) and asserts both what hcodex sends and what it does with the answer. No
+network, no real provider, no build step, never touches `~/.hcodex` or `~/.codex`.
+
+```bash
+scripts/harness-test.sh                   # every offline test against hcodex on PATH
+scripts/harness-test.sh path/to/hcodex    # a specific binary (fresh build, backup, CI artifact)
+scripts/harness-test.sh --live            # plus the checks of this machine's ~/.hcodex
+scripts/harness-test.sh --list            # every case: id, area, what it asserts
+scripts/harness-test.sh -k RT -k AS21     # a subset
+```
+
+## Where it runs
+
+| When | Where | Gate |
+|---|---|---|
+| Every push to `my-harness` touching the harness | `.github/workflows/hcodex-harness-ci.yml` (Linux build + this suite + the Rust unit tests of the patches) | red CI |
+| Every release (`hcodex-v*` tag) | `.github/workflows/hcodex-release.yml`, job `verify`, on the macOS and Windows binaries just built | no release until green |
+| Every upstream sync on the Mac | `scripts/sync-upstream.sh`, after the smoke test, before install | the old binary stays installed |
+
+## What each area guards (the harness invariants)
+
+The rows of "Khác gì so với codex gốc" in `HCODEX.md` each map to test ids here. When a
+harness feature changes, its tests change in the same commit; when a feature is added, it
+gets an id in the right area before it ships. A rebase that silently drops a patch turns
+one of these red.
+
+| Area | Invariant | Ids |
+|---|---|---|
+| ID | binary `hcodex`, home `~/.hcodex` (never `~/.codex`), default provider `local-proxy` and its model, bearer from `HCODEX_PROXY_API_KEY`, branding | ID01–ID08 |
+| RQ | neutral system prompt for every model family; no `namespace` tools reach the provider; multi-agent and MCP tools flattened and routed back; model id sent unchanged; streamed Responses call | RQ01–RQ08 |
+| TN | answer, shell round trip, sandbox read-only / workspace-write, resume, ephemeral, token usage | TN01–TN09 |
+| RT | 429 retried with `Retry-After`; endless 429 ends in an error; stream overload / rate limit retried; 400 and 401 not retried; 500 and cut streams retried; dead provider reported, bounded | RT01–RT11 |
+| MD | model list is the provider's (no bundled OpenAI catalog), effort ids folded, overrides (context window, effort, instructions, per provider), dead or missing list does not hang | MD01–MD16 |
+| PV | turn goes to the configured provider only; `-c`, profiles, `provider-credential`, `auth.command`, env key, inline bearer; keys never leak across providers; unknown provider reported | PV01–PV11 |
+| AG | sub-agent task as a plain `user` message; no `agent_message` items reach the provider; answer returns to the parent; default sub-agent model; a role on its own provider (flag on/off); role instructions; neutral opening | AG01–AG08 |
+| AS | the app-server contract `hcodex-app` is built on: sessions, permissions on start/resume/fork, items, usage, approvals, interrupt, thread list/read, provider switch by fork, per-turn model, sub-agents, `fs/*`, `fs/watch`, `command/exec`, pty, extension pages; plan events and item timestamps the transcript UI reads; the Windows conventions of the app | AS01–AS40 |
+| SC | scripts parse and are executable; `hc-find-session.sh`; shipped skills well formed; app type-checks against the binary; bundled proxy complete and no account data tracked | SC01–SC11 |
+| LV | this machine's `~/.hcodex` is coherent (`--live` only) | LV01–LV22 |
+
+## Writing a test
+
+- One behaviour per test, named `test_<AREA><NN>_<what_it_guards>`, first docstring line =
+  the row shown by `--list`. Ids are never reused.
+- Script the provider with `say()`, `call()`, `http_error()`, `stream_failed()`; read what
+  hcodex sent with `provider.turns()`, `system_texts()`, `tool_names()`, `output_for()`; drive the binary with
+  `sandbox.exec()` or `sandbox.app_server()`.
+- A behaviour that is wrong today but should hold: write the test, mark it
+  `@unittest.expectedFailure`, and note it in `HCODEX.md`. The runner reports it as a known
+  gap and tells you when it starts passing.
+- Platform-specific behaviour (Windows has no `/bin/sh` and no sandbox without the helper
+  service): guard with `unittest.skipUnless`/`skipIf` and say why in the reason string, so
+  the Windows run stays green and the skips stay visible in the summary.
