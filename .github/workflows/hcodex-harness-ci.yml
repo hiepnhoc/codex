@@ -91,6 +91,10 @@ jobs:
           set -euo pipefail
           STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
           export STABLE_GIT_COMMIT
+          # The restored cache can hold v8's build-script fingerprint without its extracted
+          # librusty_v8.a (run 3 failed with "could not find native static library rusty_v8").
+          # Dropping the build-script output makes it re-extract the prebuilt archive: seconds.
+          rm -rf target/release/build/v8-* target/release/.fingerprint/v8-*
           cargo build --release --bin hcodex --bin codex-code-mode-host
           df -h / | tail -1
           ./target/release/hcodex --version
@@ -179,6 +183,7 @@ jobs:
           RUST_MIN_STACK: "16777216"
         run: |
           set -euo pipefail
+          rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*   # see the build job
           cargo test -q -p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
           cargo test -q -p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests
           cargo test -q -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -- --skip credential_export --skip credential_files_scope_token
