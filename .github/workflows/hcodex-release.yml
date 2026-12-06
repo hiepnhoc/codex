@@ -161,6 +161,9 @@ jobs:
           done
           STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
           export STABLE_GIT_COMMIT
+          # A restored cache can hold v8's build-script fingerprint without the extracted
+          # librusty_v8.a (second 0.1.5 run: "could not find native static library rusty_v8").
+          rm -rf "target/$TARGET/release/build/v8-"* "target/$TARGET/release/.fingerprint/v8-"*
           cargo build --release --target "$TARGET" "${build_args[@]}"
 
       - name: Package
