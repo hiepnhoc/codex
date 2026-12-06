@@ -499,6 +499,10 @@ pub(crate) async fn run_turn(
     {
         world_state = updated;
     }
+    // hcodex: see `hcodex_turn_looks_unfinished`.
+    let mut hcodex_nudges: u8 = 0;
+    let mut hcodex_saw_tool_calls = false;
+    let mut hcodex_pending_nudge: Vec<InputQueueEntry> = Vec::new();
     let mut can_drain_pending_input = input.is_empty();
     if run_hooks_and_record_input_entries(
         &sess,
@@ -631,11 +635,17 @@ pub(crate) async fn run_turn(
             && sess
                 .work_budget()
                 .can_receive_turn_input(sess.thread_id(), &turn_context.sub_id);
-        let pending_input = if can_take_input {
+        let mut pending_input = if can_take_input {
             sess.take_for_sampling(&turn_context).await?
         } else {
             Vec::new()
         };
+        // hcodex: a nudge goes in front of whatever the user queued meanwhile.
+        if !hcodex_pending_nudge.is_empty() {
+            let mut queued = std::mem::take(&mut hcodex_pending_nudge);
+            queued.append(&mut pending_input);
+            pending_input = queued;
+        }
 
         // A tool continuation may have unread subscribed posts even without review mail.
         // A compaction retry keeps its original inputs and leaves new posts unread.
@@ -875,6 +885,7 @@ pub(crate) async fn run_turn(
                     final_answer,
                     trailing_commentary,
                 } = sampling_request_last_agent_message;
+                let hcodex_final_answer = final_answer.clone();
                 // Self-stop skips the follow-up that would normally replace progress with an answer.
                 let trailing_commentary = trailing_commentary.filter(|_| !worker_self_stop);
                 let sampling_request_last_agent_message =
@@ -884,6 +895,23 @@ pub(crate) async fn run_turn(
                     notify_messages: Some(notify_messages),
                     stop_ran: false,
                 };
+                if model_needs_follow_up {
+                    hcodex_saw_tool_calls = true;
+                } else if hcodex_saw_tool_calls
+                    && !worker_self_stop
+                    && !mailbox_preempted
+                    && hcodex_nudges < HCODEX_MAX_NUDGES
+                    && turn_context
+                        .config
+                        .features
+                        .enabled(Feature::HcodexUnfinishedTurnNudge)
+                    && !turn_context.provider.info().is_openai()
+                    && let Some(nudge) =
+                        hcodex_unfinished_turn_nudge(hcodex_final_answer.as_deref())
+                {
+                    hcodex_nudges += 1;
+                    hcodex_pending_nudge.push(hcodex_nudge_entry(&turn_context, nudge));
+                }
                 if model_needs_follow_up {
                     sess.accept_mailbox_delivery_for_current_turn(&turn_context)
                         .await;
@@ -924,7 +952,10 @@ pub(crate) async fn run_turn(
                 .await?;
                 // Self-stop suppresses the tool follow-up. Fresh input still runs after compaction.
                 let model_needs_follow_up = model_needs_follow_up && !worker_self_stop;
-                let needs_follow_up = model_needs_follow_up || has_pending_input || resume_prompt;
+                let needs_follow_up = model_needs_follow_up
+                    || has_pending_input
+                    || resume_prompt
+                    || !hcodex_pending_nudge.is_empty();
                 let token_limit_reached = token_status.token_limit_reached;
 
                 super::async_compaction::maybe_start(
@@ -2871,6 +2902,59 @@ fn hcodex_strip_leaked_tool_markup(
     item
 }
 
+/// hcodex: how many times one turn may be asked to continue.
+const HCODEX_MAX_NUDGES: u8 = 2;
+
+/// hcodex: a model that used tools and then ended its response with no tool call and no
+/// answer. Seen in the per-model bench: deepseek-3.2 stops at "Now let me check the client.py
+/// file:" (3 of 4 failed runs), minimax-m2.5 ends with an empty message (3 runs). Both are the
+/// model giving up the turn by accident, so the turn gets a short user message asking it to
+/// go on. Only two shapes count, to stay out of the way of real answers: an empty message,
+/// and a last line that ends in `:` or `...` (an announcement with nothing behind it).
+pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option<String> {
+    let text = final_answer.unwrap_or("").trim();
+    if text.is_empty() {
+        return Some(
+            "[hcodex] Your last reply was empty. If the task is done, give the final answer in plain text now; otherwise continue with the next tool call."
+                .to_string(),
+        );
+    }
+    let last_line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
+    let announced =
+        last_line.ends_with(':') || last_line.ends_with("...") || last_line.ends_with('…');
+    if !announced {
+        return None;
+    }
+    let shown: String = last_line.chars().take(120).collect();
+    Some(format!(
+        "[hcodex] Your last reply ended with \"{shown}\" and no action followed. Continue: make the tool call you announced, or if the task is done, give the final answer."
+    ))
+}
+
+/// The nudge as the next request's first input item. It is kept in the turn loop itself,
+/// not in the session's pending-input queue: after a final answer the turn no longer admits
+/// queued input (it is deferred to the next turn), which is exactly the case here.
+fn hcodex_nudge_entry(turn_context: &TurnContext, text: String) -> InputQueueEntry {
+    tracing::warn!(
+        provider = %turn_context.provider.info().name,
+        "turn ended mid-work after tool use; asking the model to continue"
+    );
+    let item = ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText { text }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    InputQueueEntry::from(TurnInput::ResponseItem(item.into()))
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum RealtimeEventText {
     Handoff(String, Option<MessagePhase>),
@@ -4370,3 +4454,7 @@ pub(crate) fn get_last_assistant_message_from_turn<'a>(
 #[cfg(test)]
 #[path = "turn_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hcodex_nudge_tests.rs"]
+mod hcodex_nudge_tests;

@@ -11,13 +11,15 @@ and recover from their own tool-call mistakes.
   model that never saw the apply_patch grammar falls back to, is repaired and applied.
 - A call to `read_mcp_resource` with an invented server name gets an error naming the servers
   that exist and pointing at the shell.
+- A model that used tools and then ends its turn mid-work ("Now let me check the file:") or with
+  an empty message is asked to continue; a turn without tools, or a real answer, is left alone.
 """
 
 import os
 import sys
 import unittest
 
-from harness_lib import WINDOWS, HarnessTest, Reply, _stream, call, call_item, find_tool, output_for, say, tool_names
+from harness_lib import WINDOWS, HarnessTest, Reply, _stream, call, call_item, find_tool, output_for, say, tool_names, user_texts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATCH = "*** Begin Patch\n*** Add File: made-by-patch.txt\n+hello from apply_patch\n+second line\n*** End Patch\n"
@@ -90,6 +92,38 @@ class RequestTools(HarnessTest):
         self.assertIn("unknown MCP server 'filesystem'", feedback, feedback)
         self.assertIn("echo", feedback, feedback)
         self.assertIn("shell", feedback, feedback)
+
+    def test_RQ15_a_turn_that_stops_mid_work_after_tool_use_is_nudged_to_continue(self):
+        """After a tool call, a message ending in `:` with no call behind it gets one more request with a nudge; the answer after it is the turn's answer."""
+        tool = call("exec_command", {"cmd": "echo hi"}, "c-1")
+        provider, sandbox = self.single(replies=[tool, say("Now let me check the client.py file:"), say("client.py is fine")])
+        result = sandbox.exec("check the file", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, f"{[len(t.get('input', [])) for t in turns]}\n{result.output[-800:]}")
+        nudge = [t for t in user_texts(turns[2]) if "[hcodex]" in t]
+        self.assertTrue(nudge, f"no nudge in request 3: {user_texts(turns[2])}")
+        self.assertIn("client.py file:", nudge[0])
+        self.assertEqual(result.last_message.strip(), "client.py is fine", result.output[-600:])
+
+    def test_RQ16_an_empty_final_message_after_tool_use_is_nudged(self):
+        """After a tool call, an empty message gets a nudge asking for the answer in plain text."""
+        tool = call("exec_command", {"cmd": "echo hi"}, "c-1")
+        provider, sandbox = self.single(replies=[tool, say(""), say("42")])
+        result = sandbox.exec("count", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, result.output[-800:])
+        self.assertTrue(any("[hcodex]" in t and "empty" in t for t in user_texts(turns[2])), user_texts(turns[2]))
+        self.assertEqual(result.last_message.strip(), "42", result.output[-600:])
+
+    def test_RQ17_a_plain_answer_or_a_turn_without_tools_is_not_nudged(self):
+        """No nudge for a finished answer after tools, nor for a tool-less reply that happens to end in `:`."""
+        tool = call("exec_command", {"cmd": "echo hi"}, "c-1")
+        provider, sandbox = self.single(replies=[tool, say("Done: the file is fine."), say("Options:"), say("never sent")])
+        sandbox.exec("check", "--dangerously-bypass-approvals-and-sandbox")
+        self.assertEqual(len(provider.turns()), 2)
+        result = sandbox.exec("list them", "--dangerously-bypass-approvals-and-sandbox")
+        self.assertEqual(len(provider.turns()), 3, result.output[-600:])
+        self.assertEqual(result.last_message.strip(), "Options:")
 
     def test_RQ11_leaked_tool_call_marker_is_cut_from_the_answer(self):
         """Text ending in a native tool-call opener (DeepSeek's `<|DSML|function_calls`) loses that tail; the words before it stay."""
