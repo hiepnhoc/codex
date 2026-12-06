@@ -34,6 +34,12 @@ pub(crate) struct FlattenedToolSpecs {
 /// The `custom` tool type (free text in, used by `apply_patch`) is as OpenAI-only as
 /// `namespace`: gateways drop it. Advertise it as a function whose single argument
 /// carries the text, which every tool-calling model can produce.
+/// The apply_patch grammar travels as the `format` of an OpenAI `custom` tool, which a
+/// function tool has no place for; models that never saw it answer with a unified diff.
+/// Spell the format out in the description instead (the input is also repaired on arrival,
+/// see `apply_patch_compat`).
+const APPLY_PATCH_FUNCTION_HELP: &str = "\n\nPatch format (one call may touch several files):\n*** Begin Patch\n*** Update File: path/to/file.py\n@@ def existing_function():\n unchanged context line\n-line to remove\n+line to add\n*** Add File: path/to/new_file.txt\n+every line of the new file, each starting with +\n*** Delete File: path/to/old_file.txt\n*** End Patch\nRules: paths are relative to the workspace; an `@@` line carries a few words of nearby code (a def/class line), never line numbers; put 1-3 unchanged lines around each change so it can be located; do not use `---`, `+++`, `diff --git` or `@@ -1,3 +1,4 @@` headers.";
+
 fn freeform_as_function_spec(tool: FreeformTool) -> ResponsesApiTool {
     let FreeformTool {
         name,
@@ -45,10 +51,15 @@ fn freeform_as_function_spec(tool: FreeformTool) -> ResponsesApiTool {
         "The complete input for this tool as plain text, in its {} syntax.",
         format.syntax
     )));
+    let help = if name == "apply_patch" {
+        APPLY_PATCH_FUNCTION_HELP
+    } else {
+        ""
+    };
     ResponsesApiTool {
         name,
         description: format!(
-            "{description}\n\nCall this as a function: put the entire text the tool expects into the `input` string argument, nothing else."
+            "{description}\n\nCall this as a function: put the entire text the tool expects into the `input` string argument, nothing else.{help}"
         ),
         strict: false,
         defer_loading,

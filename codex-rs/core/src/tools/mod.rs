@@ -1,3 +1,4 @@
+pub(crate) mod apply_patch_compat;
 mod approvals;
 pub(crate) mod call_trace;
 pub(crate) mod code_mode;
