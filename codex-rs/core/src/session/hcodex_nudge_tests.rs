@@ -24,6 +24,18 @@ fn an_announcement_with_nothing_behind_it_is_unfinished() {
     );
     assert!(hcodex_unfinished_turn_nudge(Some("Let me try the correct patch format...")).is_some());
     assert!(hcodex_unfinished_turn_nudge(Some("Đang kiểm tra tiếp…")).is_some());
+    // An announcement that ends in a period (deepseek-3.2, bench 2026-12-06).
+    for text in [
+        "Let me check the test file to understand what needs to remain working.",
+        "Now let me update the function.",
+        "I'll read client.py next.",
+        "Okay, I need to look at the tests first.",
+    ] {
+        assert!(
+            hcodex_unfinished_turn_nudge(Some(text)).is_some(),
+            "{text:?}"
+        );
+    }
 }
 
 #[test]
@@ -32,6 +44,10 @@ fn a_real_answer_is_left_alone() {
         "Done: the file is fine.",
         "orders/pricing.py:discount_for",
         "Let me know if you need anything else.",
+        "Let me know if you want the other variant.",
+        "I'll be honest: this is the only caller.",
+        "Should I also update the README?",
+        "The caller is discount_for. I will not change anything else.",
         "```\nfoo:\n```",
         "Steps:\n1. a\n2. b",
     ] {
