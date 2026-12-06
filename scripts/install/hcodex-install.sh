@@ -5,6 +5,7 @@
 #
 #   HCODEX_RELEASE=0.1.0 ...   install a specific version instead of latest
 #   HCODEX_INSTALL_DIR=...     where the binaries go (default ~/.hcodex/bin)
+#   HCODEX_BACKUP_DIR=...      where the old binaries are kept; HCODEX_NO_BACKUP=1 to skip
 #
 # Binaries land in ~/.hcodex/bin (same place scripts/sync-upstream.sh installs
 # to) and a symlink is put in ~/.cargo/bin or ~/.local/bin so `hcodex` is on
@@ -15,7 +16,8 @@ REPO="hiepnhoc/codex"
 RELEASE="${HCODEX_RELEASE:-latest}"
 HCODEX_HOME="${HOME}/.hcodex"
 INSTALL_DIR="${HCODEX_INSTALL_DIR:-$HCODEX_HOME/bin}"
-BACKUP_DIR="$HCODEX_HOME/backup"
+# HCODEX_BACKUP_DIR: where the previous binaries are copied; HCODEX_NO_BACKUP=1 skips the copy.
+BACKUP_DIR="${HCODEX_BACKUP_DIR:-$HCODEX_HOME/backup}"
 BINARIES="hcodex codex-code-mode-host"
 
 step() { printf '==> %s\n' "$1"; }
@@ -63,7 +65,7 @@ new_version="$("$tmp/x/hcodex" --version 2>/dev/null || true)"
 [ -n "$new_version" ] || fail "downloaded hcodex does not run"
 
 mkdir -p "$INSTALL_DIR"
-if [ -x "$INSTALL_DIR/hcodex" ]; then
+if [ -x "$INSTALL_DIR/hcodex" ] && [ "${HCODEX_NO_BACKUP:-0}" != "1" ]; then
   old_version="$("$INSTALL_DIR/hcodex" --version 2>/dev/null || echo unknown)"
   step "backup current ($old_version) -> $BACKUP_DIR"
   mkdir -p "$BACKUP_DIR"
