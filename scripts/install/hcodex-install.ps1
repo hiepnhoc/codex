@@ -4,6 +4,7 @@
 #
 #   $env:HCODEX_RELEASE = "0.1.0"      install a specific version instead of latest
 #   $env:HCODEX_INSTALL_DIR = "..."    where the binaries go (default %USERPROFILE%\.hcodex\bin)
+#   $env:HCODEX_BACKUP_DIR = "..."     where the old binaries are kept; HCODEX_NO_BACKUP=1 to skip
 #
 # Binaries land in %USERPROFILE%\.hcodex\bin, which is added to the user PATH.
 # The previous binaries are kept in %USERPROFILE%\.hcodex\backup. Works in
@@ -15,7 +16,10 @@ $Repo = "hiepnhoc/codex"
 $Release = if ([string]::IsNullOrWhiteSpace($env:HCODEX_RELEASE)) { "latest" } else { $env:HCODEX_RELEASE }
 $HcodexHome = Join-Path $env:USERPROFILE ".hcodex"
 $InstallDir = if ([string]::IsNullOrWhiteSpace($env:HCODEX_INSTALL_DIR)) { Join-Path $HcodexHome "bin" } else { $env:HCODEX_INSTALL_DIR }
-$BackupDir = Join-Path $HcodexHome "backup"
+# HCODEX_BACKUP_DIR: where the previous binaries are copied (default %USERPROFILE%\.hcodex\backup).
+# HCODEX_NO_BACKUP=1 skips the copy: the install is a ~500 MB write and a nearly full C: cannot hold two.
+$BackupDir = if ([string]::IsNullOrWhiteSpace($env:HCODEX_BACKUP_DIR)) { Join-Path $HcodexHome "backup" } else { $env:HCODEX_BACKUP_DIR }
+$NoBackup = ($env:HCODEX_NO_BACKUP -eq "1")
 $Binaries = @("hcodex", "codex-code-mode-host", "codex-windows-sandbox-setup", "codex-windows-sandbox-service", "codex-command-runner")
 
 function Step([string]$Message) { Write-Host "==> $Message" }
@@ -67,7 +71,7 @@ try {
     }
 
     $CurrentExe = Join-Path $InstallDir "hcodex.exe"
-    if (Test-Path -LiteralPath $CurrentExe) {
+    if ((Test-Path -LiteralPath $CurrentExe) -and -not $NoBackup) {
         $OldVersion = try { (& $CurrentExe --version 2>$null | Out-String).Trim() } catch { "unknown" }
         Step "backup current ($OldVersion) -> $BackupDir"
         New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
