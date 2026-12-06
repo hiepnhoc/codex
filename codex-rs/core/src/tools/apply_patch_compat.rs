@@ -86,8 +86,7 @@ fn looks_like_unified_diff(text: &str) -> bool {
     false
 }
 
-/// `@@ -12,7 +12,9 @@ def f():` carries line ranges apply_patch does not use; keep the
-/// function context, drop the ranges.
+/// `@@ -12,7 +12,9 @@ def f():` carries line ranges apply_patch does not use.
 fn has_unified_ranges(text: &str) -> bool {
     text.lines()
         .any(|line| unified_range_context(line).is_some())
@@ -106,10 +105,12 @@ fn unified_range_context(line: &str) -> Option<&str> {
     Some(rest[close + 3..].trim())
 }
 
+/// A unified hunk header becomes a bare `@@`: its function context usually repeats the
+/// hunk's first context line, and apply_patch would look for the chunk *after* a line that
+/// matches the `@@` text, so the chunk would miss. The hunk's own context lines locate it.
 fn rewrite_context_line(line: &str) -> String {
     match unified_range_context(line) {
-        Some("") => "@@".to_string(),
-        Some(context) => format!("@@ {context}"),
+        Some(_) => "@@".to_string(),
         None => line.to_string(),
     }
 }
@@ -170,13 +171,9 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
             }
             continue;
         }
-        if let Some(context) = unified_range_context(line) {
+        if unified_range_context(line).is_some() {
             if section == Section::Update {
-                out.push(if context.is_empty() {
-                    "@@".to_string()
-                } else {
-                    format!("@@ {context}")
-                });
+                out.push("@@".to_string());
             }
             continue;
         }
