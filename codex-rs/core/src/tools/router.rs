@@ -191,6 +191,13 @@ impl ToolRouter {
 
     /// hcodex: maps a call that arrived under a flattened name back to the
     /// namespaced tool it was registered as.
+    /// hcodex: a freeform tool (apply_patch) advertised to the model as a function. Its call
+    /// arrives as a function call, so its output has to go back as a function call output,
+    /// whatever payload the handler worked with.
+    pub(crate) fn responds_as_function(&self, tool_name: &ToolName) -> bool {
+        tool_name.is_default_namespace() && self.freeform_function_names.contains(&tool_name.name)
+    }
+
     pub(crate) fn canonicalize_flat_call(&self, mut call: ToolCall) -> ToolCall {
         if let Some(tool_name) =
             super::flat_namespaces::canonical_tool_name(&self.flat_tool_names, &call.tool_name)

@@ -39,6 +39,7 @@ use codex_extension_api::ToolCallOutcome;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::models::ResponseItem;
 use codex_tool_call_id::ToolCallId;
 
 struct ToolCallTimingGuard {
@@ -152,6 +153,10 @@ impl ToolCallRuntime {
     ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
         // hcodex: calls from flattened namespace tools arrive under the flat name.
         let call = self.step_context.tool_router.canonicalize_flat_call(call);
+        let responds_as_function = self
+            .step_context
+            .tool_router
+            .responds_as_function(&call.tool_name);
         let error_call = call.clone();
         let source = call.direct_source();
         let file_backed_tool_audio = self
@@ -193,6 +198,9 @@ impl ToolCallRuntime {
                     .metadata
                     .get_or_insert_default()
                     .delivered_assistant_message = Some(text.clone());
+            }
+            if responds_as_function {
+                response.item = hcodex_function_shaped_output(response.item);
             }
             recorder.attach_direct_call_to_output(&mut response.item, recorded_call, &context_ids);
             Ok(response)
@@ -652,6 +660,29 @@ impl Drop for ToolCallTimingGuard {
     }
 }
 
+/// hcodex: the output of a freeform tool that the model called as a function. The call in
+/// history is a `FunctionCall`, so a `CustomToolCallOutput` would be an orphan (and the call
+/// would be closed as "aborted" when history is normalized); send a `FunctionCallOutput`.
+pub(crate) fn hcodex_function_shaped_output(item: ResponseItem) -> ResponseItem {
+    match item {
+        ResponseItem::CustomToolCallOutput {
+            id,
+            call_id,
+            name: _,
+            output,
+            internal_chat_message_metadata_passthrough,
+        } => ResponseItem::FunctionCallOutput {
+            id,
+            call_id: Some(call_id),
+            name: None,
+            namespace: None,
+            output,
+            internal_chat_message_metadata_passthrough,
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +706,41 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tokio::sync::Notify;
     use tracing_test::internal::MockWriter;
+
+    #[test]
+    fn hcodex_freeform_function_output_goes_back_as_a_function_call_output() {
+        let output = codex_protocol::models::FunctionCallOutputPayload::from_text(
+            "Success. Updated the following files:\nA made-by-patch.txt".to_string(),
+        );
+        let item = hcodex_function_shaped_output(ResponseItem::CustomToolCallOutput {
+            id: None,
+            call_id: "patch-1".to_string(),
+            name: Some("apply_patch".to_string()),
+            output: output.clone(),
+            internal_chat_message_metadata_passthrough: None,
+        });
+        assert_eq!(
+            item,
+            ResponseItem::FunctionCallOutput {
+                id: None,
+                call_id: Some("patch-1".to_string()),
+                name: None,
+                namespace: None,
+                output,
+                internal_chat_message_metadata_passthrough: None,
+            }
+        );
+        // Other outputs are left alone.
+        let plain = ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: Some("x".to_string()),
+            name: None,
+            namespace: None,
+            output: codex_protocol::models::FunctionCallOutputPayload::from_text("ok".to_string()),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        assert_eq!(hcodex_function_shaped_output(plain.clone()), plain);
+    }
 
     #[test]
     fn direct_path_reasons_follow_namespace_resolution() {
