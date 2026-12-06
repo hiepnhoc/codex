@@ -272,6 +272,9 @@ pub enum Feature {
     EnableRequestCompression,
     /// Keep active sampling turns alive until a failed network connection recovers.
     UnboundedConnectionRetries,
+    /// hcodex: after tool use, a non-OpenAI model that ends its turn mid-sentence ("Now let me
+    /// check:") or with an empty message is asked once or twice to continue or answer.
+    HcodexUnfinishedTurnNudge,
     /// Start the managed network proxy for sandboxed sessions.
     NetworkProxy,
     /// Mask credentials and inject them through an already enabled network proxy.
@@ -1799,6 +1802,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::UnboundedConnectionRetries,
         key: "unbounded_connection_retries",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::HcodexUnfinishedTurnNudge,
+        key: "hcodex_unfinished_turn_nudge",
         stage: Stage::Stable,
         default_enabled: true,
     },
