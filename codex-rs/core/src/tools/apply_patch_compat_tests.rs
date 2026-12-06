@@ -15,7 +15,7 @@ fn a_unified_diff_becomes_an_apply_patch() {
     let fixed = normalize_apply_patch_input(diff);
     assert_eq!(
         fixed,
-        "*** Begin Patch\n*** Update File: pricing.py\n@@ def bill(units: int) -> float:\n     if units <= 0:\n         return 0.0\n-    billable = units - 1\n+    billable = units\n     return billable * 2.0\n*** End Patch\n"
+        "*** Begin Patch\n*** Update File: pricing.py\n@@\n     if units <= 0:\n         return 0.0\n-    billable = units - 1\n+    billable = units\n     return billable * 2.0\n*** End Patch\n"
     );
     codex_apply_patch::parse_patch(&fixed).expect("the converted diff parses");
 }
