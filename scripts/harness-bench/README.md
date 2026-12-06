@@ -1,0 +1,67 @@
+# hcodex harness bench
+
+How well does *this harness + that model* do real small coding tasks? The harness tests
+(`scripts/harness-tests`) prove the harness behaves; this bench measures the outcome per
+model, so a cheap model can be judged on evidence and every harness change can be compared
+before/after.
+
+```bash
+scripts/harness-bench/run.py --models hibox:gpt-6.1-sol,hibox:deepseek-3.2           # all tasks, once
+scripts/harness-bench/run.py --models hibox:gemini-3.8-flash --tasks fix-off-by-one --repeat 3
+scripts/harness-bench/run.py --list                                                   # the tasks
+scripts/harness-bench/run.py --report bench-results/2026-12-05T10-00-00                # re-print a run
+scripts/harness-bench/run.py --models @models.txt --resume bench-results/2026-12-05T10-00-00  # continue an interrupted run
+```
+
+Each model is `<provider>:<model>` from the real `~/.hcodex/config.toml` (so the bench uses
+the providers and credentials you already have; nothing is copied or committed), or `@file`
+with one per line. Add `--effort low|medium|high` to pin reasoning effort. `--jobs N` runs N
+models at the same time (a model's own attempts stay sequential), `--pause S` waits between
+attempts: the first full run with `--jobs 4` hit the provider's 429 limits on most models,
+`--jobs 2 --pause 3` did not. Set `TMP`/`TEMP` to a roomy drive on Windows: every attempt
+copies its task repo into a scratch folder there.
+
+## What a run does
+
+For every (model, task, repetition): copy `tasks/<task>/repo` to a scratch workspace, run
+`hcodex exec` there with `tasks/<task>/task.md` as the prompt, then run `tasks/<task>/check.py`
+in the workspace (real tests, no LLM judging). From the recorded session it reads how many
+tool calls the model made, how many came back as errors (bad JSON, unknown tool, rejected
+command), how many patches it applied, tokens in/out and wall time.
+
+Results go to `bench-results/<timestamp>/`: `results.jsonl` (one row per attempt) and
+`summary.md` (per model: pass rate, mean tokens, mean seconds, tool errors). Keep the folder
+in git only if you want history; it is git-ignored by default.
+
+## Tasks
+
+| Task | Measures | Scored by |
+|---|---|---|
+| `fix-off-by-one` | read a failing test, fix a one-line bug | `python3 -m unittest` passes |
+| `add-feature-parse-duration` | implement a function from a spec with edge cases | tests pass |
+| `rename-config-key` | a consistent change across three files | tests + grep for leftovers |
+| `find-the-caller` | code search; answer `file:function` | exact answer in the final message |
+
+Add a task: a folder with `task.md` (the prompt), `repo/` (starting state), `check.py`
+(exit 0 = pass; may read `LAST_MESSAGE` env for answer tasks). Keep tasks under a minute of
+model time; the bench is for comparing models and harness versions, not for stress.
+
+## Reading the numbers
+
+- Pass rate across repetitions is the headline. One run of one task says little.
+- `unavailable` (`?` in the task grid) means the provider refused the model; it is left out
+  of the pass rate rather than counted as a failure. The `reason` column says which kind:
+  `quota` (429, overload: try again later) or `incompatible` (a 400 on the request shape, an
+  unknown model id: the harness or the provider has to change). After two refusals in a row
+  the run stops asking that model. A `timeout` reason marks a scored failure that hit
+  `--timeout`.
+- Tool errors per task show how well the harness's tool protocol fits the model; a cheap
+  model with many `argument` errors needs the harness, not a bigger model.
+- Tokens and seconds give cost; combine with your provider's price yourself.
+
+## Caveats
+
+- On Windows without the sandbox service the bench runs `hcodex` with
+  `--dangerously-bypass-approvals-and-sandbox` inside the scratch workspace (otherwise every
+  command would wait for an approval nobody answers). macOS/Linux use `workspace-write`.
+- Sessions are recorded in your real `~/.hcodex/sessions` like any other `hcodex exec`.

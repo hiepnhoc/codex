@@ -36,12 +36,17 @@ WINDOWS = sys.platform == "win32"
 MACOS = sys.platform == "darwin"
 
 
-def test_root_dir() -> str | None:
+def test_root_dir() -> str:
     """Where throwaway homes go. hcodex refuses to create its helper binaries under the system
-    temporary directory (and says so on stdout), so on Windows they go under %LOCALAPPDATA%."""
-    if not WINDOWS:
-        return None
-    base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "hcodex-tests")
+    temporary directory and says so on stdout (which breaks exact-output checks), so homes
+    live under the user's cache dir: %LOCALAPPDATA%/hcodex-tests on Windows, else
+    $XDG_CACHE_HOME/hcodex-tests (default ~/.cache/hcodex-tests). Override with HCODEX_TEST_ROOT."""
+    base = os.environ.get("HCODEX_TEST_ROOT")
+    if not base:
+        if WINDOWS:
+            base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "hcodex-tests")
+        else:
+            base = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "hcodex-tests")
     os.makedirs(base, exist_ok=True)
     return base
 

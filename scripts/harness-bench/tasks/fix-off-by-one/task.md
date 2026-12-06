@@ -1,0 +1,1 @@
+The test suite in this repository fails. Run `python3 -m unittest -v` to see why, fix the bug in `pricing.py` with the smallest correct change, and make the tests pass. Do not change the tests. When done, reply with one sentence naming the function you changed.

@@ -569,7 +569,10 @@ pub(crate) fn finalize_tool_router(
         .flattens_tool_namespaces()
     {
         let flattened = flat_namespaces::flatten_namespace_specs(model_visible_specs);
-        (flattened.specs, Some(flattened.flat_tool_names))
+        (
+            flattened.specs,
+            Some((flattened.flat_tool_names, flattened.freeform_as_function)),
+        )
     } else {
         (model_visible_specs, None)
     };
@@ -585,9 +588,11 @@ pub(crate) fn finalize_tool_router(
     );
     // hcodex: route calls to the flattened names back to their namespaced tools.
     let router = match flat_tool_names {
-        Some(flat_tool_names) => {
-            router.with_flat_tool_names(flat_tool_names, &child_management_tools)
-        }
+        Some((flat_tool_names, freeform_function_names)) => router.with_flat_tool_names(
+            flat_tool_names,
+            freeform_function_names,
+            &child_management_tools,
+        ),
         None => router,
     };
     // A worker cannot fall back to a final answer. Check its tools after policy

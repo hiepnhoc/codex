@@ -2675,6 +2675,54 @@ async fn maybe_emit_pending_agent_message_start(
 }
 
 /// Agent messages are text-only today; concatenate all text entries.
+/// hcodex: openers of a model's native tool-call syntax that show up as plain text
+/// when a gateway does not translate them (DeepSeek through Fusebox ends a message
+/// with `<｜DSML｜function_calls`). The call itself arrives separately; the text is noise.
+const LEAKED_TOOL_MARKERS: &[&str] = &[
+    "<｜DSML｜",
+    "<|DSML|",
+    "<｜tool▁calls▁begin｜",
+    "<|tool_calls_begin|",
+    "<｜tool▁call▁begin｜",
+    "<|tool_call_begin|",
+];
+
+/// The text up to the first leaked marker, trimmed; `None` when there is nothing to strip.
+pub(super) fn strip_leaked_tool_markup(text: &str) -> Option<String> {
+    let cut = LEAKED_TOOL_MARKERS
+        .iter()
+        .filter_map(|marker| text.find(marker))
+        .min()?;
+    Some(text[..cut].trim_end().to_string())
+}
+
+/// Applies `strip_leaked_tool_markup` to a finished assistant message. OpenAI itself
+/// never emits these; every other provider may sit behind a translating gateway.
+fn hcodex_strip_leaked_tool_markup(
+    mut item: ResponseItem,
+    turn_context: &TurnContext,
+) -> ResponseItem {
+    if turn_context.provider.info().is_openai() {
+        return item;
+    }
+    if let ResponseItem::Message { role, content, .. } = &mut item
+        && role == "assistant"
+    {
+        for entry in content.iter_mut() {
+            if let ContentItem::OutputText { text, .. } = entry
+                && let Some(clean) = strip_leaked_tool_markup(text)
+            {
+                tracing::warn!(
+                    provider = %turn_context.provider.info().name,
+                    "stripped a leaked tool-call marker from an assistant message"
+                );
+                *text = clean;
+            }
+        }
+    }
+    item
+}
+
 pub(super) fn agent_message_text(item: &codex_protocol::items::AgentMessageItem) -> String {
     item.content
         .iter()
@@ -3498,6 +3546,7 @@ async fn try_run_sampling_request(
                 }
             }
             ResponseEvent::OutputItemDone(item) => {
+                let item = hcodex_strip_leaked_tool_markup(item, &turn_context);
                 between_items = true;
                 // Serving emits one final value immediately before this item's completion.
                 // After this handoff, the invocation/cell owns it independently of the stream.

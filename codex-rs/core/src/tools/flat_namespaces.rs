@@ -9,26 +9,85 @@
 //! calls that come back under the flat name are mapped to the namespaced tool
 //! before dispatch.
 
+use codex_tools::AdditionalProperties;
+use codex_tools::FreeformTool;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiNamespaceTool;
+use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_tools::code_mode_name_for_tool_name;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// Specs ready for the model plus the flat-name -> namespaced-name map used to
 /// route calls back.
 pub(crate) struct FlattenedToolSpecs {
     pub(crate) specs: Vec<ToolSpec>,
     pub(crate) flat_tool_names: BTreeMap<String, ToolName>,
+    /// Tools that are `custom` (freeform) for OpenAI but were advertised here as
+    /// functions taking one `input` string; their calls come back as functions
+    /// and are turned into custom payloads again before dispatch.
+    pub(crate) freeform_as_function: BTreeSet<String>,
+}
+
+/// The `custom` tool type (free text in, used by `apply_patch`) is as OpenAI-only as
+/// `namespace`: gateways drop it. Advertise it as a function whose single argument
+/// carries the text, which every tool-calling model can produce.
+fn freeform_as_function_spec(tool: FreeformTool) -> ResponsesApiTool {
+    let FreeformTool {
+        name,
+        description,
+        defer_loading,
+        format,
+    } = tool;
+    let input = JsonSchema::string(Some(format!(
+        "The complete input for this tool as plain text, in its {} syntax.",
+        format.syntax
+    )));
+    ResponsesApiTool {
+        name,
+        description: format!(
+            "{description}\n\nCall this as a function: put the entire text the tool expects into the `input` string argument, nothing else."
+        ),
+        strict: false,
+        defer_loading,
+        parameters: JsonSchema::object(
+            BTreeMap::from([("input".to_string(), input)]),
+            Some(vec!["input".to_string()]),
+            Some(AdditionalProperties::Boolean(false)),
+        ),
+        output_schema: None,
+    }
+}
+
+/// The text of a call to a freeform tool that arrived as a function call: the `input`
+/// argument when the arguments are a JSON object, a JSON string as is, else the raw
+/// arguments (a model that skipped the JSON wrapper still gets its patch applied).
+pub(crate) fn freeform_call_input(arguments: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(serde_json::Value::Object(mut fields)) => match fields.remove("input") {
+            Some(serde_json::Value::String(input)) => input,
+            Some(other) => other.to_string(),
+            None => arguments.to_string(),
+        },
+        Ok(serde_json::Value::String(input)) => input,
+        _ => arguments.to_string(),
+    }
 }
 
 pub(crate) fn flatten_namespace_specs(specs: Vec<ToolSpec>) -> FlattenedToolSpecs {
     let mut flat_specs = Vec::with_capacity(specs.len());
     let mut flat_tool_names = BTreeMap::new();
+    let mut freeform_as_function = BTreeSet::new();
     for spec in specs {
         let ToolSpec::Namespace(namespace) = spec else {
-            flat_specs.push(spec);
+            if let ToolSpec::Freeform(tool) = spec {
+                freeform_as_function.insert(tool.name.clone());
+                flat_specs.push(ToolSpec::Function(freeform_as_function_spec(tool)));
+            } else {
+                flat_specs.push(spec);
+            }
             continue;
         };
         for tool in namespace.tools {
@@ -42,7 +101,11 @@ pub(crate) fn flatten_namespace_specs(specs: Vec<ToolSpec>) -> FlattenedToolSpec
                 ResponsesApiNamespaceTool::Custom(mut tool) => {
                     let tool_name = ToolName::namespaced(namespace.name.clone(), tool.name.clone());
                     tool.name = code_mode_name_for_tool_name(&tool_name);
-                    (tool_name, ToolSpec::Freeform(tool))
+                    freeform_as_function.insert(tool.name.clone());
+                    (
+                        tool_name,
+                        ToolSpec::Function(freeform_as_function_spec(tool)),
+                    )
                 }
             };
             flat_tool_names.insert(spec.name().to_string(), tool_name);
@@ -52,6 +115,7 @@ pub(crate) fn flatten_namespace_specs(specs: Vec<ToolSpec>) -> FlattenedToolSpec
     FlattenedToolSpecs {
         specs: flat_specs,
         flat_tool_names,
+        freeform_as_function,
     }
 }
 

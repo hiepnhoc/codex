@@ -34,6 +34,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
@@ -109,6 +110,8 @@ pub struct ToolRouter {
     /// hcodex: flat function name -> namespaced tool, for providers that got
     /// namespace tool specs flattened (see `flat_namespaces`).
     flat_tool_names: BTreeMap<String, ToolName>,
+    /// hcodex: freeform tools advertised as functions (see tools::flat_namespaces).
+    freeform_function_names: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +163,7 @@ impl ToolRouter {
             tool_namespaces_info,
             can_manage_children: false,
             flat_tool_names: BTreeMap::new(),
+            freeform_function_names: BTreeSet::new(),
         };
         router.can_manage_children = !child_management_tools.is_empty()
             && child_management_tools
@@ -173,9 +177,11 @@ impl ToolRouter {
     pub(crate) fn with_flat_tool_names(
         mut self,
         flat_tool_names: BTreeMap<String, ToolName>,
+        freeform_function_names: BTreeSet<String>,
         child_management_tools: &[ToolName],
     ) -> Self {
         self.flat_tool_names = flat_tool_names;
+        self.freeform_function_names = freeform_function_names;
         self.can_manage_children = !child_management_tools.is_empty()
             && child_management_tools
                 .iter()
@@ -349,10 +355,21 @@ impl ToolRouter {
                         std::mem::take(call_id),
                     )
                 };
+                // hcodex: a freeform tool advertised as a function comes back as a
+                // function call; hand its handler the custom payload it expects.
+                let payload = if tool_name.is_default_namespace()
+                    && self.freeform_function_names.contains(&tool_name.name)
+                {
+                    ToolPayload::Custom {
+                        input: super::flat_namespaces::freeform_call_input(&arguments),
+                    }
+                } else {
+                    ToolPayload::Function { arguments }
+                };
                 Ok(Some(ToolCall {
                     tool_name,
                     call_id: call_id.into(),
-                    payload: ToolPayload::Function { arguments },
+                    payload,
                     encrypted_function_args,
                     native_call: retain_native_call.then(|| Arc::new(item)),
                 }))
