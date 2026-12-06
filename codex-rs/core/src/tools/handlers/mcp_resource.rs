@@ -87,8 +87,18 @@ fn resolve_resource_server<'a>(
         None => catalog.server_by_name(server),
     }
     .ok_or_else(|| {
+        // hcodex: cheap models invent servers ("filesystem", "workspace") to read files.
+        // Name what exists and point at the shell, so the next call can be right.
+        let mut known: Vec<&str> = catalog.servers().map(|(key, _)| key.name()).collect();
+        known.sort_unstable();
+        known.dedup();
+        let known = if known.is_empty() {
+            "none are configured".to_string()
+        } else {
+            known.join(", ")
+        };
         FunctionCallError::RespondToModel(format!(
-            "unknown MCP server '{server}' for the selected environment"
+            "unknown MCP server '{server}' for the selected environment. Configured MCP servers: {known}. To read or search files in the workspace use the shell tool (e.g. cat, sed -n, grep) or apply_patch to edit."
         ))
     })?;
     let key = registration.key();

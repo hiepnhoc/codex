@@ -367,9 +367,13 @@ impl ToolRouter {
                 let payload = if tool_name.is_default_namespace()
                     && self.freeform_function_names.contains(&tool_name.name)
                 {
-                    ToolPayload::Custom {
-                        input: super::flat_namespaces::freeform_call_input(&arguments),
-                    }
+                    let input = super::flat_namespaces::freeform_call_input(&arguments);
+                    let input = if tool_name.name == "apply_patch" {
+                        super::apply_patch_compat::normalize_apply_patch_input(&input).into_owned()
+                    } else {
+                        input
+                    };
+                    ToolPayload::Custom { input }
                 } else {
                     ToolPayload::Function { arguments }
                 };

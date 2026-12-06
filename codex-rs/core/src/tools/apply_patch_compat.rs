@@ -1,0 +1,222 @@
+//! hcodex: make `apply_patch` input from cheap, non-OpenAI models parse.
+//!
+//! Models that never saw the apply_patch grammar (it travels as a Lark definition of the
+//! OpenAI `custom` tool type, which gateways drop) answer with what they know: a unified
+//! diff (`--- a/x`, `+++ b/x`, `@@ -1,3 +1,4 @@`), a patch in a Markdown fence, or hunks
+//! without the `*** Begin Patch` / `*** End Patch` lines. In the per-model bench (12/2026)
+//! deepseek-3.2 and minimax-m2.5 lost every file-editing task this way while the same
+//! models passed with shell edits. The content is right; only the envelope is wrong, so the
+//! envelope is repaired here before the patch is parsed. Input that is already a valid
+//! apply_patch is returned untouched.
+
+use std::borrow::Cow;
+
+const BEGIN: &str = "*** Begin Patch";
+const END: &str = "*** End Patch";
+
+/// Repair the envelope of an `apply_patch` input a model wrote in another diff dialect.
+pub(crate) fn normalize_apply_patch_input(input: &str) -> Cow<'_, str> {
+    let text = strip_code_fence(input);
+    let trimmed = text.trim_matches(['\n', '\r', ' ']);
+    if trimmed.starts_with(BEGIN)
+        && trimmed.trim_end().ends_with(END)
+        && !has_unified_ranges(trimmed)
+    {
+        return Cow::Borrowed(input);
+    }
+
+    let body: Vec<String> = if looks_like_unified_diff(trimmed) {
+        unified_diff_to_hunks(trimmed)
+    } else {
+        trimmed
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| *line != BEGIN && *line != END)
+            .map(rewrite_context_line)
+            .collect()
+    };
+    if body.is_empty() || !body.iter().any(|line| is_hunk_header(line)) {
+        // Nothing recognizable: let the parser report the real problem.
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len() + 40);
+    out.push_str(BEGIN);
+    out.push('\n');
+    for line in body {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(END);
+    out.push('\n');
+    Cow::Owned(out)
+}
+
+fn strip_code_fence(input: &str) -> &str {
+    let trimmed = input.trim();
+    if !trimmed.starts_with("```") {
+        return input;
+    }
+    let Some(first_newline) = trimmed.find('\n') else {
+        return input;
+    };
+    let inner = &trimmed[first_newline + 1..];
+    match inner.rfind("```") {
+        Some(close) => &inner[..close],
+        None => inner,
+    }
+}
+
+fn is_hunk_header(line: &str) -> bool {
+    line.starts_with("*** Add File: ")
+        || line.starts_with("*** Update File: ")
+        || line.starts_with("*** Delete File: ")
+}
+
+fn looks_like_unified_diff(text: &str) -> bool {
+    let mut saw_old = false;
+    for line in text.lines() {
+        if line.starts_with("--- ") {
+            saw_old = true;
+        } else if saw_old && line.starts_with("+++ ") {
+            return true;
+        } else if line.starts_with("diff --git ") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `@@ -12,7 +12,9 @@ def f():` carries line ranges apply_patch does not use; keep the
+/// function context, drop the ranges.
+fn has_unified_ranges(text: &str) -> bool {
+    text.lines()
+        .any(|line| unified_range_context(line).is_some())
+}
+
+fn unified_range_context(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("@@ -")?;
+    let close = rest.find(" @@")?;
+    let ranges = &rest[..close];
+    if !ranges
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ',' || c == ' ' || c == '+' || c == '-')
+    {
+        return None;
+    }
+    Some(rest[close + 3..].trim())
+}
+
+fn rewrite_context_line(line: &str) -> String {
+    match unified_range_context(line) {
+        Some("") => "@@".to_string(),
+        Some(context) => format!("@@ {context}"),
+        None => line.to_string(),
+    }
+}
+
+fn strip_diff_prefix(path: &str) -> &str {
+    let path = path.trim();
+    let path = path.split('\t').next().unwrap_or(path).trim();
+    path.strip_prefix("a/")
+        .or_else(|| path.strip_prefix("b/"))
+        .unwrap_or(path)
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Section {
+    Update,
+    Add,
+    Delete,
+}
+
+/// Turn `--- a/x` / `+++ b/x` / `@@` blocks into apply_patch hunks.
+fn unified_diff_to_hunks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut old_path: Option<&str> = None;
+    let mut section = Section::Update;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("\\ No newline")
+        {
+            continue;
+        }
+        if line == BEGIN || line == END {
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("--- ") {
+            old_path = Some(path);
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ ") {
+            let new = strip_diff_prefix(path);
+            let old = old_path.take().map(strip_diff_prefix);
+            section = Section::Update;
+            match (old, new) {
+                (Some("/dev/null"), new) => {
+                    out.push(format!("*** Add File: {new}"));
+                    section = Section::Add;
+                }
+                (Some(old), "/dev/null") => {
+                    out.push(format!("*** Delete File: {old}"));
+                    section = Section::Delete;
+                }
+                (Some(old), new) if old != new && !old.is_empty() => {
+                    out.push(format!("*** Update File: {old}"));
+                    out.push(format!("*** Move to: {new}"));
+                }
+                (_, new) => out.push(format!("*** Update File: {new}")),
+            }
+            continue;
+        }
+        if let Some(context) = unified_range_context(line) {
+            if section == Section::Update {
+                out.push(if context.is_empty() {
+                    "@@".to_string()
+                } else {
+                    format!("@@ {context}")
+                });
+            }
+            continue;
+        }
+        match section {
+            Section::Add => {
+                if line.starts_with('+') {
+                    out.push(line.to_string());
+                }
+                continue;
+            }
+            // A deleted file's old lines carry nothing apply_patch needs.
+            Section::Delete if !is_hunk_header(line) => continue,
+            _ => {}
+        }
+        if line.starts_with('+')
+            || line.starts_with('-')
+            || line.starts_with(' ')
+            || line.starts_with("@@")
+            || line.is_empty()
+        {
+            // An empty line inside a hunk is an empty context line.
+            out.push(if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            });
+        } else if is_hunk_header(line) || line.starts_with("*** ") {
+            out.push(line.to_string());
+        } else {
+            // Prose between hunks (a model explaining itself): drop it.
+        }
+    }
+    // Trailing empty context lines added for a blank line at the end of the text are harmless
+    // only if the file has them; drop them to be safe.
+    while out.last().map(|l| l == " ").unwrap_or(false) {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "apply_patch_compat_tests.rs"]
+mod tests;

@@ -7,14 +7,26 @@ and recover from their own tool-call mistakes.
   `<｜DSML｜function_calls`) is cut off the message.
 - A tool call with arguments that are not JSON gets an error back the model can act on,
   and the turn goes on instead of dying.
+- A patch written as a unified diff (`--- a/x`, `+++ b/x`, `@@ -1,3 +1,4 @@`), the dialect a
+  model that never saw the apply_patch grammar falls back to, is repaired and applied.
+- A call to `read_mcp_resource` with an invented server name gets an error naming the servers
+  that exist and pointing at the shell.
 """
 
 import os
+import sys
 import unittest
 
 from harness_lib import WINDOWS, HarnessTest, Reply, _stream, call, call_item, find_tool, output_for, say, tool_names
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 PATCH = "*** Begin Patch\n*** Add File: made-by-patch.txt\n+hello from apply_patch\n+second line\n*** End Patch\n"
+UNIFIED_DIFF = (
+    "diff --git a/pricing.py b/pricing.py\n--- a/pricing.py\n+++ b/pricing.py\n"
+    "@@ -1,3 +1,3 @@ def bill(units):\n def bill(units):\n-    return units - 1\n+    return units\n"
+)
+PRICING = "def bill(units):\n    return units - 1\n"
+BYPASS = ["--dangerously-bypass-approvals-and-sandbox"] if WINDOWS else ["--sandbox", "workspace-write"]
 
 
 class RequestTools(HarnessTest):
@@ -49,6 +61,35 @@ class RequestTools(HarnessTest):
         # custom_tool_call_output would be an orphan and the call would be closed as "aborted").
         self.assertIn("Success", output_for(turns[1], "patch-1") or "", f"outputs: {[i.get('type') for i in turns[1].get('input', []) if isinstance(i, dict)]}")
         self.assertNotIn("custom_tool_call_output", [i.get("type") for i in turns[1].get("input", []) if isinstance(i, dict)])
+
+    def test_RQ13_a_unified_diff_in_apply_patch_is_repaired_and_applied(self):
+        """`apply_patch` with a unified diff as input (what a model without the grammar writes) edits the file and reports Success."""
+        provider, sandbox = self.single(replies=[call("apply_patch", {"input": UNIFIED_DIFF}, "patch-2"), say("done")])
+        with open(os.path.join(sandbox.cwd, "pricing.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(PRICING)
+        result = sandbox.exec("fix the off-by-one", *BYPASS)
+        with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "def bill(units):\n    return units\n", result.output[-800:])
+        turns = provider.turns()
+        self.assertGreaterEqual(len(turns), 2, result.output[-800:])
+        self.assertIn("Success", output_for(turns[1], "patch-2") or "", output_for(turns[1], "patch-2"))
+
+    def test_RQ14_an_invented_mcp_server_gets_the_real_server_names_back(self):
+        """`read_mcp_resource` with a server that does not exist answers with the configured servers and a pointer to the shell."""
+        mcp = (
+            "[mcp_servers.echo]\n"
+            f'command = "{sys.executable.replace(chr(92), "/")}"\n'
+            f'args = ["{os.path.join(HERE, "mcp_echo.py").replace(chr(92), "/")}"]\n'
+        )
+        bad = call("read_mcp_resource", {"server": "filesystem", "uri": "file:///tmp/x.py"}, "res-1")
+        provider, sandbox = self.single(config_extra=mcp, replies=[bad, say("ok")])
+        result = sandbox.exec("read it", *BYPASS)
+        turns = provider.turns()
+        self.assertGreaterEqual(len(turns), 2, result.output[-800:])
+        feedback = output_for(turns[1], "res-1") or ""
+        self.assertIn("unknown MCP server 'filesystem'", feedback, feedback)
+        self.assertIn("echo", feedback, feedback)
+        self.assertIn("shell", feedback, feedback)
 
     def test_RQ11_leaked_tool_call_marker_is_cut_from_the_answer(self):
         """Text ending in a native tool-call opener (DeepSeek's `<|DSML|function_calls`) loses that tail; the words before it stay."""

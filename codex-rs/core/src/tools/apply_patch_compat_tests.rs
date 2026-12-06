@@ -1,0 +1,67 @@
+use super::normalize_apply_patch_input;
+use pretty_assertions::assert_eq;
+
+#[test]
+fn a_valid_apply_patch_is_left_alone() {
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@ def f():\n-    return 1\n+    return 2\n*** End Patch\n";
+    assert_eq!(normalize_apply_patch_input(patch), patch);
+    let parsed = codex_apply_patch::parse_patch(patch).expect("parses");
+    assert_eq!(parsed.hunks.len(), 1);
+}
+
+#[test]
+fn a_unified_diff_becomes_an_apply_patch() {
+    let diff = "diff --git a/pricing.py b/pricing.py\nindex 1..2 100644\n--- a/pricing.py\n+++ b/pricing.py\n@@ -7,7 +7,7 @@ def bill(units: int) -> float:\n     if units <= 0:\n         return 0.0\n-    billable = units - 1\n+    billable = units\n     return billable * 2.0\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: pricing.py\n@@ def bill(units: int) -> float:\n     if units <= 0:\n         return 0.0\n-    billable = units - 1\n+    billable = units\n     return billable * 2.0\n*** End Patch\n"
+    );
+    codex_apply_patch::parse_patch(&fixed).expect("the converted diff parses");
+}
+
+#[test]
+fn a_unified_diff_can_add_and_delete_files() {
+    let diff = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Add File: new.txt\n+hello\n+world\n*** Delete File: old.txt\n*** End Patch\n"
+    );
+    let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+    assert_eq!(parsed.hunks.len(), 2);
+}
+
+#[test]
+fn line_ranges_inside_an_apply_patch_are_dropped() {
+    let patch = "*** Begin Patch\n*** Update File: durations.py\n@@ -5,7 +5,31 @@\n-    raise NotImplementedError\n+    return 1\n*** End Patch\n";
+    let fixed = normalize_apply_patch_input(patch);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: durations.py\n@@\n-    raise NotImplementedError\n+    return 1\n*** End Patch\n"
+    );
+    codex_apply_patch::parse_patch(&fixed).expect("parses");
+}
+
+#[test]
+fn missing_begin_and_end_lines_and_a_code_fence_are_repaired() {
+    let patch = "```patch\n*** Update File: a.py\n@@ def f():\n-    return 1\n+    return 2\n```\n";
+    assert_eq!(
+        normalize_apply_patch_input(patch),
+        "*** Begin Patch\n*** Update File: a.py\n@@ def f():\n-    return 1\n+    return 2\n*** End Patch\n"
+    );
+    let no_end = "*** Begin Patch\n*** Add File: x.txt\n+one\n";
+    assert_eq!(
+        normalize_apply_patch_input(no_end),
+        "*** Begin Patch\n*** Add File: x.txt\n+one\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn text_that_is_not_a_patch_at_all_is_passed_through_for_the_real_error() {
+    assert_eq!(
+        normalize_apply_patch_input("please edit the file"),
+        "please edit the file"
+    );
+    assert_eq!(normalize_apply_patch_input(""), "");
+}
