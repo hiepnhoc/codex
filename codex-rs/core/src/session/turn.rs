@@ -2738,22 +2738,44 @@ fn hcodex_strip_leaked_tool_markup(
         && role == "assistant"
     {
         for entry in content.iter_mut() {
-            if let ContentItem::OutputText { text, .. } = entry
-                && let Some(clean) = strip_leaked_tool_markup(text)
-            {
-                tracing::warn!(
-                    provider = %turn_context.provider.info().name,
-                    "stripped a leaked tool-call marker from an assistant message"
-                );
-                *text = clean;
+            if let ContentItem::OutputText { text, .. } = entry {
+                if let Some(clean) = strip_leaked_tool_markup(text) {
+                    tracing::warn!(
+                        provider = %turn_context.provider.info().name,
+                        "stripped a leaked tool-call marker from an assistant message"
+                    );
+                    *text = clean;
+                }
+                if let Some(clean) = strip_leaked_reasoning_tags(text) {
+                    *text = clean;
+                }
             }
         }
     }
     item
 }
 
+/// hcodex: DeepSeek's reasoning delimiters left in the visible text by a gateway that
+/// removed the thinking itself ("Now let's run the tests again:</think>"). The tags go, the
+/// words stay; `None` when there is nothing to remove.
+pub(super) fn strip_leaked_reasoning_tags(text: &str) -> Option<String> {
+    const TAGS: &[&str] = &["</think>", "<think>", "</thinking>", "<thinking>"];
+    if !TAGS.iter().any(|tag| text.contains(tag)) {
+        return None;
+    }
+    let mut clean = text.to_string();
+    for tag in TAGS {
+        clean = clean.replace(tag, "");
+    }
+    Some(clean.trim_end().to_string())
+}
+
 /// hcodex: how many times one turn may be asked to continue.
-const HCODEX_MAX_NUDGES: u8 = 2;
+/// deepseek-3.2 through Fusebox drops roughly every other step (the message arrives, the
+/// tool call behind it does not), so a ten-step task needs more than two reminders. Each
+/// nudge costs one request; the announcement rule keeps them to turns the model itself
+/// said were unfinished.
+const HCODEX_MAX_NUDGES: u8 = 5;
 
 /// hcodex: a model that used tools and then ended its response with no tool call and no
 /// answer. Seen in the per-model bench: deepseek-3.2 stops at "Now let me check the client.py
@@ -2763,7 +2785,8 @@ const HCODEX_MAX_NUDGES: u8 = 2;
 /// and a last line that announces an action (`hcodex_line_announces_an_action`).
 pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option<String> {
     let text = final_answer.unwrap_or("").trim();
-    if text.is_empty() {
+    // minimax-m2.5 answers with the literal word "(empty)" when its answer stayed in reasoning.
+    if text.is_empty() || matches!(text, "(empty)" | "(none)" | "(no output)") {
         return Some(
             "[hcodex] Your last reply was empty. If the task is done, give the final answer in plain text now; otherwise continue with the next tool call."
                 .to_string(),

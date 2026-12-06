@@ -125,6 +125,13 @@ class RequestTools(HarnessTest):
         self.assertEqual(len(provider.turns()), 3, result.output[-600:])
         self.assertEqual(result.last_message.strip(), "Options:")
 
+    def test_RQ18_leaked_reasoning_tags_are_removed_from_the_answer(self):
+        """A `</think>` a gateway left in the visible text (DeepSeek) is removed; the words stay."""
+        provider, sandbox = self.single(replies=[say("Now let's run the tests again:</think>\n\nAll green.")])
+        result = sandbox.exec("run them")
+        self.assertEqual(result.last_message.strip(), "Now let's run the tests again:\n\nAll green.", result.output[-600:])
+        self.assertNotIn("</think>", result.output)
+
     def test_RQ11_leaked_tool_call_marker_is_cut_from_the_answer(self):
         """Text ending in a native tool-call opener (DeepSeek's `<|DSML|function_calls`) loses that tail; the words before it stay."""
         provider, sandbox = self.single(replies=[say("I will look at the folder first.\n\n<｜DSML｜function_calls")])

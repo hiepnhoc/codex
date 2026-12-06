@@ -1,9 +1,16 @@
 use super::hcodex_unfinished_turn_nudge;
+use super::strip_leaked_reasoning_tags;
 use pretty_assertions::assert_eq;
 
 #[test]
 fn an_empty_or_missing_final_message_asks_for_the_answer() {
-    for text in [None, Some(""), Some("  \n ")] {
+    for text in [
+        None,
+        Some(""),
+        Some("  \n "),
+        Some("  (empty)"),
+        Some("(none)"),
+    ] {
         let nudge = hcodex_unfinished_turn_nudge(text).expect("empty message is unfinished");
         assert!(
             nudge.starts_with("[hcodex] Your last reply was empty."),
@@ -60,4 +67,17 @@ fn the_quoted_line_is_capped() {
     let long = format!("{}:", "x".repeat(500));
     let nudge = hcodex_unfinished_turn_nudge(Some(&long)).expect("ends with a colon");
     assert!(nudge.len() < 400, "{}", nudge.len());
+}
+
+#[test]
+fn leaked_reasoning_tags_are_removed_and_clean_text_is_untouched() {
+    assert_eq!(
+        strip_leaked_reasoning_tags("Now let's run the tests again:</think>"),
+        Some("Now let's run the tests again:".to_string())
+    );
+    assert_eq!(
+        strip_leaked_reasoning_tags("<think>hm</think>The caller is discount_for."),
+        Some("hmThe caller is discount_for.".to_string())
+    );
+    assert_eq!(strip_leaked_reasoning_tags("plain answer"), None);
 }
