@@ -21,6 +21,7 @@ use codex_models_manager::manager::ModelsEndpointResponse;
 use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
+use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelVisibility;
@@ -298,6 +299,11 @@ pub(crate) fn model_info_for(
     }
     info.context_window = Some(metadata.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW));
     info.max_context_window = None;
+    // hcodex: every proxy model gets `apply_patch`. Providers that do not speak the
+    // Responses extensions receive it as a plain function (tools::flat_namespaces),
+    // so file edits come back as structured changes instead of shell commands that
+    // a weaker model gets wrong and Windows cannot run at all.
+    info.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
     // These entries are authoritative for the proxy, not a guess.
     // Upstream now tracks metadata provenance as `ModelOrigin` on the catalog entry
     // (dc40446064); proxy catalog entries are `Provider` origin by construction.

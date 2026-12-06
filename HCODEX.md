@@ -505,6 +505,28 @@ Lưu ý Windows native: hooks, `scripts/*.sh`, `ocr-safe.sh` của harness là b
 **Git for Windows** để có `bash` trên PATH; sandbox dùng helper Windows đi kèm zip. Bản
 Linux/WSL2 không còn trong release (build từ source theo mục dưới nếu cần).
 
+## Model rẻ code tốt: apply_patch dạng function, lọc tool-call rơi vào text, bench theo model (05/12/2026)
+
+Mục tiêu của hcodex là dùng model rẻ (Gemini, DeepSeek, GLM...) qua proxy mà vẫn code được. Ba
+việc đầu của lộ trình đó:
+
+| Việc | Ở đâu | Vì sao |
+|---|---|---|
+| `apply_patch` cho mọi model qua proxy, dạng **function** một tham số `input` | `model-provider/src/local_proxy_models.rs` (gán `apply_patch_tool_type`), `core/src/tools/flat_namespaces.rs` (`freeform_as_function_spec`, `freeform_call_input`), `router.rs` (`freeform_function_names`: call trả về dạng function được đổi lại thành payload `Custom` cho handler) | Upstream chỉ còn kiểu `Freeform` (tool `custom` của OpenAI), gateway bỏ qua kiểu đó nên model qua proxy không có `apply_patch`, phải sửa file bằng shell: gpt-6.1-sol gọi `apply_patch` như lệnh PowerShell và hỏng, file sửa bằng `Set-Content` không sinh `fileChange` cho app |
+| Cắt opener tool-call rơi vào text | `core/src/session/turn.rs` (`strip_leaked_tool_markup`, áp ở `OutputItemDone` cho provider không phải OpenAI) | DeepSeek qua Fusebox kết thúc message bằng `<｜DSML｜function_calls` (call thật đến riêng sau đó); rác này vào transcript và app |
+| Tool call sai JSON được trả lỗi để model gọi lại | có sẵn upstream (`FunctionCallError::RespondToModel`) | chỉ thêm test pin lại |
+
+Test: `RQ09`–`RQ12` trong `scripts/harness-tests/test_request_tools.py` (RQ09 và RQ11 đỏ trên 0.1.4,
+xanh sau vá), unit test `flat_namespaces_tests.rs`.
+
+### Bench theo model: `scripts/harness-bench/`
+
+Bộ này **chỉ đo**, không đổi harness: chạy `hcodex exec` thật với từng `provider:model` trên task có
+đáp án (sửa bug có test, thêm hàm theo spec, đổi tên key qua 3 file, tìm hàm gọi gián tiếp), chấm bằng
+unittest thật hoặc so khớp câu trả lời, đọc rollout để đếm tool call, tool call lỗi, patch; ra
+`results.jsonl` + `summary.md` theo lần chạy. Dùng để so model với nhau và so harness trước/sau
+một thay đổi. Cách chạy và cách thêm task: `scripts/harness-bench/README.md`.
+
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 
 Trọng tâm của hcodex là phần harness (vá lõi + quy ước với provider + hợp đồng app-server), nên

@@ -22,6 +22,11 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Test rows quote model output; the Windows console is cp1252 by default.
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
 sys.path.insert(0, HERE)
 
 AREAS = {

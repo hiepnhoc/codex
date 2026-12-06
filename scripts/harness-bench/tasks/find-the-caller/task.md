@@ -1,0 +1,1 @@
+In this repository, exactly one function calls `normalize_sku` indirectly through another helper (not directly). Find that function by reading the code; do not edit anything. Reply with only the answer in the form `file.py:function_name` and nothing else.
