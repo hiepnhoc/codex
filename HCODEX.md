@@ -551,6 +551,28 @@ Phát hành: 0.1.4 chưa bao giờ publish (job Publish chết SIGPIPE ở `git 
 sửa thành `-n 60`); 0.1.5 dispatch 06/12 với toàn bộ vá trên. CI Linux: sau khi restore cache cargo
 phải xóa output build-script của `v8` để nó giải nén lại `librusty_v8.a`.
 
+## Bước 2 của lộ trình: turn bỏ dở được nhắc tiếp (06/12/2026)
+
+Bench theo model lộ một kiểu rớt không phải do model yếu mà do turn **kết thúc nhầm**: sau khi
+dùng tool, deepseek-3.2 trả "Now let me check the client.py file:" rồi hết (tool call phía sau
+không tới — qua Fusebox nó rớt cách bước), minimax-m2.5 trả message rỗng hoặc đúng chữ `(empty)`
+(câu trả lời nằm trong reasoning). Với codex gốc đó là hết turn; người dùng phải gõ "tiếp".
+
+| Việc | Ở đâu |
+|---|---|
+| Sau ít nhất một tool call trong turn, nếu response không có tool call và text cuối là rỗng / `(empty)` / dòng cuối **báo một hành động** (kết thúc bằng `:` hay `...`, hoặc mở đầu "let me / I'll / I need to…" không có mệnh đề sau) thì hcodex gửi thêm một request với message user `[hcodex] Your last reply ended with "…" and no action followed. Continue: …`. Tối đa 5 lần/turn, chỉ với provider không phải OpenAI, cờ `[features] hcodex_unfinished_turn_nudge = false` để tắt | `core/src/session/turn.rs`: `hcodex_unfinished_turn_nudge`, `hcodex_line_announces_an_action`, `hcodex_nudge_entry`; cờ trong `features/src/lib.rs` |
+| Nudge nằm **trong vòng lặp turn** và được ghép vào đầu request kế, không qua hàng đợi pending input của session: sau một final answer turn không nhận input xếp hàng nữa (dồn sang turn sau) — đúng lúc nudge cần chạy | `run_turn`: `hcodex_pending_nudge` |
+| `</think>` gateway để lọt cuối text của DeepSeek bị bỏ, chữ giữ nguyên | `strip_leaked_reasoning_tags` |
+
+Không nhắc: câu trả lời thật ("Done: the file is fine."), "Let me know if…", câu hỏi, dòng có mệnh đề
+sau ("I'll be honest: …"), và turn không dùng tool (một reply "Options:" không bị nhắc). Test
+`RQ15`–`RQ18`, unit test `hcodex_nudge_tests.rs`.
+
+Đo (3 model rẻ, binary cuối ngày 06/12): minimax-m2.5 2/4 → 4/4 rồi 3/4 (dao động), deepseek-3.2
+được nhắc 1–2 lần mỗi task; với cap 2 nó vẫn rớt vì cứ hai bước lại rớt một; cap 5 ở
+`REPORT-2026-12-06.md` phần cuối. Nudge mỗi lần tốn một request; nó là mạng lưới đỡ, không thay
+được một provider dịch tool call đúng.
+
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 
 Trọng tâm của hcodex là phần harness (vá lõi + quy ước với provider + hợp đồng app-server), nên

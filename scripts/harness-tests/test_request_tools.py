@@ -125,6 +125,18 @@ class RequestTools(HarnessTest):
         self.assertEqual(len(provider.turns()), 3, result.output[-600:])
         self.assertEqual(result.last_message.strip(), "Options:")
 
+    def test_RQ19_a_patch_written_as_text_is_nudged_into_a_tool_call(self):
+        """After tool use, a reply that contains the patch as text (no call) is told to call apply_patch; the call then applies it."""
+        tool = call("exec_command", {"cmd": "echo hi"}, "c-1")
+        as_text = say("I will add the file:\n\n" + PATCH)
+        provider, sandbox = self.single(replies=[tool, as_text, call("apply_patch", {"input": PATCH}, "patch-3"), say("added")])
+        result = sandbox.exec("add the file", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 4, f"{[len(t.get('input', [])) for t in turns]}\n{result.output[-800:]}")
+        self.assertTrue(any("[hcodex]" in t and "apply_patch" in t for t in user_texts(turns[2])), user_texts(turns[2]))
+        self.assertTrue(os.path.exists(os.path.join(sandbox.cwd, "made-by-patch.txt")), result.output[-800:])
+        self.assertEqual(result.last_message.strip(), "added")
+
     def test_RQ18_leaked_reasoning_tags_are_removed_from_the_answer(self):
         """A `</think>` a gateway left in the visible text (DeepSeek) is removed; the words stay."""
         provider, sandbox = self.single(replies=[say("Now let's run the tests again:</think>\n\nAll green.")])
