@@ -505,7 +505,7 @@ Lưu ý Windows native: hooks, `scripts/*.sh`, `ocr-safe.sh` của harness là b
 **Git for Windows** để có `bash` trên PATH; sandbox dùng helper Windows đi kèm zip. Bản
 Linux/WSL2 không còn trong release (build từ source theo mục dưới nếu cần).
 
-## Model rẻ code tốt: apply_patch dạng function, lọc tool-call rơi vào text, bench theo model (05/12/2026)
+## Model rẻ code tốt: apply_patch dạng function, lọc tool-call rơi vào text, bench theo model (05–06/12/2026)
 
 Mục tiêu của hcodex là dùng model rẻ (Gemini, DeepSeek, GLM...) qua proxy mà vẫn code được. Ba
 việc đầu của lộ trình đó:
@@ -516,8 +516,18 @@ việc đầu của lộ trình đó:
 | Cắt opener tool-call rơi vào text | `core/src/session/turn.rs` (`strip_leaked_tool_markup`, áp ở `OutputItemDone` cho provider không phải OpenAI) | DeepSeek qua Fusebox kết thúc message bằng `<｜DSML｜function_calls` (call thật đến riêng sau đó); rác này vào transcript và app |
 | Tool call sai JSON được trả lỗi để model gọi lại | có sẵn upstream (`FunctionCallError::RespondToModel`) | chỉ thêm test pin lại |
 
-Test: `RQ09`–`RQ12` trong `scripts/harness-tests/test_request_tools.py` (RQ09 và RQ11 đỏ trên 0.1.4,
-xanh sau vá), unit test `flat_namespaces_tests.rs`.
+Bench vòng 1 lộ thêm ba việc, sửa ngày 06/12 (vòng 2):
+
+| Thấy gì | Sửa ở đâu |
+|---|---|
+| Handler `apply_patch` trả `custom_tool_call_output` trong khi call trong history là `function_call` → output mồ côi, history normalize đóng call thành "aborted", model gọi lại (glm-5: 22 patch → 29 tool lỗi) | `tools/parallel.rs`: output của tool mà router đã đưa ra dạng function được đổi lại thành `function_call_output` (`responds_as_function` trong `router.rs`) |
+| deepseek-3.2, minimax-m2.5 viết unified diff (`--- a/x`, `+++ b/x`, `@@ -7,7 +7,7 @@`), patch trong code fence, thiếu `*** Begin/End Patch` → 0/4 task sửa file; grammar của apply_patch nằm trong `format` của tool `custom`, tool function không có chỗ cho nó | `tools/apply_patch_compat.rs`: sửa envelope trước khi parse (unified diff → hunk Update/Add/Delete File, header `@@ -a,b +c,d @@` → `@@` trống, bỏ fence, thêm Begin/End; input đúng giữ nguyên); description của tool function kể format kèm ví dụ (`flat_namespaces.rs`) |
+| Model bịa MCP server `filesystem`/`workspace` để đọc file (config có `[mcp_servers.jira]` nên `read_mcp_resource` được chào) | `handlers/mcp_resource.rs`: lỗi liệt kê server có thật và chỉ dùng shell |
+
+Test: `RQ09`–`RQ14` trong `scripts/harness-tests/test_request_tools.py` (RQ09/RQ11 đỏ trên 0.1.4; RQ10 đỏ
+trên vòng 1 ở Linux CI, chính là lỗi output ở trên; RQ13 bắt được lỗi `@@ def f():` khi chạy CI), unit
+test `flat_namespaces_tests.rs`, `apply_patch_compat_tests.rs`, `parallel.rs`. Bài học: RQ10 từng bị skip
+trên Windows nên lỗi chỉ lộ ở CI Linux — giờ chạy cả trên Windows bằng cờ bypass sandbox.
 
 ### Bench theo model: `scripts/harness-bench/`
 
@@ -525,7 +535,21 @@ Bộ này **chỉ đo**, không đổi harness: chạy `hcodex exec` thật vớ
 đáp án (sửa bug có test, thêm hàm theo spec, đổi tên key qua 3 file, tìm hàm gọi gián tiếp), chấm bằng
 unittest thật hoặc so khớp câu trả lời, đọc rollout để đếm tool call, tool call lỗi, patch; ra
 `results.jsonl` + `summary.md` theo lần chạy. Dùng để so model với nhau và so harness trước/sau
-một thay đổi. Cách chạy và cách thêm task: `scripts/harness-bench/README.md`.
+một thay đổi. Cách chạy và cách thêm task: `scripts/harness-bench/README.md`. Provider từ chối model
+được tách khỏi pass rate với lý do `quota` (429) hay `incompatible` (400); `--resume <run>` chạy tiếp
+một lần đo bị cắt (máy tắt).
+
+Kết quả 05–06/12 trên hibox (58 model, 17 model được phục vụ, 4 lần đo): `scripts/harness-bench/REPORT-2026-12-06.md`.
+Tóm tắt: 14/17 model đạt 4/4 cả trước và sau vá (họ làm được bằng shell), nhưng sau vá họ dùng patch
+thay cho `Set-Content`; deepseek-3.2 0/4 → 3/4 và minimax-m2.5 0/4 → 2/4 nhờ sửa envelope patch;
+glm-5 3/4 (luôn sai ở task tìm hàm gọi gián tiếp). Model rẻ đáng dùng: gpt-6.1-terra, kimi-k3,
+gpt-6.2-astra (20–30 k token/attempt, 4/4). Việc còn lại cho lộ trình: model dừng giữa việc không gọi
+tool (deepseek), message cuối rỗng (minimax), sai kết luận khi tìm kiếm (glm-5) → bước 2 (gate kiểm
+chứng) và bước 3 (leo thang model).
+
+Phát hành: 0.1.4 chưa bao giờ publish (job Publish chết SIGPIPE ở `git log | head -60` với pipefail,
+sửa thành `-n 60`); 0.1.5 dispatch 06/12 với toàn bộ vá trên. CI Linux: sau khi restore cache cargo
+phải xóa output build-script của `v8` để nó giải nén lại `librusty_v8.a`.
 
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 
