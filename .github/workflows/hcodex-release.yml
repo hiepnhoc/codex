@@ -318,7 +318,8 @@ jobs:
             if [[ -n "$prev" ]]; then
               echo "Changes since ${prev}:"
               echo
-              git log --no-merges --format='- %s' "${prev}..HEAD" | head -60
+              # -n, not `| head`: with pipefail a closed pipe killed the 0.1.4 publish (exit 141).
+              git log --no-merges --format='- %s' -n 60 "${prev}..HEAD"
             fi
             echo
             echo "Upstream base: $(git merge-base HEAD origin/main 2>/dev/null | cut -c1-9 || echo unknown)"
