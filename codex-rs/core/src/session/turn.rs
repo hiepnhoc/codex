@@ -2760,7 +2760,7 @@ const HCODEX_MAX_NUDGES: u8 = 2;
 /// file:" (3 of 4 failed runs), minimax-m2.5 ends with an empty message (3 runs). Both are the
 /// model giving up the turn by accident, so the turn gets a short user message asking it to
 /// go on. Only two shapes count, to stay out of the way of real answers: an empty message,
-/// and a last line that ends in `:` or `...` (an announcement with nothing behind it).
+/// and a last line that announces an action (`hcodex_line_announces_an_action`).
 pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option<String> {
     let text = final_answer.unwrap_or("").trim();
     if text.is_empty() {
@@ -2774,15 +2774,60 @@ pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option
         .rev()
         .find(|line| !line.trim().is_empty())?
         .trim();
-    let announced =
-        last_line.ends_with(':') || last_line.ends_with("...") || last_line.ends_with('…');
-    if !announced {
+    if !hcodex_line_announces_an_action(last_line) {
         return None;
     }
     let shown: String = last_line.chars().take(120).collect();
     Some(format!(
         "[hcodex] Your last reply ended with \"{shown}\" and no action followed. Continue: make the tool call you announced, or if the task is done, give the final answer."
     ))
+}
+
+/// A line that promises an action instead of giving an answer: it ends in `:` or `...`, or it
+/// opens with "let me" / "I'll" / "I need to" and the like (deepseek-3.2, bench 2026-12-06:
+/// "Let me check the test file to understand what needs to remain working."). "Let me know
+/// if ..." is a sign-off, not a promise, and a question is left alone.
+pub(super) fn hcodex_line_announces_an_action(line: &str) -> bool {
+    let line = line.trim();
+    if line.ends_with(':') || line.ends_with("...") || line.ends_with('…') {
+        return true;
+    }
+    if line.ends_with('?') {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    if lower.contains("let me know") {
+        return false;
+    }
+    let mut rest = lower.as_str();
+    for lead in [
+        "now,", "now", "next,", "next", "then,", "then", "first,", "first", "okay,", "ok,", "okay",
+        "ok",
+    ] {
+        if let Some(after) = rest.strip_prefix(lead)
+            && after.starts_with(' ')
+        {
+            rest = after.trim_start();
+            break;
+        }
+    }
+    const OPENERS: &[&str] = &[
+        "let me ",
+        "let's ",
+        "i'll ",
+        "i will ",
+        "i am going to ",
+        "i'm going to ",
+        "i need to ",
+        "i should ",
+        "we need to ",
+        "going to ",
+    ];
+    // A second clause after the opener ("I'll be honest: ...") carries an answer; a bare
+    // announcement does not.
+    OPENERS.iter().any(|opener| rest.starts_with(opener))
+        && !rest.contains(". ")
+        && !rest.contains(": ")
 }
 
 /// The nudge as the next request's first input item. It is kept in the turn loop itself,
