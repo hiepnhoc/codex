@@ -48,7 +48,8 @@ class Providers(HarnessTest):
         self.assertEqual(output.strip(), "token-b-778")
 
     def command_auth(self):
-        a, b, sandbox = self.pair(b_extra=f'[model_providers.b.auth]\ncommand = "{BIN}"\nargs = ["provider-credential", "b"]\n')
+        # Forward slashes: a Windows path with backslashes is not a valid TOML string (0.1.5 verify job).
+        a, b, sandbox = self.pair(b_extra=f'[model_providers.b.auth]\ncommand = "{BIN.replace(chr(92), "/")}"\nargs = ["provider-credential", "b"]\n')
         path = sandbox.write("provider-credentials/b.token", "token-b-778\n")
         os.chmod(path, 0o600)
         return a, b, sandbox
