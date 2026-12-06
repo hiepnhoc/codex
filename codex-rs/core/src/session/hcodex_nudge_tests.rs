@@ -81,3 +81,12 @@ fn leaked_reasoning_tags_are_removed_and_clean_text_is_untouched() {
     );
     assert_eq!(strip_leaked_reasoning_tags("plain answer"), None);
 }
+
+#[test]
+fn a_patch_written_as_text_is_sent_back_to_the_tool() {
+    let text =
+        "Here is the change:\n*** Begin Patch\n*** Update File: a.py\n-x\n+y\n*** End Patch\n";
+    let nudge = hcodex_unfinished_turn_nudge(Some(text)).expect("patch as text");
+    assert!(nudge.contains("apply_patch"), "{nudge}");
+    assert!(nudge.contains("nothing was applied"), "{nudge}");
+}

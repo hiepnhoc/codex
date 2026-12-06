@@ -2792,6 +2792,13 @@ pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option
                 .to_string(),
         );
     }
+    // deepseek-3.2 (bench 2026-12-06): the whole patch written as text, no tool call behind it.
+    if text.contains("*** Begin Patch") && text.contains("*** End Patch") {
+        return Some(
+            "[hcodex] Your last reply contains a patch as plain text; nothing was applied. Call the `apply_patch` tool with that patch as its `input` argument (the text from `*** Begin Patch` to `*** End Patch`)."
+                .to_string(),
+        );
+    }
     let last_line = text
         .lines()
         .rev()
