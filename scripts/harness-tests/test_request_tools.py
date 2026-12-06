@@ -32,18 +32,23 @@ class RequestTools(HarnessTest):
         self.assertEqual(list(params.get("required") or []), ["input"], tool)
         self.assertNotIn("custom", [t.get("type") for t in body.get("tools", []) if isinstance(t, dict)])
 
-    @unittest.skipIf(WINDOWS, "applying a patch needs workspace-write, which needs the Windows sandbox service")
     def test_RQ10_apply_patch_function_call_applies_the_patch(self):
-        """A function call `apply_patch {input: <patch>}` writes the file and reports success to the model."""
+        """A function call `apply_patch {input: <patch>}` writes the file, and the result goes back as a function_call_output."""
         provider, sandbox = self.single(replies=[call("apply_patch", {"input": PATCH}, "patch-1"), say("done")])
-        result = sandbox.exec("make the file", "--sandbox", "workspace-write")
+        # Without the Windows sandbox service, workspace-write cannot be enforced; the bypass
+        # flag still exercises the same handler and the same output path.
+        mode = ["--dangerously-bypass-approvals-and-sandbox"] if WINDOWS else ["--sandbox", "workspace-write"]
+        result = sandbox.exec("make the file", *mode)
         made = os.path.join(sandbox.cwd, "made-by-patch.txt")
         self.assertTrue(os.path.exists(made), result.output[-800:])
         with open(made, encoding="utf-8") as f:
             self.assertEqual(f.read(), "hello from apply_patch\nsecond line\n")
         turns = provider.turns()
         self.assertGreaterEqual(len(turns), 2, result.output[-800:])
-        self.assertIn("Success", output_for(turns[1], "patch-1") or "", output_for(turns[1], "patch-1"))
+        # The call was a function_call, so its output must be a function_call_output (a
+        # custom_tool_call_output would be an orphan and the call would be closed as "aborted").
+        self.assertIn("Success", output_for(turns[1], "patch-1") or "", f"outputs: {[i.get('type') for i in turns[1].get('input', []) if isinstance(i, dict)]}")
+        self.assertNotIn("custom_tool_call_output", [i.get("type") for i in turns[1].get("input", []) if isinstance(i, dict)])
 
     def test_RQ11_leaked_tool_call_marker_is_cut_from_the_answer(self):
         """Text ending in a native tool-call opener (DeepSeek's `<|DSML|function_calls`) loses that tail; the words before it stay."""
