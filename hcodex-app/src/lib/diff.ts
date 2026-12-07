@@ -59,3 +59,21 @@ export type DiffStats = { files: number; added: number; removed: number };
 export function diffStats(files: FileDiff[]): DiffStats {
   return { files: files.length, added: files.reduce((n, f) => n + f.added, 0), removed: files.reduce((n, f) => n + f.removed, 0) };
 }
+
+/**
+ * One file of a `fileChange` item as a diff `parseDiff` reads. For an edit the server sends
+ * hunks only, so it gets a header. For a created or deleted file it sends the file's content,
+ * not a diff: every line becomes an added or a removed line.
+ */
+export function changeAsDiff(path: string, kind: "add" | "delete" | "update", diff: string): string {
+  if (diff.startsWith("diff --git ")) return diff;
+  const head = `diff --git a/${path} b/${path}\n`;
+  const names = `--- a/${path}\n+++ b/${path}\n`;
+  if (kind === "update") return diff.startsWith("---") ? `${head}${diff}` : `${head}${names}${diff}`;
+  const text = diff.endsWith("\n") ? diff.slice(0, -1) : diff;
+  const lines = text === "" ? [] : text.split("\n");
+  const add = kind === "add";
+  const range = add ? `@@ -0,0 +1,${lines.length} @@` : `@@ -1,${lines.length} +0,0 @@`;
+  const mode = add ? "new file mode 100644\n" : "deleted file mode 100644\n";
+  return `${head}${mode}${names}${range}\n${lines.map((l) => (add ? "+" : "-") + l).join("\n")}`;
+}

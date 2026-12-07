@@ -65,3 +65,31 @@ fn text_that_is_not_a_patch_at_all_is_passed_through_for_the_real_error() {
     );
     assert_eq!(normalize_apply_patch_input(""), "");
 }
+
+#[test]
+fn a_valid_patch_inside_a_fence_or_between_sentences_comes_out_bare() {
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n";
+    for wrapped in [
+        format!("```\n{patch}```"),
+        format!("```diff\n{patch}```\n"),
+        format!("Here is the fix:\n{patch}Done, this fixes it."),
+    ] {
+        let fixed = normalize_apply_patch_input(&wrapped);
+        assert_eq!(fixed, patch, "{wrapped}");
+        codex_apply_patch::parse_patch(&fixed).expect("parses");
+    }
+}
+
+#[test]
+fn a_removed_or_added_line_that_looks_like_a_file_header_stays_a_line() {
+    // `--- old note` removes the SQL comment `-- old note`; `+++i;` adds `++i;`.
+    let diff =
+        "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n SELECT 1;\n--- old note\n+++i;\n SELECT 2;\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: q.sql\n@@\n SELECT 1;\n--- old note\n+++i;\n SELECT 2;\n*** End Patch\n"
+    );
+    let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+    assert_eq!(parsed.hunks.len(), 1);
+}

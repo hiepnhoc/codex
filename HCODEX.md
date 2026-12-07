@@ -529,6 +529,18 @@ trên vòng 1 ở Linux CI, chính là lỗi output ở trên; RQ13 bắt đư�
 test `flat_namespaces_tests.rs`, `apply_patch_compat_tests.rs`, `parallel.rs`. Bài học: RQ10 từng bị skip
 trên Windows nên lỗi chỉ lộ ở CI Linux — giờ chạy cả trên Windows bằng cờ bypass sandbox.
 
+**Sửa sau khi đọc lại trên máy Mac (07/12/2026):**
+
+| Lỗi | Sửa |
+|---|---|
+| Patch đúng định dạng nhưng bọc trong ``` (hoặc có câu chữ trước/sau) bị trả về nguyên cả lớp bọc → parser từ chối | `apply_patch_compat.rs`: `patch_between_markers` lấy đoạn từ `*** Begin Patch` đầu tới `*** End Patch` cuối; đã bóc gì thì trả patch trần |
+| Unified diff xoá dòng `-- ghi chú` (SQL, Lua) ra dòng `--- ghi chú`, bị hiểu là tên file cũ → dòng xoá biến mất | `--- x` chỉ là header khi dòng **ngay sau** là `+++ y`; `+++ y` chỉ là header khi đứng ngay sau `--- x` |
+| Tool freeform nằm trong namespace: `responds_as_function` hỏi sau khi tên đã đổi về namespace → output vẫn là `CustomToolCallOutput` | `parallel.rs`: hỏi theo tên model gọi, rồi mới `canonicalize_flat_call` (chưa có test riêng) |
+| Thẻ `<think>` bị xoá cả khi model đang **viết về** thẻ đó | `strip_leaked_reasoning_tags` bỏ qua phần nằm trong backtick (inline và fence) |
+| 12 unit test mới không chạy ở đâu cả | thêm `apply_patch_compat hcodex_nudge hcodex_freeform` vào bộ lọc `--lib` của `hcodex-harness-ci.yml` và gate trong `sync-upstream.sh` |
+
+`Swatinem/rust-cache` ghim theo SHA (v2.9.3) ở cả hai workflow, như các action khác.
+
 ### Bench theo model: `scripts/harness-bench/`
 
 Bộ này **chỉ đo**, không đổi harness: chạy `hcodex exec` thật với từng `provider:model` trên task có
@@ -614,6 +626,7 @@ chi tiết, có danh sách subtask, và một bảng background task. Làm trong
 | Checklist subtask | store nghe `turn/plan/updated` (từng bước + `pending/inProgress/completed`), nhớ `turnId` của lượt đang chạy; `PlanCard` chỉ hiện cho lượt đó, đặt đầu khối hoạt động đầu tiên sau tin nhắn của user |
 | Gộp file đã sửa | `FileGroup`: các `fileChange` liên tiếp → "Created 3 files +72"; mỗi file là `FileRow` mở ra `FileSection` (dùng lại của tab Changes). `FileUpdateChange.diff` có thể chỉ là hunk nên `withHeader()` chèn `diff --git`/mode cho parser |
 | Tab Tasks | `TasksPane.tsx` + kind `tasks` trong `lib/panes.ts`: mọi `commandExecution`, `mcpToolCall`, `subAgentActivity(started)` của cây agent (`useAllItems`), chia Running / Finished, thời gian, badge Failed (exit code ≠ 0, `failed`, `declined`), bấm xem output; dòng sub-agent bấm là xem thread của nó |
+| Sửa 07/12/2026 | Diff tại chỗ của file **mới tạo / bị xoá** trống trơn: với hai loại này app-server gửi nội dung file chứ không phải diff. `lib/diff.ts`: `changeAsDiff` biến mỗi dòng thành dòng `+` / `-` (đã xem trên app: `notes.md` +4, `old.txt` -2). Tab Tasks: sub-agent đã xong hiện `0s` vì mục "started" hoàn tất ngay lúc phát; giờ lấy `lastTurnMs` của agent, không biết thì không hiện giờ |
 
 Đã test lượt thật trên máy bàn (05/12, hibox trên fly.dev, `gpt-6.1-sol`, dev qua `HCODEX_APP_WS`
 trong browser pane): đồng hồ chạy và dừng đúng lúc lượt xong (khối cũ giữ 1m 32s, 29s khi resume vì
@@ -1689,6 +1702,7 @@ TUI nên lỗi biên dịch vẫn lòi ra), và chạy script **tách khỏi ses
 
 | Ngày | upstream/main | Số commit | Ghi chú |
 |---|---|---|---|
+| 04/12/2026 (tay, từ phiên Claude) | `8e5955ebab` | 717 | Rebase 22 commit, **dừng 1 lần** ở commit squash: 13 file viết tay + `Cargo.lock`. Giữ cả hai bên: `codex-api/src/api_bridge.rs` (upstream thêm `.with_subreason(…)` cạnh `.with_http_response_origin()`), `core/src/client_common.rs` (`provider_allows_service_tier` cạnh `render_agent_messages_as_plain_text`), `model-provider-info/src/lib.rs` (`uses_builtin_auth` cạnh `create_local_proxy_provider`), `model-provider/src/{lib,provider}.rs` (`local_auth`, `gateway_runtime_tests` cạnh module của hcodex), `core/src/config/mod.rs` (upstream chia `config_tests.rs` thành nhiều file; giữ danh sách của upstream + `config_hcodex_tests.rs`). Ghép lại: `core/src/client.rs` (upstream thay `prefix_namespace` bằng `request_ids`; giữ khối đổi `agent_message` của hcodex đứng trước), `core/src/responses_retry.rs` (upstream thêm nhánh báo lần retry websocket đầu khi server bắt chờ lâu; câu trạng thái của hcodex tách ra hàm `retry_status_message` và dùng ở cả hai nhánh), `core/src/tools/spec_plan.rs` (giữ khối flatten namespace + `with_flat_tool_names`, lấy kiểm tra worker V3 của upstream; bỏ đoạn kiểm tra "agent message board" mà upstream đã gỡ ở `6c372fbef4` nhưng harness còn giữ nhầm), `exec/…/event_processor_with_human_output.rs` (banner `hcodex v…` in qua `self.output.stderr`), `tui/src/app/session_lifecycle.rs` (sắp xếp bảng agent của hcodex trên `self.threads.agent_navigation`). Hết phải vá: `core/src/config/config_tests.rs` và `tui/src/local_settings.rs` (upstream dùng `..Tui::default()` và dựng `Tui` thẳng từ TOML nên hai field `model_picker_*` tự đi theo). Port sau rebase (`Port harness to upstream 8e5955ebab`): `instructions_template` đổi từ `String` sang `CodexCachedStr` (chuỗi interned, không sửa tại chỗ được) → `model_overrides.rs` dùng `.into()`, `normalize_proxy_model_instructions` dựng chuỗi mới rồi gán lại, 2 file test của harness đổi theo; state thread của TUI dời vào `App.threads` (`agent_navigation`, `thread_event_channels`, `pending_server_profiles`); `ModelCatalog` của TUI giờ lưu theo provider và gắn với backend → khi `/provider` đổi provider, hcodex thay danh sách model trong catalog đang có (`select_provider` + `set_models`) thay vì tạo catalog mới. `config.schema.json` sinh lại (thiếu `thread_keeps_provider`). Đối chiếu `git diff --numstat` trước/sau: phần vá lõi giữ nguyên ngoài các chỗ nêu trên (69 file upstream bị sửa, +1143 −88). Gate chạy tay: provider 314, core `--lib` 38, core `--test all` 9, **TUI 27 (lần này link được)**. `SKIP_TESTS=1 --build-only`: release 23m22s (`-j 6`), smoke PASS (60 model từ `hibox`, 3 lượt thật qua), harness test 116 qua + 1 known gap (`MD-16`), đã cài, `hcodex-app` build được với binary mới. Đáng chú ý từ upstream: multi-agent V3 (`stop_agent`, worker tự dừng), `/status` hiện rate limit của provider tự cấu hình, `258cae0778` mặc định bật review tự động cho phiên OpenAI đủ điều kiện (hcodex đặt `approvals_reviewer = "user"` nên không đổi). |
 | 20/11/2026 (tay, sau khi gộp lịch sử) | `583ec348cf` | 113 | Rebase 8 commit (1 squash + 7 của `hcodex-app`), **dừng 1 lần**: `core/src/guardian/reviewer_config.rs` (upstream tách `eligible_review_models`; giữ lời gọi của upstream rồi áp `model_overrides` lên kết quả). Port 1 chỗ: `fork_thread_at` thêm tham số `workspace_roots` → `tui/src/app/provider_setup.rs` truyền như upstream (`b9afb4f99b`). Gate: core `--test all` 9, core `--lib` 38 (có `hcodex_tests`), models-manager/model-provider/model-provider-info/features qua; **nhóm TUI không link được** (xem dưới), chạy `SKIP_TESTS=1 --build-only` cho phần còn lại. Release build 33m47s, smoke PASS, đã cài; `hcodex-app` build được với binary mới. |
 | 07/10/2026 | `18e28fe1b9` | 1.530 | squash-sync, 19 file conflict (xem dưới) |
 | 12/10/2026 | `2351d9e1b6` | 111 | rebase thường, 1 conflict `core/src/session/turn_context.rs` (upstream bỏ backend zsh vá → bỏ khối `UnifiedExecShellMode`); diff harness trước/sau sync giống hệt nhau (interdiff 0 dòng); 2 test Bedrock `credential_export` flaky dưới tải, chạy riêng pass |
@@ -1725,6 +1739,9 @@ chứng** trên upstream nguyên bản. `--config 'profile.dev.package.codex-tui
 Bản release (thin LTO) link bình thường. Hệ quả: gate nhóm `-p codex-tui -- provider_setup command_popup`
 fail ở cả hai lần thử; tạm thời sync bằng `SKIP_TESTS=1 scripts/sync-upstream.sh --build-only` sau khi tự
 chạy ba nhóm gate đầu, và test TUI của harness chưa chạy được cho tới khi tìm ra cách link.
+**Cập nhật 04/12/2026**: ở upstream `8e5955ebab` bản test debug của TUI link lại được
+(`cargo test -p codex-tui -- provider_setup command_popup`: 27 qua, build 40 phút với `-j 4`); không rõ
+upstream đổi gì, harness không sửa gì cho việc này. Lần sync sau thử chạy gate đầy đủ trước khi dùng `SKIP_TESTS=1`.
 
 Test upstream **tự fail trên macOS** (không liên quan harness, đã kiểm chứng trên
 upstream nguyên bản): `retry_after::connection_failures_increment_retry_telemetry_without_consuming_retry_budget`
@@ -1944,6 +1961,16 @@ In ra ngày, thư mục, thread id, câu hỏi đầu tiên, mới nhất trư�
 (`/rename`-tương đương: `hcodex resume` nhận cả tên) giúp tìm bằng picker về sau.
 
 ## Sự cố thường gặp
+
+**`401 Unauthorized: invalid or missing API key` từ `http://127.0.0.1:8317/v1/responses`**
+(01/12/2026): Fusebox mở cho mọi client khi config của nó không có `api-keys` lẫn
+`named-clients`; chỉ cần có một client là mọi request phải kèm key. Chiều 30/11 config có thêm
+client `linked` (không rõ cái gì tạo), từ đó key trong `~/.hcodex/provider-credentials/hibox.token`
+(tạo 20/10, chưa từng có trong config Fusebox, trước giờ bị bỏ qua) bị từ chối. Sửa: dashboard
+Fusebox, Config, Clients, thêm client `hcodex`, chép key nó sinh ra vào `hibox.token`
+(`pbpaste | tr -d '[:space:]' > ~/.hcodex/provider-credentials/hibox.token`); không cần restart.
+`scripts/harness-smoke.sh` giờ báo riêng ca 401/403 kèm cách sửa, thay cho dòng chung "provider
+side, not hcodex"; vẫn là WARN vì đây là cấu hình, không phải lỗi của binary.
 
 **Gemini qua proxy trả 429 "Resource has been exhausted" dù chat thẳng model thì được**
 (20/11/2026, Fusebox `127.0.0.1:8317`, `gemini-3.8-flash-high`, provider upstream `antigravity`):

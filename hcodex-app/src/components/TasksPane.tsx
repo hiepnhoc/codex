@@ -76,7 +76,8 @@ export function TasksPane({ rootId, onSelectAgent }: { rootId: string | null; on
             who,
             status: state === "running" || state === "waiting" ? "running" : state === "error" ? "failed" : "done",
             startedAt: ui.startedAt,
-            completedAt: agent?.turnStartedAt ? null : (ui.completedAt ?? (agent?.lastTurnMs && ui.startedAt ? ui.startedAt + agent.lastTurnMs : null)),
+            // The "started" item itself completes at once; the agent's time is its turn's.
+            completedAt: agent?.turnStartedAt ? null : agent?.lastTurnMs && ui.startedAt ? ui.startedAt + agent.lastTurnMs : null,
             body: "",
             onClick: () => onSelectAgent(item.agentThreadId),
           });
@@ -100,7 +101,9 @@ export function TasksPane({ rootId, onSelectAgent }: { rootId: string | null; on
   }
 
   const row = (t: Task) => {
-    const ms = t.startedAt ? (t.completedAt ?? now) - t.startedAt : null;
+    // A finished task with no known end (an agent from history) shows no time, not a running clock.
+    const end = t.completedAt ?? (t.status === "running" ? now : null);
+    const ms = t.startedAt && end != null ? end - t.startedAt : null;
     const summary = (
       <>
         <Icon name={t.icon} size={14} />

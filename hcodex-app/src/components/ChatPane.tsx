@@ -22,7 +22,7 @@ import {
   type UiItem,
 } from "../lib/store";
 import { basename } from "../lib/fs";
-import { parseDiff, type FileDiff } from "../lib/diff";
+import { changeAsDiff, parseDiff, type FileDiff } from "../lib/diff";
 import { elapsed, useNow } from "../lib/time";
 import { FileSection } from "./DiffView";
 import type { Catalog } from "../lib/models";
@@ -395,14 +395,6 @@ function PlanCard({ plan }: { plan: Plan }) {
 
 type Change = { path: string; kind: "add" | "delete" | "update"; diff: string };
 
-/** `FileUpdateChange.diff` may be hunks only; give the parser the header it expects. */
-function withHeader(c: Change): string {
-  if (c.diff.startsWith("diff --git ")) return c.diff;
-  const mode = c.kind === "add" ? "new file mode 100644\n" : c.kind === "delete" ? "deleted file mode 100644\n" : "";
-  const body = c.diff.startsWith("---") || c.diff.startsWith("@@") ? c.diff : `@@ -0,0 +1 @@\n${c.diff}`;
-  return `diff --git a/${c.path} b/${c.path}\n${mode}--- a/${c.path}\n+++ b/${c.path}\n${body}`;
-}
-
 /** Files changed in one go: one group with the total; each file opens its diff in place. */
 function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: string) => void }) {
   const files = useMemo(() => {
@@ -411,7 +403,7 @@ function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: str
       if (ui.item.type !== "fileChange") continue;
       for (const ch of ui.item.changes) {
         const c: Change = { path: ch.path, kind: ch.kind.type, diff: ch.diff };
-        out.push({ c, file: parseDiff(withHeader(c))[0] ?? null });
+        out.push({ c, file: parseDiff(changeAsDiff(c.path, c.kind, c.diff))[0] ?? null });
       }
     }
     return out;
