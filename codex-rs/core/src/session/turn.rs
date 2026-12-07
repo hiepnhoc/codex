@@ -2907,17 +2907,32 @@ fn hcodex_strip_leaked_tool_markup(
 
 /// hcodex: DeepSeek's reasoning delimiters left in the visible text by a gateway that
 /// removed the thinking itself ("Now let's run the tests again:</think>"). The tags go, the
-/// words stay; `None` when there is nothing to remove.
+/// words stay; `None` when there is nothing to remove. A tag inside backticks is left alone:
+/// there the model is writing about the tag (a parser, a prompt), it is not a leak.
 pub(super) fn strip_leaked_reasoning_tags(text: &str) -> Option<String> {
     const TAGS: &[&str] = &["</think>", "<think>", "</thinking>", "<thinking>"];
     if !TAGS.iter().any(|tag| text.contains(tag)) {
         return None;
     }
-    let mut clean = text.to_string();
-    for tag in TAGS {
-        clean = clean.replace(tag, "");
-    }
-    Some(clean.trim_end().to_string())
+    let mut removed = false;
+    // Every second piece of a split on backticks is code, inline or fenced.
+    let pieces: Vec<String> = text
+        .split('`')
+        .enumerate()
+        .map(|(index, piece)| {
+            let mut piece = piece.to_string();
+            if index % 2 == 0 {
+                for tag in TAGS {
+                    if piece.contains(tag) {
+                        piece = piece.replace(tag, "");
+                        removed = true;
+                    }
+                }
+            }
+            piece
+        })
+        .collect();
+    removed.then(|| pieces.join("`").trim_end().to_string())
 }
 
 /// hcodex: how many times one turn may be asked to continue.

@@ -80,6 +80,15 @@ fn leaked_reasoning_tags_are_removed_and_clean_text_is_untouched() {
         Some("hmThe caller is discount_for.".to_string())
     );
     assert_eq!(strip_leaked_reasoning_tags("plain answer"), None);
+    // Written about, not leaked: inline code and a fenced block keep their tags.
+    assert_eq!(
+        strip_leaked_reasoning_tags("The proxy drops `<think>` blocks."),
+        None
+    );
+    assert_eq!(
+        strip_leaked_reasoning_tags("Send:\n```\n<think>plan</think>\n```\nand it is cut.</think>"),
+        Some("Send:\n```\n<think>plan</think>\n```\nand it is cut.".to_string())
+    );
 }
 
 #[test]

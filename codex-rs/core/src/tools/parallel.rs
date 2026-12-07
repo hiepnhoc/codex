@@ -141,12 +141,13 @@ impl ToolCallRuntime {
         call: ToolCall,
         cancellation_token: CancellationToken,
     ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
-        // hcodex: calls from flattened namespace tools arrive under the flat name.
-        let call = self.step_context.tool_router.canonicalize_flat_call(call);
+        // hcodex: asked under the name the model called (a freeform tool from a flattened
+        // namespace is listed by its flat name), then mapped back to the namespaced tool.
         let responds_as_function = self
             .step_context
             .tool_router
             .responds_as_function(&call.tool_name);
+        let call = self.step_context.tool_router.canonicalize_flat_call(call);
         let error_call = call.clone();
         let source = call.direct_source();
         let file_backed_tool_audio = self

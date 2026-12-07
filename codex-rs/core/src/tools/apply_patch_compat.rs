@@ -16,13 +16,19 @@ const END: &str = "*** End Patch";
 
 /// Repair the envelope of an `apply_patch` input a model wrote in another diff dialect.
 pub(crate) fn normalize_apply_patch_input(input: &str) -> Cow<'_, str> {
-    let text = strip_code_fence(input);
+    let text = patch_between_markers(strip_code_fence(input));
     let trimmed = text.trim_matches(['\n', '\r', ' ']);
     if trimmed.starts_with(BEGIN)
         && trimmed.trim_end().ends_with(END)
         && !has_unified_ranges(trimmed)
     {
-        return Cow::Borrowed(input);
+        // The patch itself is fine. If something was wrapped around it (a Markdown fence,
+        // a sentence before or after), hand the parser the patch alone.
+        return if text.len() == input.len() {
+            Cow::Borrowed(input)
+        } else {
+            Cow::Owned(format!("{trimmed}\n"))
+        };
     }
 
     let body: Vec<String> = if looks_like_unified_diff(trimmed) {
@@ -66,22 +72,42 @@ fn strip_code_fence(input: &str) -> &str {
     }
 }
 
+/// The text from the first `*** Begin Patch` line to the last `*** End Patch` line, when
+/// both are there: a model's sentence before or after its patch ("Here is the fix:",
+/// "Done.") is not part of it. Anything else is returned as is.
+fn patch_between_markers(text: &str) -> &str {
+    let mut start = None;
+    let mut end = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end();
+        if bare == BEGIN && start.is_none() {
+            start = Some(offset);
+        } else if bare == END && start.is_some() {
+            end = Some(offset + bare.len());
+        }
+        offset += line.len();
+    }
+    match (start, end) {
+        (Some(start), Some(end)) => &text[start..end],
+        _ => text,
+    }
+}
+
 fn is_hunk_header(line: &str) -> bool {
     line.starts_with("*** Add File: ")
         || line.starts_with("*** Update File: ")
         || line.starts_with("*** Delete File: ")
 }
 
+/// A `--- old` line directly followed by a `+++ new` line, or a `diff --git` line.
 fn looks_like_unified_diff(text: &str) -> bool {
-    let mut saw_old = false;
+    let mut after_old = false;
     for line in text.lines() {
-        if line.starts_with("--- ") {
-            saw_old = true;
-        } else if saw_old && line.starts_with("+++ ") {
-            return true;
-        } else if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ") || (after_old && line.starts_with("+++ ")) {
             return true;
         }
+        after_old = line.starts_with("--- ");
     }
     false
 }
@@ -135,8 +161,8 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut old_path: Option<&str> = None;
     let mut section = Section::Update;
-    for raw in text.lines() {
-        let line = raw.trim_end_matches('\r');
+    let lines: Vec<&str> = text.lines().map(|raw| raw.trim_end_matches('\r')).collect();
+    for (index, line) in lines.iter().copied().enumerate() {
         if line.starts_with("diff --git ")
             || line.starts_with("index ")
             || line.starts_with("\\ No newline")
@@ -146,11 +172,19 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
         if line == BEGIN || line == END {
             continue;
         }
-        if let Some(path) = line.strip_prefix("--- ") {
+        // File headers come as a pair. On its own, `--- x` is a removed line that reads
+        // `-- x` (a SQL or Lua comment) and `+++ x` an added line that reads `++ x`.
+        if let Some(path) = line.strip_prefix("--- ")
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+        {
             old_path = Some(path);
             continue;
         }
-        if let Some(path) = line.strip_prefix("+++ ") {
+        if let Some(path) = line.strip_prefix("+++ ")
+            && old_path.is_some()
+        {
             let new = strip_diff_prefix(path);
             let old = old_path.take().map(strip_diff_prefix);
             section = Section::Update;

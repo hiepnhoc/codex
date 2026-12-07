@@ -294,7 +294,7 @@ pub enum Feature {
     /// Keep active sampling turns alive until a failed network connection recovers.
     UnboundedConnectionRetries,
     /// hcodex: after tool use, a non-OpenAI model that ends its turn mid-sentence ("Now let me
-    /// check:") or with an empty message is asked once or twice to continue or answer.
+    /// check:") or with an empty message is asked to continue or answer, a few times at most.
     HcodexUnfinishedTurnNudge,
     /// Start the managed network proxy for sandboxed sessions.
     NetworkProxy,
