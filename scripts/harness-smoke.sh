@@ -160,7 +160,13 @@ read -r CONFIGURED_PROVIDER CONFIGURED_MODEL CONFIGURED_URL <<<"$CONFIGURED" || 
 if [[ -n "$CONFIGURED_PROVIDER" && "$CONFIGURED_PROVIDER" != "local-proxy" ]]; then
   key="$(env -u CODEX_HOME "$BIN" provider-credential "$CONFIGURED_PROVIDER" 2>/dev/null || true)"
   direct="$(curl -s -m 8 -o /dev/null -w '%{http_code}' ${key:+-H "Authorization: Bearer $key"} "$CONFIGURED_URL/models" || true)"
-  if [[ "$direct" != "200" ]]; then
+  if [[ "$direct" == "401" || "$direct" == "403" ]]; then
+    # 01/12/2026: Fusebox started asking for a key the day a named client was added to it;
+    # the key hcodex had been sending was never in its config. Every turn then fails with 401.
+    echo "WARN: configured default provider $CONFIGURED_PROVIDER rejects the key hcodex sends (HTTP $direct): every turn will fail."
+    echo "      Give hcodex a key the provider accepts (Fusebox: Config, Clients, add a client) and write it to"
+    echo "      $REAL_HOME/provider-credentials/$CONFIGURED_PROVIDER.token"
+  elif [[ "$direct" != "200" ]]; then
     echo "WARN: configured default provider $CONFIGURED_PROVIDER answers HTTP ${direct:-000} for its model list; skipped (provider side, not hcodex)"
   else
     (cd "$ORIG_PWD" && unset CODEX_HOME && list_models) > "$TMP/list.txt"
