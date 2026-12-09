@@ -57,6 +57,43 @@ pub(crate) fn normalize_apply_patch_input(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// What to tell the model when a patch has an `*** Update File` hunk that leaves the file as
+/// it is: only context lines, or removed and added lines that are the same. `None` for any
+/// other patch (a rename with no edits is a real change and passes).
+///
+/// The parser accepts such a hunk, the context matches, and the tool answers "Success.
+/// Updated the following files" with nothing changed. deepseek-3.2 writes the whole function
+/// again as unprefixed lines; told "Success" it either believes the fix is in or sends the
+/// same patch again (6 of 64 bench attempts, 08/12/2026).
+pub(crate) fn unchanged_update_message(input: &str) -> Option<String> {
+    let args = codex_apply_patch::parse_patch(input).ok()?;
+    let unchanged: Vec<String> = args
+        .hunks
+        .iter()
+        .filter_map(|hunk| match hunk {
+            codex_apply_patch::Hunk::UpdateFile {
+                path,
+                move_path: None,
+                chunks,
+            } if chunks
+                .iter()
+                .all(|chunk| chunk.old_lines == chunk.new_lines) =>
+            {
+                Some(format!("`{}`", path.display()))
+            }
+            _ => None,
+        })
+        .collect();
+    let first = unchanged.first()?.trim_matches('`').to_string();
+    Some(format!(
+        "apply_patch applied nothing: the Update hunk for {} changes no line. \
+         Lines without a `-` or `+` prefix are context that must already be in the file. \
+         To change a line, write the old line with `-` and the new line with `+`:\n\
+         {BEGIN}\n*** Update File: {first}\n@@\n-old line\n+new line\n{END}",
+        unchanged.join(", ")
+    ))
+}
+
 fn strip_code_fence(input: &str) -> &str {
     let trimmed = input.trim();
     if !trimmed.starts_with("```") {

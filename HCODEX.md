@@ -638,7 +638,25 @@ Những thứ lộ ra khi đo, không liên quan meter:
 - **Patch không có dòng `+`/`-` vẫn được báo "Success"**: deepseek gửi `*** Update File` với cả
   thân hàm viết lại làm dòng ngữ cảnh; `apply_patch` khớp ngữ cảnh, không đổi gì và trả
   "Success. Updated the following files". Model tin là đã sửa, hoặc gửi lại y nguyên. Thấy 6 lần
-  trong 64 attempt.
+  trong 64 attempt. **Đã sửa 09/12/2026**, xem ngay dưới.
+
+### Patch không đổi dòng nào thì báo lỗi, không báo "Success" (09/12/2026)
+
+| Việc | Ở đâu |
+|---|---|
+| Patch có hunk `*** Update File` (không kèm `*** Move to`) mà mọi chunk đều giữ nguyên dòng (chỉ có dòng ngữ cảnh, hoặc dòng `-` và `+` giống hệt nhau) bị từ chối cả patch, trước khi kiểm ngữ cảnh. Model nhận: `apply_patch applied nothing: the Update hunk for \`pricing.py\` changes no line. Lines without a \`-\` or \`+\` prefix are context … To change a line, write the old line with \`-\` and the new line with \`+\`:` kèm một patch mẫu ba dòng | `unchanged_update_message` trong `core/src/tools/apply_patch_compat.rs`; móc 6 dòng ở đầu `handle_call` của `core/src/tools/handlers/apply_patch.rs` (file upstream mới bị đụng) |
+
+Áp dụng cho mọi provider: một patch không đổi gì mà báo thành công thì sai với model nào cũng
+vậy. Đổi tên file không sửa nội dung (`*** Move to`) vẫn qua. Chưa phủ đường `apply_patch` gọi
+qua shell (heredoc trong `exec_command`). Test: `RQ22` (patch chỉ có ngữ cảnh → lỗi, file giữ
+nguyên, patch đúng sau đó được áp), 3 unit test trong `apply_patch_compat_tests.rs`.
+
+Đo lại `hibox:deepseek-3.2`, 4 task × 4 lần trên bản đã sửa: 12/16, không còn patch rỗng nào
+được báo "Success" (trước là 6 trong 64 attempt). Lỗi mới xuất hiện 3 lần trong 2 attempt: một
+attempt gửi lại patch rỗng lần nữa rồi viết đúng `-`/`+` và qua; attempt kia cũng viết đúng
+`-`/`+` nhưng dưới dạng text, không gọi tool, nên rớt. 12/16 so với 7–8/16 hôm trước **không
+quy được cho bản sửa này**: nó chỉ chạm 2 trong 16 attempt, phần còn lại là dao động giữa các
+lần chạy.
 
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 

@@ -11,6 +11,8 @@ and recover from their own tool-call mistakes.
   model that never saw the apply_patch grammar falls back to, is repaired and applied.
 - A call to `read_mcp_resource` with an invented server name gets an error naming the servers
   that exist and pointing at the shell.
+- A patch whose Update hunk changes no line (the function written again without `-`/`+`) is
+  answered with "applied nothing" and the way to write a change, not with "Success".
 - A model that used tools and then ends its turn mid-work ("Now let me check the file:") or with
   an empty message is asked to continue; a turn without tools, or a real answer, is left alone.
 - With `features.hcodex_turn_meter` (a trial, off by default) the model sees one line after each
@@ -77,6 +79,26 @@ class RequestTools(HarnessTest):
         turns = provider.turns()
         self.assertGreaterEqual(len(turns), 2, result.output[-800:])
         self.assertIn("Success", output_for(turns[1], "patch-2") or "", output_for(turns[1], "patch-2"))
+
+    def test_RQ22_a_patch_that_changes_no_line_is_an_error_not_a_success(self):
+        """`apply_patch` with an Update hunk of context lines only (no `-`/`+`) tells the model nothing was applied and how to write the change; the file stays as it was and the turn goes on."""
+        no_change = "*** Begin Patch\n*** Update File: pricing.py\n@@ def bill(units):\n    return units - 1\n*** End Patch\n"
+        fixed = "*** Begin Patch\n*** Update File: pricing.py\n@@ def bill(units):\n-    return units - 1\n+    return units\n*** End Patch\n"
+        replies = [call("apply_patch", {"input": no_change}, "patch-4"), call("apply_patch", {"input": fixed}, "patch-5"), say("done")]
+        provider, sandbox = self.single(replies=replies)
+        with open(os.path.join(sandbox.cwd, "pricing.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(PRICING)
+        result = sandbox.exec("fix the off-by-one", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, result.output[-800:])
+        feedback = output_for(turns[1], "patch-4") or ""
+        self.assertIn("applied nothing", feedback, feedback)
+        self.assertIn("`pricing.py`", feedback)
+        self.assertIn("-old line\n+new line", feedback)
+        self.assertNotIn("Success", feedback)
+        self.assertIn("Success", output_for(turns[2], "patch-5") or "", output_for(turns[2], "patch-5"))
+        with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "def bill(units):\n    return units\n", result.output[-800:])
 
     def test_RQ14_an_invented_mcp_server_gets_the_real_server_names_back(self):
         """`read_mcp_resource` with a server that does not exist answers with the configured servers and a pointer to the shell."""

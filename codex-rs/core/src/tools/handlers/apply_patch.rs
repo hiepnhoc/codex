@@ -341,6 +341,12 @@ impl ApplyPatchHandler {
                 "apply_patch handler received unsupported payload".to_string(),
             ));
         };
+        // hcodex: an Update hunk that changes no line is an error for the model, not a "Success".
+        if let Some(message) =
+            crate::tools::apply_patch_compat::unchanged_update_message(&patch_input)
+        {
+            return Err(FunctionCallError::RespondToModel(message));
+        }
         let turn_environment = selected_executor(&environments, &step_context.environments)?;
         let request = prepare_patch_request(&patch_input, turn_environment, &step_context).await?;
         let tool_ctx = ToolCtx {
