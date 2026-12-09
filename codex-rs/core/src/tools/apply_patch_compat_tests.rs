@@ -1,4 +1,5 @@
 use super::normalize_apply_patch_input;
+use super::unchanged_update_message;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -92,4 +93,43 @@ fn a_removed_or_added_line_that_looks_like_a_file_header_stays_a_line() {
     );
     let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
     assert_eq!(parsed.hunks.len(), 1);
+}
+
+#[test]
+fn an_update_with_only_context_lines_is_reported_as_changing_nothing() {
+    // deepseek-3.2, bench 08/12/2026: the function written again, no `-`/`+` line.
+    let patch = "*** Begin Patch\n*** Update File: pricing.py\n@@ def bill(units):\n    if units < 0:\n        raise ValueError(\"units must be >= 0\")\n\n    billable = units - 1\n*** End Patch\n";
+    let message = unchanged_update_message(patch).expect("changes nothing");
+    assert!(
+        message.starts_with(
+            "apply_patch applied nothing: the Update hunk for `pricing.py` changes no line."
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("*** Update File: pricing.py\n@@\n-old line\n+new line\n*** End Patch"),
+        "{message}"
+    );
+}
+
+#[test]
+fn removing_and_adding_the_same_line_is_reported_too() {
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-    return 1\n+    return 1\n*** Update File: b.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n";
+    let message = unchanged_update_message(patch).expect("a.py is unchanged");
+    assert!(message.contains("for `a.py` changes no line"), "{message}");
+    assert!(!message.contains("b.py"), "{message}");
+}
+
+#[test]
+fn a_patch_that_changes_something_is_not_reported() {
+    for patch in [
+        "*** Begin Patch\n*** Update File: a.py\n@@ def f():\n-    return 1\n+    return 2\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: a.py\n@@\n     x = 1\n+    y = 2\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n@@\n     x = 1\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: new.txt\n+hello\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch\n",
+        "not a patch at all",
+    ] {
+        assert_eq!(unchanged_update_message(patch), None, "{patch}");
+    }
 }
