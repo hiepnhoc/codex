@@ -503,6 +503,8 @@ pub(crate) async fn run_turn(
     let mut hcodex_nudges: u8 = 0;
     let mut hcodex_saw_tool_calls = false;
     let mut hcodex_pending_nudge: Vec<InputQueueEntry> = Vec::new();
+    // hcodex: see `hcodex_meter.rs`.
+    let mut hcodex_meter = hcodex_meter::HcodexTurnMeter::new();
     let mut can_drain_pending_input = input.is_empty();
     if run_hooks_and_record_input_entries(
         &sess,
@@ -1027,6 +1029,12 @@ pub(crate) async fn run_turn(
                         allow_auto_compact_fallback,
                     )
                     .await;
+                }
+                // hcodex: one meter line after a tool step, unless the context is about to be compacted.
+                if model_needs_follow_up && !should_roll_over {
+                    hcodex_meter
+                        .record(sess.as_ref(), turn_context.as_ref(), &token_status)
+                        .await;
                 }
 
                 // as long as compaction works well in getting us way below the token limit, we shouldn't worry about being in an infinite loop.
@@ -4548,3 +4556,6 @@ mod tests;
 #[cfg(test)]
 #[path = "hcodex_nudge_tests.rs"]
 mod hcodex_nudge_tests;
+
+#[path = "hcodex_meter.rs"]
+mod hcodex_meter;

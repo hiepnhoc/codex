@@ -326,7 +326,7 @@ build_gate_install() {
     }
     gate_run -p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
     # `hcodex_tests` matches the harness-only test modules (`*_hcodex_tests.rs`).
-    gate_run -p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests apply_patch_compat hcodex_nudge hcodex_freeform
+    gate_run -p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests apply_patch_compat hcodex_nudge hcodex_freeform hcodex_meter
     # Skip upstream GCP/Bedrock credential-process tests: they spawn `sh` with a 5 s
     # deadline and time out whenever this machine is swapping (not harness code).
     gate_run -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -- --skip credential_export --skip credential_files_scope_token

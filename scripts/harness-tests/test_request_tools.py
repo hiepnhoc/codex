@@ -13,13 +13,15 @@ and recover from their own tool-call mistakes.
   that exist and pointing at the shell.
 - A model that used tools and then ends its turn mid-work ("Now let me check the file:") or with
   an empty message is asked to continue; a turn without tools, or a real answer, is left alone.
+- With `features.hcodex_turn_meter` (a trial, off by default) the model sees one line after each
+  tool step: its context use and the turn's elapsed time.
 """
 
 import os
 import sys
 import unittest
 
-from harness_lib import WINDOWS, HarnessTest, Reply, _stream, call, call_item, find_tool, output_for, say, tool_names, user_texts
+from harness_lib import WINDOWS, HarnessTest, Reply, _stream, call, call_item, find_tool, item_text, output_for, say, system_texts, tool_names, user_texts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATCH = "*** Begin Patch\n*** Add File: made-by-patch.txt\n+hello from apply_patch\n+second line\n*** End Patch\n"
@@ -136,6 +138,31 @@ class RequestTools(HarnessTest):
         self.assertTrue(any("[hcodex]" in t and "apply_patch" in t for t in user_texts(turns[2])), user_texts(turns[2]))
         self.assertTrue(os.path.exists(os.path.join(sandbox.cwd, "made-by-patch.txt")), result.output[-800:])
         self.assertEqual(result.last_message.strip(), "added")
+
+    def test_RQ20_turn_meter_adds_one_line_after_each_tool_step_when_enabled(self):
+        """With `features.hcodex_turn_meter`, each request after a tool step carries one more `[hcodex meter]` developer line; the first request has none."""
+        replies = [call("exec_command", {"cmd": "echo one"}, "c-1"), call("exec_command", {"cmd": "echo two"}, "c-2"), say("done")]
+        provider, sandbox = self.single(replies=replies, config_extra="[features]\nhcodex_turn_meter = true\n")
+        result = sandbox.exec("run both", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, result.output[-800:])
+        meters = [[t for t in system_texts(turn) if t.startswith("[hcodex meter]")] for turn in turns]
+        self.assertEqual([len(m) for m in meters], [0, 1, 2], meters)
+        self.assertRegex(meters[2][0], r"^\[hcodex meter\] step 1 \| context [\d,]+ tokens used(, [\d,]+ left)? \| \d+ s elapsed$")
+        self.assertTrue(meters[2][1].startswith("[hcodex meter] step 2 | "), meters[2])
+        # The line comes after the step's tool output, so earlier input is never rewritten.
+        kinds = [i.get("type") or i.get("role") for i in turns[2].get("input", []) if isinstance(i, dict)]
+        last_output = max(n for n, i in enumerate(turns[2]["input"]) if isinstance(i, dict) and i.get("type") == "function_call_output")
+        self.assertEqual(item_text(turns[2]["input"][last_output + 1])[:14], "[hcodex meter]", kinds)
+        self.assertEqual(result.last_message.strip(), "done", result.output[-600:])
+
+    def test_RQ21_turn_meter_is_off_by_default(self):
+        """Without the feature flag no `[hcodex meter]` line is sent."""
+        provider, sandbox = self.single(replies=[call("exec_command", {"cmd": "echo one"}, "c-1"), say("done")])
+        sandbox.exec("run it", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 2)
+        self.assertFalse([t for turn in turns for t in system_texts(turn) if "[hcodex meter]" in t])
 
     def test_RQ18_leaked_reasoning_tags_are_removed_from_the_answer(self):
         """A `</think>` a gateway left in the visible text (DeepSeek) is removed; the words stay."""

@@ -585,6 +585,61 @@ sau ("I'll be honest: …"), và turn không dùng tool (một reply "Options:" 
 `REPORT-2026-12-06.md` phần cuối. Nudge mỗi lần tốn một request; nó là mạng lưới đỡ, không thay
 được một provider dịch tool call đúng.
 
+## Thử nghiệm: dòng meter sau mỗi bước tool (08/12/2026, tắt mặc định)
+
+Ý lấy từ [microsoft/FreeHand](https://github.com/microsoft/FreeHand): cho model biết context đã
+dùng bao nhiêu và turn chạy được bao lâu, để nó tự liệu (đọc ít lại, tóm tắt trước khi bị
+compact). FreeHand tự nhận là thua harness chính hãng với model yếu, nên đây là phép thử, không
+phải mặc định.
+
+| Việc | Ở đâu |
+|---|---|
+| Cờ `hcodex_turn_meter` (`Stage::UnderDevelopment`, tắt mặc định, chỉ provider không phải OpenAI). Bật: `[features] hcodex_turn_meter = true` trong `config.toml` | `features/src/lib.rs` |
+| Sau mỗi sampling request có tool call, ghi một developer message sau output của tool: `[hcodex meter] step 7 \| context 41,200 tokens used, 86,800 left \| 6.4 min elapsed`. `left` là phần còn lại trước khi compact hoặc đầy cửa sổ; không có giới hạn thì bỏ. Bước sắp compact thì không ghi. Không có số tiền (qua gateway thuê bao thì giá theo token vô nghĩa) | `core/src/session/hcodex_meter.rs`; `turn.rs` chỉ có dòng khởi tạo, dòng gọi và dòng `mod` |
+
+Dòng chỉ được nối vào cuối history nên không phá prompt cache; mỗi bước tốn khoảng 25 token.
+Test: `RQ20` (bật: request sau mỗi bước có thêm đúng một dòng, nằm ngay sau output của tool),
+`RQ21` (mặc định không có dòng nào), unit test `hcodex_meter_tests.rs` (đã thêm `hcodex_meter`
+vào bộ lọc `--lib` của CI và `sync-upstream.sh`).
+
+**Đo trên máy Mac, `hibox:deepseek-3.2`, 4 task × 4 lần, timeout 300 s:**
+
+| Cấu hình | Pass | Token / attempt | Giây | Tool call | Nudge (tổng) | Ghi chú |
+|---|---|---|---|---|---|---|
+| hiện tại, lần 1 | 8/16 | 490 k | 136 | 8.3 | 31 | bản cài 07/12 |
+| hiện tại, lần 2 | 7/16 | 499 k | 125 | 8.2 | 29 | bản build có meter, cờ tắt |
+| `features.token_budget.enabled = true` (của upstream) | 9/16 | 580 k | 153 | 9.0 | 43 | model không gọi `get_context_remaining` / `new_context` lần nào |
+| `hcodex_turn_meter = true` | 8/16 | 515 k | 126 | 7.6 | 44 | 121 dòng meter được gửi; không reply nào nhắc tới nó |
+
+Kết luận: **không thấy khác biệt**. Hai lần chạy cùng một cấu hình đã lệch nhau 8/16 và 7/16,
+và lưới kết quả theo task đổi chỗ gần hết, nên 9/16 hay 8/16 đều nằm trong nhiễu. Bench này
+cũng không tạo được tình huống mà meter có thể giúp: hcodex coi cửa sổ của `deepseek-3.2` là
+1 triệu token (số provider báo), còn context cuối mỗi attempt chỉ 46–54 k, tức chưa tới 6%.
+Chưa đo trường hợp context căng (phiên dài, sát ngưỡng compact). Cờ để tắt; nếu tới lần sync
+sau vẫn không dùng thì gỡ ba chỗ trong `turn.rs` và mục trong `features/src/lib.rs`.
+
+Upstream đang làm cùng hướng, đều tắt mặc định: `features.token_budget` (tool
+`get_context_remaining`, `new_context`, một lời nhắc khi còn dưới ngưỡng) và
+`features.current_time_reminder`. Khi chúng ổn thì dùng của upstream thay cho cờ này.
+
+Những thứ lộ ra khi đo, không liên quan meter:
+
+- **`-c` không nhận key mới.** Từ bản sync 04/12, upstream khoá `-c/--config` ở danh sách key cũ
+  (`utils/cli/src/legacy_fields.rs`): `-c features.hcodex_turn_meter=true` hay
+  `-c features.hcodex_unfinished_turn_nudge=false` bị từ chối với "unknown configuration field".
+  Các cờ của hcodex chỉ đặt được trong `config.toml`.
+- **Bench chưa từng chạy được trên macOS/Linux**: `run.py` truyền `-a never`, `hcodex exec` không
+  có cờ đó, mọi attempt chết ở 0 giây. Đã đổi thành `-c approval_policy="never"`. `run.py` có thêm
+  `--config KEY=VALUE` và `--label`; muốn bật một cờ mới cho bench thì trỏ `CODEX_HOME` sang một
+  home thứ hai (xem `scripts/harness-bench/README.md`).
+- **deepseek-3.2 trên máy Mac chỉ qua khoảng một nửa** (15/32 ở hai lần đối chứng; báo cáo 06/12
+  trên Windows là 3/4 với 1 lần mỗi task). Lý do rớt chủ yếu vẫn là dừng giữa việc dù đã được
+  nhắc: trung bình gần 2 nudge mỗi attempt.
+- **Patch không có dòng `+`/`-` vẫn được báo "Success"**: deepseek gửi `*** Update File` với cả
+  thân hàm viết lại làm dòng ngữ cảnh; `apply_patch` khớp ngữ cảnh, không đổi gì và trả
+  "Success. Updated the following files". Model tin là đã sửa, hoặc gửi lại y nguyên. Thấy 6 lần
+  trong 64 attempt.
+
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 
 Trọng tâm của hcodex là phần harness (vá lõi + quy ước với provider + hợp đồng app-server), nên
