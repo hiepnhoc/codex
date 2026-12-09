@@ -49,7 +49,7 @@ def read(path: str) -> str:
 # ---------------------------------------------------------------- one attempt
 
 
-def run_attempt(provider: str, model: str, task: str, effort: str | None, timeout: float) -> dict:
+def run_attempt(provider: str, model: str, task: str, effort: str | None, timeout: float, config: tuple[str, ...] = ()) -> dict:
     task_dir = os.path.join(TASKS_DIR, task)
     scratch = tempfile.mkdtemp(prefix=f"hcodex-bench-{task}-")
     workspace = os.path.join(scratch, "repo")
@@ -60,10 +60,13 @@ def run_attempt(provider: str, model: str, task: str, effort: str | None, timeou
     args = [BIN, "exec", "--skip-git-repo-check", "-o", last, "-c", f'model_provider="{provider}"', "-m", model]
     if effort:
         args += ["-c", f'model_reasoning_effort="{effort}"']
+    for override in config:
+        args += ["-c", override]
     if WINDOWS:
         args += ["--dangerously-bypass-approvals-and-sandbox"]
     else:
-        args += ["--sandbox", "workspace-write", "-a", "never"]
+        # `exec` has no `-a`; the approval policy goes in as a config override.
+        args += ["--sandbox", "workspace-write", "-c", 'approval_policy="never"']
     args.append(prompt)
 
     env = dict(os.environ, NO_PROXY="127.0.0.1,localhost")
@@ -227,6 +230,9 @@ def main() -> int:
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--effort", help="reasoning effort to pin (low, medium, high, xhigh)")
     ap.add_argument("--timeout", type=float, default=600, help="seconds per attempt")
+    ap.add_argument("--config", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra `-c` override for every attempt, e.g. features.hcodex_turn_meter=true (repeatable): compare a harness setting on and off")
+    ap.add_argument("--label", help="suffix for the run folder name, to tell variants apart")
     ap.add_argument("--jobs", type=int, default=1, help="models run at the same time (each model's attempts stay sequential)")
     ap.add_argument("--pause", type=float, default=0, help="seconds to wait between attempts (be gentle with provider quotas)")
     ap.add_argument("--list", action="store_true")
@@ -251,7 +257,8 @@ def main() -> int:
 
     models = parse_models(opts.models)
     tasks = list_tasks() if opts.tasks == "all" else [t.strip() for t in opts.tasks.split(",")]
-    run_dir = opts.resume or os.path.join(RESULTS_DIR, dt.datetime.now().strftime("%Y-%m-%dT%H-%M-%S"))
+    label = "-" + re.sub(r"[^A-Za-z0-9_.-]+", "-", opts.label) if opts.label else ""
+    run_dir = opts.resume or os.path.join(RESULTS_DIR, dt.datetime.now().strftime("%Y-%m-%dT%H-%M-%S") + label)
     os.makedirs(run_dir, exist_ok=True)
     results_path = os.path.join(run_dir, "results.jsonl")
     version = subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout.strip()
@@ -261,9 +268,10 @@ def main() -> int:
             f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in done_rows)
     else:
         with open(os.path.join(run_dir, "run.json"), "w", encoding="utf-8") as f:
-            json.dump({"binary": BIN, "version": version, "models": models, "tasks": tasks, "repeat": opts.repeat, "effort": opts.effort, "platform": sys.platform}, f, indent=1)
+            json.dump({"binary": BIN, "version": version, "models": models, "tasks": tasks, "repeat": opts.repeat, "effort": opts.effort, "config": opts.config, "platform": sys.platform}, f, indent=1)
     done_keys = {(r["provider"], r["model"], r["task"], r.get("rep", 1)) for r in done_rows}
     print(f"binary: {BIN} ({version})\nrun: {run_dir}\nmodels: {len(models)}\ntasks: {tasks}  x{opts.repeat}  jobs {opts.jobs}"
+          + (f"\nconfig: {' '.join(opts.config)}" if opts.config else "")
           + (f"\nresumed: {len(done_rows)} attempts kept" if opts.resume else "") + "\n")
 
     attempts = []
@@ -282,7 +290,7 @@ def main() -> int:
     def one(attempt):
         spec, provider, model, task, rep = attempt
         try:
-            row = run_attempt(provider, model, task, opts.effort, opts.timeout)
+            row = run_attempt(provider, model, task, opts.effort, opts.timeout, tuple(opts.config))
         except Exception as e:  # one broken attempt must not end the run
             row = {"provider": provider, "model": model, "task": task, "passed": False, "exit_code": -1, "seconds": 0,
                    "tokens": None, "tool_calls": None, "tool_errors": None, "patches": None, "commands": None,

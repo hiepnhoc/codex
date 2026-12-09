@@ -275,6 +275,9 @@ pub enum Feature {
     /// hcodex: after tool use, a non-OpenAI model that ends its turn mid-sentence ("Now let me
     /// check:") or with an empty message is asked to continue or answer, a few times at most.
     HcodexUnfinishedTurnNudge,
+    /// hcodex: after each tool step a non-OpenAI model sees one line with its context use and
+    /// the turn's elapsed time (idea from microsoft/FreeHand). A trial: off by default.
+    HcodexTurnMeter,
     /// Start the managed network proxy for sandboxed sessions.
     NetworkProxy,
     /// Mask credentials and inject them through an already enabled network proxy.
@@ -1810,6 +1813,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "hcodex_unfinished_turn_nudge",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::HcodexTurnMeter,
+        key: "hcodex_turn_meter",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::NetworkProxy,

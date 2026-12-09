@@ -21,6 +21,13 @@ attempts: the first full run with `--jobs 4` hit the provider's 429 limits on mo
 `--jobs 2 --pause 3` did not. Set `TMP`/`TEMP` to a roomy drive on Windows: every attempt
 copies its task repo into a scratch folder there.
 
+To compare a harness setting on and off, run the bench once per variant and give each run a
+`--label`. `--config KEY=VALUE` passes a `-c` override to every attempt, but `-c` only takes
+the keys upstream froze in `codex-rs/utils/cli/src/legacy_fields.rs` (`features.token_budget.enabled=true`
+works, a newer feature such as `features.hcodex_turn_meter` is refused). For those, point
+`CODEX_HOME` at a second home whose `config.toml` has the setting; sessions are then read
+from that home too.
+
 ## What a run does
 
 For every (model, task, repetition): copy `tasks/<task>/repo` to a scratch workspace, run
