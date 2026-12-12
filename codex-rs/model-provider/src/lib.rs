@@ -53,6 +53,9 @@ pub use codex_protocol::account::ProviderAccount;
 pub use gateway_auth::GatewayAuthManager;
 pub use local_auth::LocalProviderAuth;
 pub use local_proxy_models::list_models_for_provider;
+// hcodex: the memory pipeline tells a provider's own choice from upstream's default.
+pub use provider::DEFAULT_MEMORY_CONSOLIDATION_PREFERRED_MODEL;
+pub use provider::DEFAULT_MEMORY_EXTRACTION_PREFERRED_MODEL;
 pub use provider::ModelProvider;
 pub use provider::ModelProviderFuture;
 pub use provider::ProviderAccountError;

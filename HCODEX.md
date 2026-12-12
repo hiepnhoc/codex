@@ -711,6 +711,64 @@ Test upstream `model_picker_restores_provider_models_and_ignores_late_replies` h
 vì ghi cứng provider `openai` trong khi mặc định của fork là `local-proxy` (catalog của test
 khoá theo provider cấu hình): sửa ở test, nhóm TUI lại lọc theo `provider_models`.
 
+## Trí nhớ giữa các phiên: `features.memories` trên provider riêng và trên Windows (12/12/2026)
+
+> **Trạng thái 12/12/2026:** crate biên dịch được và unit test xanh trên máy bàn Windows
+> (`cargo test -p codex-memories-write -- hcodex_tests`: 12 qua, test symlink chỉ chạy trên
+> Unix). **Chưa có binary mới** (máy thiếu bộ nhớ ảo cho release build, Actions của fork còn bị
+> GitHub tắt), nên `MM03`/`MM07`/`MM08` chưa được chạy trên bản đã vá: trên 0.1.6 suite `MM` ra
+> đúng hình dự đoán, 5 xanh và ba case đó đỏ vì là ba hành vi bản vá đổi. Chạy suite trên binary
+> mới trước khi phát hành.
+
+Upstream có sẵn trí nhớ giữa các phiên, tắt mặc định, harness chưa từng đụng tới. Bật bằng
+`[features] memories = true`. Sau một turn có input, hai việc chạy nền:
+
+1. **Trích** (phase 1): mỗi phiên tương tác cũ (TUI, app; `exec` không tính) đã nghỉ ít nhất
+   `min_rollout_idle_hours` (mặc định 6, tối thiểu 1) được tóm thành một bản ghi, một request,
+   tối đa `max_rollouts_per_startup` (2) phiên mỗi lần.
+2. **Gom** (phase 2): một sub-agent bị khoá (cwd = `~/.hcodex/memories_v2`, approval `never`,
+   không MCP, không sub-agent) đọc các bản ghi và viết `memory_summary.md`. Request đầu của nó
+   mang chừng 40 k ký tự chỉ dẫn.
+
+Phiên sau nhận `memory_summary.md` (cắt ở 2 500 token) trong developer instructions. Không cần
+server, không cần embedding: đây là lý do chọn nó thay cho OpenViking (mục "Memory + RAG" bên
+dưới), thứ cần một server có embedding model và vượt mức 5 USD/tháng trên fly.io.
+
+Thử trên 0.1.6, Windows, provider `hibox` (home tạm, không đụng `~/.hcodex`):
+
+| Thấy gì | Vì sao | Sửa |
+|---|---|---|
+| Request trích và gom luôn gọi `gpt-6-luna` / `gpt-6.1-terra`, bất kể phiên chạy model nào | Hai id ghi cứng trong `model-provider/src/provider.rs`; provider không có hai model đó thì mỗi lần khởi động là một lỗi và không bao giờ có trí nhớ | `[memories] extract_model` / `consolidation_model` vẫn thắng. Provider là OpenAI, Bedrock, GCP, hoặc tự chọn id riêng: như upstream. Provider khác: giữ id mặc định khi catalog của phiên thấy provider liệt kê nó (`hibox` có cả hai nên vẫn dùng model mạnh), không thì dùng model của phiên |
+| Phiên read-only / workspace-write: agent gom bị từ chối mọi lệnh (`rejected: blocked by policy`, kể cả `Get-Content`) và mọi patch (`writing outside of the project; rejected by user approval settings`) | Windows không có sandbox backend thì profile managed "chỉ là hình dạng policy": `exec_policy.rs` cấm lệnh, `safety.rs` từ chối patch khi approval là `never`. Agent chỉ có thể thất bại, mỗi lần tốn ít nhất một request | Không nới policy cho một agent chạy không người trông. Trường hợp đó phase 2 **không chạy** (log cảnh báo, metric `skipped_no_windows_sandbox`), job để nguyên cho phiên sau. Cách dùng: xem dưới |
+| Phiên full-access: `gpt-6.1-terra` viết đúng `memory_summary.md` nhưng job kết thúc `failed_invalid_artifacts` | Model ghi file bằng PowerShell 5.1, thứ luôn kèm BOM; kiểm tra artifact so dòng đầu với `v1` từng byte | Sau khi agent tắt, trước khi kiểm: file có BOM (UTF-8, UTF-16 LE/BE) được ghi lại thành UTF-8 trần. Chỉ file thường; symlink để nguyên cho bước kiểm xử lý |
+
+Code: `memories/write/src/hcodex.rs` (ba hàm thuần + hàm ghi lại file), móc vào `phase1.rs`
+(model trích), `phase2.rs` (bỏ qua, model gom, bỏ BOM), `runtime.rs` (`hcodex_memory_model` hỏi
+catalog của phiên); `model-provider/src/lib.rs` xuất hai hằng id mặc định. Test: 13 unit test ở
+`memories/write/src/hcodex_tests.rs` (nhóm mới trong `scripts/harness-unit-groups.txt`), khu
+`MM01–MM08` trong suite (`scripts/harness-tests/test_memories.py`). Phase 1 cần phiên đã nghỉ
+một giờ nên suite không chạm tới; lựa chọn model của nó chỉ có unit test.
+
+Dùng trên Windows, một trong hai:
+
+```toml
+[features]
+memories = true
+
+[windows]
+sandbox = "unelevated"     # agent gom chạy trong sandbox của Windows
+```
+
+hoặc mở phiên full-access. Đã thử `unelevated` trên 0.1.6 với phiên workspace-write: agent ghi
+được `memory_summary.md` và chạy được lệnh shell (lần đầu sandbox dựng mất ~7 giây). Thiết lập
+này áp cho mọi phiên có sandbox, không riêng trí nhớ. macOS và Linux có sandbox sẵn nên không
+cần gì thêm.
+
+Biết trước khi bật: mỗi lần gom là một request ~10 k token trên model gom; phiên `exec` không
+được trích; test upstream `startup_tests.rs` của crate này gọi phase 2 với profile của config
+test, nên chạy trên Windows không sandbox thì những test dùng profile managed sẽ không còn thấy
+request gom (chưa chạy thử; CI của harness chạy Linux và chỉ lọc `hcodex_tests`).
+
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 
 Trọng tâm của hcodex là phần harness (vá lõi + quy ước với provider + hợp đồng app-server), nên

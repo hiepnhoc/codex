@@ -19,3 +19,7 @@
 
 # TUI: /provider, the merged /model picker, the live sub-agents block, update checks, branding.
 -p codex-tui -- provider_setup command_popup provider_models agents_live update_versions update_action each_picker_status hcodex_tests
+
+# Memories on a provider that is not OpenAI's, and on Windows: the model of the background
+# jobs, the skip when the consolidation agent cannot act, a summary written with a BOM.
+-p codex-memories-write -- hcodex_tests

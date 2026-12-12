@@ -158,12 +158,16 @@ async fn build_request_context(
     context: &MemoryStartupContext,
     config: &Config,
 ) -> StageOneRequestContext {
-    let model_name = config.memories.extract_model.clone().unwrap_or_else(|| {
-        context
-            .provider()
-            .memory_extraction_preferred_model()
-            .to_string()
-    });
+    // hcodex: on a provider that is not OpenAI's, `gpt-6-luna` is used only when the
+    // provider lists it; otherwise extraction runs on the session's model.
+    let model_name = context
+        .hcodex_memory_model(
+            config,
+            config.memories.extract_model.as_deref(),
+            context.provider().memory_extraction_preferred_model(),
+            codex_model_provider::DEFAULT_MEMORY_EXTRACTION_PREFERRED_MODEL,
+        )
+        .await;
     context
         .stage_one_request_context(config, &model_name, crate::stage_one::REASONING_EFFORT)
         .await
