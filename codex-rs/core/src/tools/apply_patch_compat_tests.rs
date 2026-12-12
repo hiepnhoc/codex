@@ -268,3 +268,63 @@ fn a_rename_without_edits_an_add_and_a_delete_are_real_changes() {
     // Text the parser rejects is not this check's business.
     assert_eq!(unchanged_update_message("not a patch"), None);
 }
+
+// Seen with deepseek-3.2 on 12/12/2026 (bench task rename-config-key), verbatim.
+#[test]
+fn a_context_line_at_column_zero_gets_its_space() {
+    let patch = "*** Begin Patch\n*** Update File: config.json\n@@ {\n  \"base_url\": \"https://api.example.test\",\n  \"timeout_seconds\": 10,\n-  \"max_retries\": 3\n+  \"retry_limit\": 3\n}\n*** End Patch";
+    assert!(codex_apply_patch::parse_patch(patch).is_err());
+    let fixed = normalize_apply_patch_input(patch);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: config.json\n@@ {\n  \"base_url\": \"https://api.example.test\",\n  \"timeout_seconds\": 10,\n-  \"max_retries\": 3\n+  \"retry_limit\": 3\n }\n*** End Patch"
+    );
+    let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+    assert_eq!(parsed.hunks.len(), 1);
+    assert_eq!(unchanged_update_message(&fixed), None);
+}
+
+#[test]
+fn the_same_patch_without_an_end_line_is_repaired_too() {
+    let patch = "*** Begin Patch\n*** Update File: config.json\n@@ {\n-  \"max_retries\": 3\n+  \"retry_limit\": 3\n}";
+    let fixed = normalize_apply_patch_input(patch);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: config.json\n@@ {\n-  \"max_retries\": 3\n+  \"retry_limit\": 3\n }\n*** End Patch\n"
+    );
+    codex_apply_patch::parse_patch(&fixed).expect("parses");
+}
+
+#[test]
+fn a_function_written_again_without_prefixes_is_reported_as_changing_nothing() {
+    // Before, this was "invalid hunk at line 5"; now the model is told what a context line is.
+    let patch = "*** Begin Patch\n*** Update File: durations.py\n@@ import re\n\ndef parse_duration(text):\n    return 1\n*** End Patch\n";
+    assert!(codex_apply_patch::parse_patch(patch).is_err());
+    let fixed = normalize_apply_patch_input(patch);
+    codex_apply_patch::parse_patch(&fixed).expect("parses");
+    let message = unchanged_update_message(&fixed).expect("nothing changes");
+    assert!(message.contains("durations.py"), "{message}");
+}
+
+#[test]
+fn bare_lines_are_only_touched_inside_an_update_hunk() {
+    // Added files keep the parser's own error for a line without `+`; markers stay markers.
+    let add = "*** Begin Patch\n*** Add File: a.txt\n+one\ntwo\n*** End Patch\n";
+    assert_eq!(normalize_apply_patch_input(add), add);
+
+    let patch = "*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n@@\n-x = 1\n+x = 2\nprint(x)\n*** End of File\n*** Add File: c.txt\n+c\n*** End Patch\n";
+    assert_eq!(
+        normalize_apply_patch_input(patch),
+        "*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n@@\n-x = 1\n+x = 2\n print(x)\n*** End of File\n*** Add File: c.txt\n+c\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn windows_line_endings_and_a_no_newline_note_in_an_update_hunk() {
+    let patch = "*** Begin Patch\r\n*** Update File: a.py\r\n@@\r\n-x = 1\r\n+x = 2\r\nprint(x)\r\n\\ No newline at end of file\r\n*** End Patch\r\n";
+    let fixed = normalize_apply_patch_input(patch);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\r\n*** Update File: a.py\r\n@@\r\n-x = 1\r\n+x = 2\r\n print(x)\r\n*** End Patch\n"
+    );
+}

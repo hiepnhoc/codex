@@ -13,6 +13,8 @@ and recover from their own tool-call mistakes.
   that exist and pointing at the shell.
 - A patch whose Update hunk changes no line (the function written again without `-`/`+`) is
   answered with "applied nothing" and the way to write a change, not with "Success".
+- A patch whose context lines lost their one-space prefix (deepseek writes `}` at column 0) is
+  repaired and applied; the lines around the change keep the file's own text.
 - A model that used tools and then ends its turn mid-work ("Now let me check the file:") or with
   an empty message is asked to continue; a turn without tools, or a real answer, is left alone.
 - With `features.hcodex_turn_meter` (a trial, off by default) the model sees one line after each
@@ -99,6 +101,21 @@ class RequestTools(HarnessTest):
         self.assertIn("Success", output_for(turns[2], "patch-5") or "", output_for(turns[2], "patch-5"))
         with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "def bill(units):\n    return units\n", result.output[-800:])
+
+    def test_RQ24_a_context_line_without_its_leading_space_is_repaired(self):
+        """`apply_patch` whose context lines lost their one-space prefix (a `}` at column 0) is applied: only the `-`/`+` line changes and every other line of the file stays as it was."""
+        before = '{\n  "base_url": "https://api.example.test",\n  "timeout_seconds": 10,\n  "max_retries": 3\n}\n'
+        # Verbatim from deepseek-3.2 (bench of 12/12/2026); no `*** End Patch` on its second try.
+        patch = '*** Begin Patch\n*** Update File: config.json\n@@ {\n  "base_url": "https://api.example.test",\n  "timeout_seconds": 10,\n-  "max_retries": 3\n+  "retry_limit": 3\n}'
+        provider, sandbox = self.single(replies=[call("apply_patch", {"input": patch}, "patch-6"), say("done")])
+        with open(os.path.join(sandbox.cwd, "config.json"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(before)
+        result = sandbox.exec("rename the key", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 2, result.output[-800:])
+        self.assertIn("Success", output_for(turns[1], "patch-6") or "", output_for(turns[1], "patch-6"))
+        with open(os.path.join(sandbox.cwd, "config.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), before.replace("max_retries", "retry_limit"), result.output[-800:])
 
     def test_RQ14_an_invented_mcp_server_gets_the_real_server_names_back(self):
         """`read_mcp_resource` with a server that does not exist answers with the configured servers and a pointer to the shell."""

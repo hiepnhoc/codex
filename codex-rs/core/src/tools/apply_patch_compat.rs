@@ -14,8 +14,54 @@ use std::borrow::Cow;
 const BEGIN: &str = "*** Begin Patch";
 const END: &str = "*** End Patch";
 
-/// Repair the envelope of an `apply_patch` input a model wrote in another diff dialect.
+/// Repair an `apply_patch` input a model wrote in another diff dialect: first the envelope,
+/// then context lines that lost their leading space.
 pub(crate) fn normalize_apply_patch_input(input: &str) -> Cow<'_, str> {
+    let enveloped = repair_envelope(input);
+    match prefix_bare_context_lines(&enveloped) {
+        Some(fixed) => Cow::Owned(fixed),
+        None => enveloped,
+    }
+}
+
+/// Inside an `*** Update File` hunk every line starts with ` `, `-` or `+`. deepseek-3.2
+/// drops the space of context lines: an indented line still parses (its first space is read
+/// as the prefix, and the matcher forgives the indent), but a line at column 0 (`}`,
+/// `def f():`) is "invalid hunk ... Expected update hunk to start with a @@ context marker".
+/// In the bench of 12/12/2026 the model sent the same patch three times, then "fixed" it by
+/// putting `-` on a context line and deleted a key from config.json. Such a line can only be
+/// context, so it gets its space. Indented lines are left alone: apply_patch keeps the
+/// file's own text for context lines, so their indent survives either way.
+///
+/// `None` when nothing had to change.
+fn prefix_bare_context_lines(patch: &str) -> Option<String> {
+    let mut in_update = false;
+    let mut changed = false;
+    let mut out = String::with_capacity(patch.len() + 16);
+    for raw in patch.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if line.starts_with("*** ") {
+            if is_hunk_header(line) || line == END {
+                in_update = line.starts_with("*** Update File: ");
+            }
+        } else if in_update
+            && !line.is_empty()
+            && !line.starts_with([' ', '+', '-'])
+            && !line.starts_with("@@")
+        {
+            changed = true;
+            if line.starts_with("\\ No newline") {
+                continue; // a unified-diff note, not a line of the file
+            }
+            out.push(' ');
+        }
+        out.push_str(raw);
+    }
+    changed.then_some(out)
+}
+
+/// Repair the envelope of an `apply_patch` input a model wrote in another diff dialect.
+fn repair_envelope(input: &str) -> Cow<'_, str> {
     let text = patch_between_markers(strip_code_fence(input));
     let trimmed = text.trim_matches(['\n', '\r', ' ']);
     if trimmed.starts_with(BEGIN)

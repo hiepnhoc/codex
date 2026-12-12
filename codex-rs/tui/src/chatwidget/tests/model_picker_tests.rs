@@ -163,7 +163,9 @@ async fn daybreak_refresh_releases_queued_input_only_after_the_current_lookup_fi
 async fn model_picker_restores_provider_models_and_ignores_late_replies() {
     let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
     let mut session = configured_thread_session(ThreadId::new());
-    session.model_provider_id = "openai".into();
+    // hcodex: the default provider is `local-proxy`, not `openai`; the catalog of the test
+    // is keyed by the configured one, so "back to the first session" must name that one.
+    session.model_provider_id = chat.config.model_provider_id.clone();
     let defaults = chat.model_catalog.models().to_vec();
     let mut alternate = defaults[0].clone();
     alternate.model = "alternate-only".into();
