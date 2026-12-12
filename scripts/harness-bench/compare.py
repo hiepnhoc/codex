@@ -15,10 +15,6 @@ import os
 import re
 import sys
 
-for stream in (sys.stdout, sys.stderr):
-    if hasattr(stream, "reconfigure"):
-        stream.reconfigure(encoding="utf-8", errors="replace")
-
 
 def load(run_dir: str) -> tuple[dict, list[dict]]:
     with open(os.path.join(run_dir, "results.jsonl"), encoding="utf-8") as f:
@@ -31,11 +27,22 @@ def load(run_dir: str) -> tuple[dict, list[dict]]:
     return meta, rows
 
 
+# The same two patterns as run.py, which records `reason` itself in newer runs; the unit
+# tests (BN) hold the two files to the same answers.
+QUOTA = re.compile(r"429 Too Many Requests|exceeded retry limit|usage_limit|no available account|HTTP 429|HTTP 5\d\d", re.I)
 INCOMPATIBLE = re.compile(
-    r"Invalid model ID|not supported when using|model not found|unknown model|Validation failed|invalid_request_error|HTTP 4\\d\\d",
+    r"Invalid model ID|not supported when using|model not found|unknown model|Validation failed|invalid_request_error|HTTP 4\d\d",
     re.I,
 )
-QUOTA = re.compile(r"429 Too Many Requests|exceeded retry limit|usage_limit|no available account|HTTP 5\\d\\d", re.I)
+
+
+def classify(output: str) -> str:
+    """"quota" or "incompatible" when `output` shows the provider refusing the model, else ""."""
+    if QUOTA.search(output):
+        return "quota"
+    if INCOMPATIBLE.search(output):
+        return "incompatible"
+    return ""
 
 
 def status(r: dict) -> str:
@@ -43,8 +50,7 @@ def status(r: dict) -> str:
     400/429 in the error tail is the provider refusing the model, not the model failing."""
     st = r.get("status") or ("pass" if r["passed"] else "fail")
     if st == "fail" and r.get("tokens") is None and "reason" not in r:
-        tail = r.get("error_tail") or ""
-        if QUOTA.search(tail) or INCOMPATIBLE.search(tail):
+        if classify(r.get("error_tail") or ""):
             return "unavailable"
     return st
 
@@ -77,6 +83,10 @@ def pct(m):
 
 
 def main() -> int:
+    # The report prints check marks and arrows; the Windows console is cp1252 by default.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("before")
     ap.add_argument("after")

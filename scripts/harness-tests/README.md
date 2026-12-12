@@ -4,6 +4,8 @@ What hcodex adds on top of upstream codex, checked from the outside: the suite r
 built `hcodex` binary against a scripted OpenAI-compatible provider (`MockProvider` in
 `harness_lib.py`) and asserts both what hcodex sends and what it does with the answer. No
 network, no real provider, no build step, never touches `~/.hcodex` or `~/.codex`.
+Three areas need no binary at all and test the Python and shell around it: BN (the bench),
+HL (this suite's own library) and IN (the installers).
 
 ```bash
 scripts/harness-test.sh                   # every offline test against hcodex on PATH
@@ -31,7 +33,7 @@ one of these red.
 | Area | Invariant | Ids |
 |---|---|---|
 | ID | binary `hcodex`, home `~/.hcodex` (never `~/.codex`), default provider `local-proxy` and its model, bearer from `HCODEX_PROXY_API_KEY`, branding | ID01–ID08 |
-| RQ | neutral system prompt for every model family; no `namespace` tools reach the provider; multi-agent and MCP tools flattened and routed back; model id sent unchanged; streamed Responses call; `apply_patch` offered to proxy models as a function with one `input` string and its call routed back to the patch handler; a tool-call opener leaked into the answer text is cut (non-OpenAI providers); malformed tool arguments come back as an error the model can act on; a unified diff given to `apply_patch` is repaired and applied; an invented MCP server name gets the real server names back; a turn that stops mid-work or empty after tool use is nudged (up to five times) to continue, a real answer or a tool-less reply is not; reasoning tags a gateway left in the text are removed; a patch written as text is sent back to `apply_patch` | RQ01–RQ19 |
+| RQ | neutral system prompt for every model family; no `namespace` tools reach the provider; multi-agent and MCP tools flattened and routed back; model id sent unchanged; streamed Responses call; `apply_patch` offered to proxy models as a function with one `input` string and its call routed back to the patch handler; a tool-call opener leaked into the answer text is cut (non-OpenAI providers); malformed tool arguments come back as an error the model can act on; a unified diff given to `apply_patch` is repaired and applied; an invented MCP server name gets the real server names back; a turn that stops mid-work or empty after tool use is nudged (up to five times) to continue, a real answer or a tool-less reply is not; reasoning tags a gateway left in the text are removed; a patch written as text is sent back to `apply_patch`; the turn meter line (off by default); a patch that changes no line is an error; the base system prompt arrives whole, with LF line endings, on every platform | RQ01–RQ23 |
 | TN | answer, shell round trip, sandbox read-only / workspace-write, resume, ephemeral, token usage | TN01–TN09 |
 | RT | 429 retried with `Retry-After`; endless 429 ends in an error; stream overload / rate limit retried; 400 and 401 not retried; 500 and cut streams retried; dead provider reported, bounded | RT01–RT11 |
 | MD | model list is the provider's (no bundled OpenAI catalog), effort ids folded, overrides (context window, effort, instructions, per provider), dead or missing list does not hang | MD01–MD16 |
@@ -39,6 +41,9 @@ one of these red.
 | AG | sub-agent task as a plain `user` message; no `agent_message` items reach the provider; answer returns to the parent; default sub-agent model; a role on its own provider (flag on/off); role instructions; neutral opening | AG01–AG08 |
 | AS | the app-server contract `hcodex-app` is built on: sessions, permissions on start/resume/fork, items, usage, approvals, interrupt, thread list/read, provider switch by fork, per-turn model, sub-agents, `fs/*`, `fs/watch`, `command/exec`, pty, extension pages; plan events and item timestamps the transcript UI reads; the Windows conventions of the app | AS01–AS40 |
 | SC | scripts parse and are executable; `hc-find-session.sh`; shipped skills well formed; app type-checks against the binary; bundled proxy complete and no account data tracked | SC01–SC11 |
+| BN | the bench (`scripts/harness-bench`) without a model: importing `run.py` and `compare.py` has no side effects; token count, `--models` parsing, the rows a resumed run keeps, tool-call counts from a rollout; the summary scores only attempts the provider served and ranks a never-served model last; a provider refusal is read as `quota` (429, usage limit, 5xx) or `incompatible` (unknown model, rejected request, other 4xx), the same in both scripts; the `compare.py` report; each task's `check.py` fails the untouched repo, passes a correct fix and refuses edited tests | BN01–BN36 |
+| HL | the test library does what the other areas assume: throwaway homes go to `HCODEX_TEST_ROOT` or the cache dir, never the system temp dir; `say`, `call`, `stream_failed`, `http_error` and the request readers; `Sandbox.env` drops inherited keys and proxy settings and keeps `USERPROFILE` in step with `HOME`; `MockProvider` over real HTTP (replies in order, default, callable replies, 404, unparsable bodies, headers, `/models`); importing it needs no binary | HL01–HL32 |
+| IN | the installers against a fake release on 127.0.0.1 (`HCODEX_BASE_URL`) in a throwaway home: both parse and document their settings; fresh install; a wrong checksum, an incomplete archive, a program that does not run or a missing release installs nothing; the old binaries are backed up unless `HCODEX_NO_BACKUP=1`; `HCODEX_RELEASE` maps to the right GitHub URL (`HCODEX_DRY_RUN=1`); default locations; the `.sh` refuses other platforms; the `.ps1` leaves the user PATH alone with `HCODEX_NO_PATH_UPDATE=1`; after every test the real `~/.hcodex/bin` and PATH are as they were | IN01–IN26 |
 | LV | this machine's `~/.hcodex` is coherent (`--live` only) | LV01–LV22 |
 
 ## Writing a test
@@ -54,3 +59,6 @@ one of these red.
 - Platform-specific behaviour (Windows has no `/bin/sh` and no sandbox without the helper
   service): guard with `unittest.skipUnless`/`skipIf` and say why in the reason string, so
   the Windows run stays green and the skips stay visible in the summary.
+- The test files run side by side in one process: never change `os.environ` or a module
+  global of `harness_lib` in a test. What depends on the environment runs in a child process
+  (see `test_harness_lib_unit.py`), and scratch files go under `test_root_dir()`.

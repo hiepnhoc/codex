@@ -21,7 +21,7 @@ type Props = {
   onWorkspace: (dir: string) => void;
 };
 
-function ago(seconds: number): string {
+export function ago(seconds: number): string {
   const d = Math.max(0, Date.now() / 1000 - seconds);
   if (d < 60) return "now";
   if (d < 3600) return `${Math.floor(d / 60)}m`;
@@ -31,11 +31,11 @@ function ago(seconds: number): string {
 
 /** A session's name, else its first message; empty when it has neither yet. */
 function title(t: Thread): string {
-  return (t.name ?? t.preview ?? "").trim().split("\n")[0];
+  return (t.name ?? t.preview ?? "").trim().split("\n")[0].trimEnd();
 }
 
 /** Chat history buckets, newest first. */
-function dayBucket(seconds: number): string {
+export function dayBucket(seconds: number): string {
   const start = new Date();
   start.setHours(0, 0, 0, 0);
   const today = start.getTime() / 1000;

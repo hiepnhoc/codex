@@ -21,7 +21,7 @@ import { Icon } from "./Icon";
 const REFRESH_MS = 15000;
 
 /** "3d 4h", "2h 05m", "12m", "40s". */
-function span(ms: number): string {
+export function span(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
   if (s >= 86400) return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
   if (s >= 3600) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
@@ -29,11 +29,12 @@ function span(ms: number): string {
   return `${s}s`;
 }
 
-const until = (iso: string | null | undefined, now: number) => (iso && Date.parse(iso) > now ? span(Date.parse(iso) - now) : null);
-const percent = (n: number) => `${n >= 10 || n === 0 ? Math.round(n) : n.toFixed(1)}%`;
-const amount = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+export const until = (iso: string | null | undefined, now: number) => (iso && Date.parse(iso) > now ? span(Date.parse(iso) - now) : null);
+/** One decimal below ten, as long as it does not round up to it (`9.96` is `10%`, not `10.0%`). */
+export const percent = (n: number) => `${n >= 9.95 || n === 0 ? Math.round(n) : n.toFixed(1)}%`;
+export const amount = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 const PROVIDERS: Record<string, string> = { codex: "ChatGPT (Codex)", claude: "Claude", antigravity: "Antigravity", kiro: "Kiro", xai: "Grok", kimi: "Kimi", meta: "Meta", devin: "Devin", vertex: "Vertex AI", gemini: "Gemini", openai: "OpenAI" };
-const providerName = (id: string) => PROVIDERS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+export const providerName = (id: string) => PROVIDERS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 
 type Gauge = { key: string; name: string; share: number | null; text: string; resets: string | null };
 

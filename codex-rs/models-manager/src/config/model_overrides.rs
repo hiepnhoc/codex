@@ -370,3 +370,7 @@ supported_reasoning_efforts = {supported}
         }
     }
 }
+
+#[cfg(test)]
+#[path = "model_overrides_more_tests.rs"]
+mod more_tests;

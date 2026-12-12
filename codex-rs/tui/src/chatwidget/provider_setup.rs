@@ -53,6 +53,11 @@ pub(crate) fn parse_provider_command(inline_args: Option<&str>) -> ProviderComma
         }
         return ProviderCommand::Setup { id, base_url };
     }
+    // A URL is never a model name: `use <id> <url>` and `<id> http://` are mistakes, not
+    // a switch to a model called "https://...".
+    if second.is_some_and(looks_like_url) {
+        return ProviderCommand::Usage;
+    }
     let provider_id = sanitize_provider_id(first);
     if provider_id.is_empty() {
         return ProviderCommand::Usage;
@@ -61,6 +66,11 @@ pub(crate) fn parse_provider_command(inline_args: Option<&str>) -> ProviderComma
         provider_id,
         model: second.map(str::to_string),
     }
+}
+
+fn looks_like_url(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 impl ChatWidget {
@@ -283,5 +293,83 @@ mod parse_tests {
             ProviderCommand::Usage
         );
         assert_eq!(parse_provider_command(Some("use")), ProviderCommand::Usage);
+    }
+
+    fn switch(provider_id: &str, model: Option<&str>) -> ProviderCommand {
+        ProviderCommand::Switch {
+            provider_id: provider_id.to_string(),
+            model: model.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_url_is_never_taken_for_a_model_name() {
+        // `use` says "already configured", so a URL after it is a mistake.
+        assert_eq!(
+            parse_provider_command(Some("use groq https://api.groq.com/openai/v1")),
+            ProviderCommand::Usage
+        );
+        // A scheme with nothing behind it is neither a base URL nor a model.
+        assert_eq!(
+            parse_provider_command(Some("groq http://")),
+            ProviderCommand::Usage
+        );
+        assert_eq!(
+            parse_provider_command(Some("groq HTTPS://")),
+            ProviderCommand::Usage
+        );
+    }
+
+    #[test]
+    fn the_provider_id_is_sanitized_and_an_id_with_nothing_left_is_refused() {
+        assert_eq!(
+            parse_provider_command(Some("My!Prov https://a.test/v1/")),
+            ProviderCommand::Setup {
+                id: "my-prov".to_string(),
+                base_url: "https://a.test/v1".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_provider_command(Some("use HiBox")),
+            switch("hibox", None)
+        );
+        assert_eq!(
+            parse_provider_command(Some("!!! gpt")),
+            ProviderCommand::Usage
+        );
+        assert_eq!(
+            parse_provider_command(Some("!!! https://a.test/v1")),
+            ProviderCommand::Usage
+        );
+        assert_eq!(
+            parse_provider_command(Some("use ???")),
+            ProviderCommand::Usage
+        );
+    }
+
+    #[test]
+    fn a_short_local_base_url_sets_a_provider_up() {
+        assert_eq!(
+            parse_provider_command(Some("local http://a")),
+            ProviderCommand::Setup {
+                id: "local".to_string(),
+                base_url: "http://a".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn extra_whitespace_is_ignored_and_the_model_is_kept_as_typed() {
+        assert_eq!(
+            parse_provider_command(Some("  use   hibox    GPT-6.1-Terra  ")),
+            switch("hibox", Some("GPT-6.1-Terra"))
+        );
+        assert_eq!(parse_provider_command(Some("hibox")), switch("hibox", None));
+        // A provider that happens to be called `use` needs the explicit form.
+        assert_eq!(parse_provider_command(Some("use use")), switch("use", None));
+        assert_eq!(
+            parse_provider_command(Some("a b c")),
+            ProviderCommand::Usage
+        );
     }
 }

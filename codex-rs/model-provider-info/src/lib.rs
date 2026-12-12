@@ -817,13 +817,20 @@ pub const LOCAL_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8181/v1";
 pub const LOCAL_PROXY_DEFAULT_MODEL: &str = "claude-sonnet-5.5";
 
 pub fn create_local_proxy_provider() -> ModelProviderInfo {
-    let base_url = std::env::var("HCODEX_PROXY_URL")
-        .ok()
+    local_proxy_provider_from(
+        std::env::var("HCODEX_PROXY_URL").ok().as_deref(),
+        std::env::var("HCODEX_PROXY_API_KEY").ok().as_deref(),
+    )
+}
+
+/// The local-proxy provider for the given `HCODEX_PROXY_URL` / `HCODEX_PROXY_API_KEY`
+/// values (blank counts as unset). Split from the environment read so it can be tested.
+fn local_proxy_provider_from(url: Option<&str>, api_key: Option<&str>) -> ModelProviderInfo {
+    let base_url = url
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| LOCAL_PROXY_DEFAULT_BASE_URL.to_string());
-    let has_key = std::env::var("HCODEX_PROXY_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
+        .unwrap_or(LOCAL_PROXY_DEFAULT_BASE_URL)
+        .to_string();
+    let has_key = api_key.is_some_and(|v| !v.trim().is_empty());
     ModelProviderInfo {
         name: LOCAL_PROXY_PROVIDER_NAME.into(),
         base_url: Some(base_url),
@@ -1029,3 +1036,6 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
 #[cfg(test)]
 #[path = "model_provider_info_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod hcodex_tests;

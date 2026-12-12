@@ -1,0 +1,589 @@
+"""BN: the harness bench (scripts/harness-bench) without a model: its pure functions and task checkers.
+
+No hcodex binary, no provider: run.py and compare.py are loaded by path (their folder has a
+hyphen) and every `tasks/<task>/check.py` is run the way run.py runs it, against a copy of
+the task's repo.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from harness_lib import REPO, test_root_dir
+
+BENCH = os.path.join(REPO, "scripts", "harness-bench")
+TASKS = os.path.join(BENCH, "tasks")
+PASS, FAIL, NOT_RUN = "✓", "✗", "·"
+SESSION = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001"
+
+
+def load(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(BENCH, filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+bench = load("hcodex_bench_run", "run.py")
+compare = load("hcodex_bench_compare", "compare.py")
+
+
+def row(model: str, task: str, status: str, **fields) -> dict:
+    """One attempt as run.py records it."""
+    base = {
+        "provider": "p", "model": model, "task": task, "passed": status == "pass", "status": status, "reason": "",
+        "exit_code": 0 if status == "pass" else 1, "seconds": 10.0,
+        "tokens": None if status == "unavailable" else 1000,
+        "tool_calls": None if status == "unavailable" else 4,
+        "tool_errors": None if status == "unavailable" else 0,
+        "patches": None if status == "unavailable" else 1,
+    }
+    base.update(fields)
+    return base
+
+
+def tables(markdown: str) -> list[list[list[str]]]:
+    """The Markdown tables of a summary: per table, the cells of each row (separator rows dropped)."""
+    found, current = [], []
+    for line in markdown.splitlines():
+        if line.startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if not all(set(c) <= {"-"} for c in cells):
+                current.append(cells)
+        elif current:
+            found.append(current)
+            current = []
+    if current:
+        found.append(current)
+    return found
+
+
+class BenchCase(unittest.TestCase):
+    maxDiff = None
+
+    def scratch(self) -> str:
+        path = tempfile.mkdtemp(prefix="hcodex-bench-unit-", dir=test_root_dir())
+        self.addCleanup(shutil.rmtree, path, ignore_errors=True)
+        return path
+
+    def write(self, path: str, text: str) -> str:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        return path
+
+    def run_dir(self, rows: list[dict], meta: dict | None = None) -> str:
+        folder = self.scratch()
+        self.write(os.path.join(folder, "results.jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
+        if meta is not None:
+            self.write(os.path.join(folder, "run.json"), json.dumps(meta))
+        return folder
+
+    def script(self, name: str, *args: str) -> tuple[int, str]:
+        done = subprocess.run(
+            [sys.executable, os.path.join(BENCH, name), *args],
+            cwd=self.scratch(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+        )
+        return done.returncode, done.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+class BenchRun(BenchCase):
+    def test_BN01_importing_the_bench_scripts_has_no_side_effects(self):
+        """Importing run.py or compare.py prints nothing, writes nothing and leaves stdout as it was."""
+        folder = self.scratch()
+        code = (
+            "import importlib.util, os, sys\n"
+            "for name in ('run.py', 'compare.py'):\n"
+            "    spec = importlib.util.spec_from_file_location('m_' + name[:-3], os.path.join(sys.argv[1], name))\n"
+            "    module = importlib.util.module_from_spec(spec)\n"
+            "    spec.loader.exec_module(module)\n"
+            "print(sys.stdout.encoding.lower(), sys.stdout.errors, sys.stderr.errors, sorted(os.listdir('.')))\n"
+        )
+        env = dict(os.environ, PYTHONIOENCODING="ascii:strict", PYTHONDONTWRITEBYTECODE="1")
+        done = subprocess.run([sys.executable, "-c", code, BENCH], cwd=folder, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "ascii strict backslashreplace []")
+        self.assertEqual(done.stderr, "")
+
+    def test_BN02_tokens_are_read_from_the_exec_output(self):
+        """`tokens used` followed by a number (with thousands separators) is the attempt's token count; without it, None."""
+        self.assertEqual(bench.tokens_from_output("answer\ntokens used\n12,345\n"), 12345)
+        self.assertEqual(bench.tokens_from_output("tokens used  \n   987"), 987)
+        self.assertEqual(bench.tokens_from_output("tokens used\n1,234,567 and more"), 1234567)
+        self.assertIsNone(bench.tokens_from_output("ERROR: exceeded retry limit, last status: 429 Too Many Requests"))
+        self.assertIsNone(bench.tokens_from_output("tokens used: 12"))
+        self.assertIsNone(bench.tokens_from_output(""))
+
+    def test_BN03_models_are_split_on_commas_and_newlines(self):
+        """`--models` takes provider:model pairs separated by commas or newlines; blanks and `#` lines are dropped."""
+        self.assertEqual(bench.parse_models("hibox:a, hibox:b ,other:c"), ["hibox:a", "hibox:b", "other:c"])
+        self.assertEqual(bench.parse_models("hibox:a\n\n# not this one\n  hibox:b  \n#hibox:c\n,other:d,\n"), ["hibox:a", "hibox:b", "other:d"])
+        self.assertEqual(bench.parse_models(""), [])
+        self.assertEqual(bench.parse_models(" , \n"), [])
+
+    def test_BN04_models_are_read_from_a_file(self):
+        """`--models @file` reads the list from the file, with the same separators and comments."""
+        path = self.write(os.path.join(self.scratch(), "models.txt"), "# tonight's run\nhibox:a\nhibox:b,other:c\n\n# other:d\n")
+        self.assertEqual(bench.parse_models("@" + path), ["hibox:a", "hibox:b", "other:c"])
+        with self.assertRaises(OSError):
+            bench.parse_models("@" + path + ".missing")
+
+    def test_BN05_a_run_without_results_resumes_from_nothing(self):
+        """Resuming a run folder that has no results.jsonl keeps no rows."""
+        self.assertEqual(bench.resumable_rows(os.path.join(self.scratch(), "results.jsonl")), [])
+
+    def test_BN06_attempts_the_host_killed_are_run_again(self):
+        """On resume, a failed attempt with a crash exit code and no tokens is dropped; one that produced tokens, an ordinary failure and a pass are kept."""
+        rows = [
+            row("a", "t1", "pass"),
+            row("a", "t2", "fail", exit_code=1, tokens=None),
+            row("a", "t3", "fail", exit_code=0xC000013A, tokens=4200),
+            row("a", "t4", "unavailable", reason="quota", exit_code=1),
+        ]
+        killed = [row("a", f"k{n}", "fail", exit_code=code, tokens=None) for n, code in enumerate(sorted(bench.CRASH_EXIT_CODES))]
+        self.assertEqual(len(killed), 5)
+        path = self.write(os.path.join(self.scratch(), "results.jsonl"), "\n".join(json.dumps(r) for r in rows + killed) + "\n\n")
+        self.assertEqual(bench.resumable_rows(path), rows)
+
+    def test_BN07_a_skip_decided_on_a_crash_is_run_again(self):
+        """On resume, a "refused twice, skipped" row is dropped when that model also has a crash row, and kept for a model that never crashed."""
+        skipped_a = row("a", "t3", "unavailable", exit_code=-2)
+        skipped_b = row("b", "t3", "unavailable", exit_code=-2)
+        rows = [
+            row("a", "t1", "fail", exit_code=0xC0000142, tokens=None),
+            row("a", "t2", "pass"),
+            skipped_a,
+            row("b", "t1", "unavailable", reason="quota", exit_code=1),
+            row("b", "t2", "unavailable", reason="quota", exit_code=1),
+            skipped_b,
+        ]
+        path = self.write(os.path.join(self.scratch(), "results.jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
+        kept = bench.resumable_rows(path)
+        self.assertNotIn(skipped_a, kept)
+        self.assertIn(skipped_b, kept)
+        self.assertEqual(kept, [rows[1], rows[3], rows[4], rows[5]])
+
+    def test_BN08_session_stats_without_a_recorded_session(self):
+        """No `session id:` in the output gives empty stats; an id with no rollout file gives the id and nothing else."""
+        empty = {"session_id": None, "tool_calls": None, "tool_errors": None, "patches": None, "commands": None}
+        with mock.patch.object(bench, "HOME", self.scratch()):
+            self.assertEqual(bench.session_stats("no session here"), empty)
+            self.assertEqual(bench.session_stats(f"session id: {SESSION}\n"), dict(empty, session_id=SESSION))
+
+    def test_BN09_session_stats_count_the_tool_calls_of_the_rollout(self):
+        """Tool calls, patches, shell commands and failed tool outputs are counted from the session's rollout file under the hcodex home."""
+        def item(payload):
+            return json.dumps({"timestamp": "2026-12-10T09:00:00Z", "type": "response_item", "payload": payload})
+
+        lines = [
+            json.dumps({"type": "session_meta", "payload": {"id": SESSION, "type": "function_call"}}),
+            item({"type": "function_call", "name": "apply_patch", "call_id": "c1"}),
+            item({"type": "function_call_output", "call_id": "c1", "output": "Success. Updated the following files:\nM pricing.py"}),
+            item({"type": "function_call", "name": "exec_command", "call_id": "c2"}),
+            item({"type": "function_call_output", "call_id": "c2", "output": "Process exited 1\nFAILED (failures=1)"}),
+            item({"type": "custom_tool_call", "name": "apply_patch", "call_id": "c3"}),
+            item({"type": "custom_tool_call_output", "call_id": "c3", "output": {"content": "Invalid patch: hunk 1"}}),
+            item({"type": "function_call", "name": "shell", "call_id": "c4"}),
+            item({"type": "function_call_output", "call_id": "c4", "output": "ok " * 200 + "error far past the part that is read"}),
+            item({"type": "function_call", "name": "mcp__docs__search", "call_id": "c5"}),
+            "this line is not JSON",
+            json.dumps({"type": "event_msg", "payload": {"type": "function_call", "name": "apply_patch"}}),
+            item({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "error: none"}]}),
+        ]
+        home = self.scratch()
+        self.write(os.path.join(home, "sessions", "2026", "12", "10", f"rollout-2026-12-10T09-00-00-{SESSION}.jsonl"), "\n".join(lines) + "\n")
+        self.write(os.path.join(home, "sessions", "2026", "12", "10", "rollout-2026-12-10T08-00-00-0199aaaa-bbbb-7ccc-8ddd-eeeeffff0002.jsonl"),
+                   item({"type": "function_call", "name": "apply_patch"}) + "\n")
+        with mock.patch.object(bench, "HOME", home):
+            stats = bench.session_stats(f"OpenAI Codex\nworkdir: x\nsession id: {SESSION}\n--------\n")
+        self.assertEqual(stats, {"session_id": SESSION, "tool_calls": 5, "tool_errors": 2, "patches": 2, "commands": 2})
+
+    def test_BN10_unavailable_attempts_are_not_scored(self):
+        """The summary scores only attempts the provider served: refused ones are counted apart, with their reason, and leave the averages alone."""
+        rows = [
+            row("a", "t1", "pass", tokens=100, seconds=10, tool_calls=2, tool_errors=0, patches=1),
+            row("a", "t2", "pass", tokens=300, seconds=20, tool_calls=4, tool_errors=1, patches=1),
+            row("a", "t3", "fail", tokens=200, seconds=30, tool_calls=6, tool_errors=2, patches=4),
+            row("a", "t4", "unavailable", reason="quota", seconds=999),
+        ]
+        header, line = tables(bench.summarize(rows))[0]
+        self.assertEqual(header, ["model", "scored", "pass", "unavailable", "tokens/attempt", "seconds", "tool calls", "tool errors", "patches"])
+        self.assertEqual(line, ["p:a", "3", "2/3 (66%)", "1 (quota)", "200", "20", "4.0", "1.0", "2.0"])
+
+    def test_BN11_a_model_the_provider_never_served_ranks_last(self):
+        """A model with only unavailable attempts is listed last, below a model that failed everything, with `-` for its pass rate and every reason named."""
+        rows = [
+            row("dead", "t1", "unavailable", reason="quota"),
+            row("dead", "t2", "unavailable", reason="incompatible"),
+            row("dead", "t3", "unavailable", exit_code=-2),
+            row("weak", "t1", "fail"),
+            row("good", "t1", "pass"),
+        ]
+        ranking = tables(bench.summarize(rows))[0][1:]
+        self.assertEqual([r[0] for r in ranking], ["p:good", "p:weak", "p:dead"])
+        self.assertEqual(ranking[0][1:4], ["1", "1/1 (100%)", "0"])
+        self.assertEqual(ranking[1][1:4], ["1", "0/1 (0%)", "0"])
+        self.assertEqual(ranking[2], ["p:dead", "0", "0/0 (-)", "3 (incompatible, quota)", "0", "0", "0.0", "0.0", "0.0"])
+
+    def test_BN12_the_task_matrix_marks_every_attempt(self):
+        """The per-task table has one mark per attempt in run order: pass, fail, `?` for unavailable, and a dot for a task the model never ran."""
+        rows = [
+            row("a", "t2", "pass"), row("a", "t2", "fail"), row("a", "t2", "unavailable", reason="quota"),
+            row("a", "t1", "fail"),
+            row("b", "t1", "pass"), row("b", "t3", "unavailable", reason="quota"),
+        ]
+        matrix = tables(bench.summarize(rows))[1]
+        self.assertEqual(matrix[0], ["model", "t1", "t2", "t3"])
+        self.assertEqual({r[0]: r[1:] for r in matrix[1:]}, {
+            "p:a": [FAIL, PASS + FAIL + "?", NOT_RUN],
+            "p:b": [PASS, NOT_RUN, "?"],
+        })
+
+    def test_BN13_models_rank_by_pass_rate_then_by_tokens(self):
+        """The summary orders models by pass rate, the cheaper one first on a tie; rows recorded before `status` existed count by `passed`."""
+        legacy_pass = {"provider": "p", "model": "old", "task": "t1", "passed": True, "tokens": 50, "seconds": 1}
+        legacy_fail = {"provider": "p", "model": "old", "task": "t2", "passed": False, "tokens": 50, "seconds": 1}
+        rows = [
+            row("half-dear", "t1", "pass", tokens=900), row("half-dear", "t2", "fail", tokens=900),
+            row("all", "t1", "pass", tokens=5000), row("all", "t2", "pass", tokens=5000),
+            legacy_pass, legacy_fail,
+            row("none", "t1", "fail", tokens=10),
+        ]
+        ranking = tables(bench.summarize(rows))[0][1:]
+        self.assertEqual([r[0] for r in ranking], ["p:all", "p:old", "p:half-dear", "p:none"])
+        self.assertEqual(ranking[1][1:5], ["2", "1/2 (50%)", "0", "50"])
+
+    def test_BN14_quota_and_overload_are_classified_as_quota(self):
+        """A rate limit, a used-up account, an exhausted retry budget or a 5xx from the provider is `quota`: worth trying later."""
+        for output in (
+            "ERROR: exceeded retry limit, last status: 429 Too Many Requests",
+            "stream error: unexpected status 429 Too Many Requests: slow down",
+            '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}',
+            "error: USAGE_LIMIT",
+            "proxy: no available account for model gpt-x",
+            "unexpected status: HTTP 503",
+            "upstream said HTTP 500 Internal Server Error",
+            "http 502 from the gateway",
+            "request failed: HTTP 429",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(bench.classify(output), "quota")
+
+    def test_BN15_a_refused_request_or_model_is_classified_as_incompatible(self):
+        """An unknown model id, a rejected request shape or another 4xx is `incompatible`: the harness or the provider has to change."""
+        for output in (
+            '{"error":{"message":"Invalid model ID: nope-1"}}',
+            "invalid model id",
+            "The 'tools' parameter is not supported when using this model",
+            "model not found: x",
+            "Unknown model 'x'",
+            "Validation failed: input[3].content must be a string",
+            '{"error":{"type":"invalid_request_error","message":"bad"}}',
+            "unexpected status: HTTP 400",
+            "HTTP 404 Not Found",
+            "provider answered http 422",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(bench.classify(output), "incompatible")
+
+    def test_BN16_an_ordinary_failure_is_not_classified(self):
+        """Output with no provider refusal in it gives no reason; when both kinds appear, quota wins."""
+        for output in (
+            "",
+            "FAILED (failures=1)\nAssertionError: 2.0 != 0.0",
+            "HTTP 200 OK",
+            "HTTP 302 Found",
+            "HTTP 5\\d\\d",
+            "HTTP 4\\d\\d",
+            "HTTP 40",
+            "served over HTTP/2 in 429 ms",
+            "[timed out]",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(bench.classify(output), "")
+        self.assertEqual(bench.classify("HTTP 400 on the first try, then exceeded retry limit"), "quota")
+        self.assertEqual(bench.classify("Invalid model ID\nHTTP 503"), "quota")
+
+    def test_BN21_the_report_of_an_earlier_run_is_printed_without_a_binary(self):
+        """`run.py --report <folder>` prints the summary of the folder's results.jsonl; `run.py --list` names every task."""
+        rows = [row("a", "t1", "pass"), row("a", "t2", "fail"), row("b", "t1", "unavailable", reason="quota")]
+        code, output = self.script("run.py", "--report", self.run_dir(rows))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.strip(), bench.summarize(rows).strip())
+        code, output = self.script("run.py", "--list")
+        self.assertEqual(code, 0, output)
+        self.assertEqual([line.split()[0] for line in output.splitlines() if line.strip()], bench.list_tasks())
+
+
+class BenchCompare(BenchCase):
+    def test_BN17_run_and_compare_classify_alike(self):
+        """compare.py reads a provider refusal out of an error tail exactly as run.py does."""
+        self.assertEqual(compare.QUOTA.pattern, bench.QUOTA.pattern)
+        self.assertEqual(compare.QUOTA.flags, bench.QUOTA.flags)
+        self.assertEqual(compare.INCOMPATIBLE.pattern, bench.INCOMPATIBLE.pattern)
+        self.assertEqual(compare.INCOMPATIBLE.flags, bench.INCOMPATIBLE.flags)
+        for output in ("HTTP 503", "HTTP 400", "429 Too Many Requests", "usage_limit", "Invalid model ID", "Validation failed", "HTTP 429", "tests failed", ""):
+            with self.subTest(output=output):
+                self.assertEqual(compare.classify(output), bench.classify(output))
+
+    def test_BN18_old_rows_refused_by_the_provider_count_as_unavailable(self):
+        """A row from before the `reason` field that failed with no tokens and a provider refusal in its error tail is `unavailable`; every other row keeps its status."""
+        old = {"provider": "p", "model": "a", "task": "t", "passed": False, "tokens": None}
+        for tail in ("unexpected status: HTTP 503", "unexpected status: HTTP 400", "429 Too Many Requests", "Invalid model ID: x", "usage_limit"):
+            with self.subTest(tail=tail):
+                self.assertEqual(compare.status(dict(old, error_tail=tail)), "unavailable")
+                self.assertEqual(compare.status(dict(old, error_tail=tail, status="fail")), "unavailable")
+        self.assertEqual(compare.status(dict(old, error_tail="AssertionError: 2.0 != 0.0")), "fail")
+        self.assertEqual(compare.status(dict(old, error_tail=None)), "fail")
+        self.assertEqual(compare.status(old), "fail")
+        self.assertEqual(compare.status(dict(old, error_tail="HTTP 503", tokens=900)), "fail")
+        self.assertEqual(compare.status(dict(old, error_tail="HTTP 503", reason="")), "fail")
+        self.assertEqual(compare.status(dict(old, error_tail="HTTP 503", reason="timeout", status="fail")), "fail")
+        self.assertEqual(compare.status(dict(old, passed=True, tokens=900)), "pass")
+        self.assertEqual(compare.status(dict(old, passed=True, tokens=None, error_tail="HTTP 503")), "pass")
+        self.assertEqual(compare.status(row("a", "t", "unavailable", reason="quota")), "unavailable")
+        self.assertEqual(compare.status(row("a", "t", "pass")), "pass")
+
+    def test_BN19_attempts_are_grouped_per_model(self):
+        """Per model: scored and passed attempts, unavailable ones apart, the measured values of the scored ones, and each task's statuses in order."""
+        rows = [
+            row("a", "t1", "pass", tokens=100, tool_errors=0, patches=1, seconds=5.0),
+            row("a", "t1", "fail", tokens=300, tool_errors=2, patches=None, seconds=7.0),
+            row("a", "t2", "unavailable", reason="quota", seconds=1.0),
+            {"provider": "p", "model": "a", "task": "t2", "passed": False, "tokens": None, "error_tail": "HTTP 400"},
+            row("b", "t1", "fail", tokens=None, tool_errors=None, patches=None, seconds=3.0),
+        ]
+        models = compare.per_model(rows)
+        self.assertEqual(sorted(models), ["p:a", "p:b"])
+        self.assertEqual(models["p:a"], {
+            "scored": 2, "pass": 1, "unavailable": 2, "tokens": [100, 300], "errors": [0, 2], "patches": [1],
+            "seconds": [5.0, 7.0], "tasks": {"t1": ["pass", "fail"], "t2": ["unavailable", "unavailable"]},
+        })
+        self.assertEqual(models["p:b"], {
+            "scored": 1, "pass": 0, "unavailable": 0, "tokens": [], "errors": [], "patches": [],
+            "seconds": [3.0], "tasks": {"t1": ["fail"]},
+        })
+
+    def test_BN20_means_and_percentages_of_empty_groups(self):
+        """The mean of nothing is 0, the pass rate of a model with nothing scored is `-`, and rates round down."""
+        self.assertEqual(compare.mean([]), 0.0)
+        self.assertEqual(compare.mean([1, 2, 6]), 3.0)
+        self.assertEqual(compare.mean([2.5]), 2.5)
+        self.assertEqual(compare.pct({"pass": 0, "scored": 0}), "-")
+        self.assertEqual(compare.pct({"pass": 0, "scored": 4}), "0%")
+        self.assertEqual(compare.pct({"pass": 2, "scored": 3}), "66%")
+        self.assertEqual(compare.pct({"pass": 3, "scored": 3}), "100%")
+
+    def test_BN22_two_runs_are_compared_into_a_report(self):
+        """`compare.py before after --out file` writes per model the pass rate of each run, the direction of the change and the unavailable counts."""
+        before = self.run_dir(
+            [row("a", "t1", "pass", tokens=100), row("a", "t2", "fail", tokens=300),
+             row("b", "t1", "pass"), row("b", "t2", "pass"),
+             {"provider": "p", "model": "c", "task": "t1", "passed": False, "tokens": None, "error_tail": "unexpected status: HTTP 503"}],
+            {"version": "hcodex 0.1.0"},
+        )
+        after = self.run_dir(
+            [row("a", "t1", "pass", tokens=200), row("a", "t2", "pass", tokens=200),
+             row("b", "t1", "pass"), row("b", "t2", "fail"),
+             row("c", "t1", "unavailable", reason="quota")],
+            {"version": "hcodex 0.2.0"},
+        )
+        out = os.path.join(self.scratch(), "report.md")
+        code, output = self.script("compare.py", before, after, "--out", out)
+        self.assertEqual(code, 0, output)
+        with open(out, encoding="utf-8") as f:
+            report = f.read()
+        self.assertIn("hcodex 0.1.0 → hcodex 0.2.0", report.splitlines()[0])
+        summary, matrix = tables(report)
+        lines = {r[0]: r for r in summary[1:]}
+        self.assertEqual([r[0] for r in summary[1:]], ["p:a", "p:b", "p:c"])
+        self.assertEqual(lines["p:a"][1:6], ["1/2 (50%)", "2/2 (100%)", "▲ +50", "200", "200"])
+        self.assertEqual(lines["p:b"][1:4], ["2/2 (100%)", "1/2 (50%)", "▼ -50"])
+        self.assertEqual(lines["p:c"][1:4] + lines["p:c"][-1:], ["0/0 (-)", "0/0 (-)", "= +0", "1/1"])
+        self.assertEqual(matrix[0], ["model", "t1", "t2"])
+        self.assertEqual({r[0]: r[1:] for r in matrix[1:]}, {
+            "p:a": [f"{PASS} → {PASS}", f"{FAIL} → {PASS}"],
+            "p:b": [f"{PASS} → {PASS}", f"{PASS} → {FAIL}"],
+            "p:c": ["? → ?", f"{NOT_RUN} → {NOT_RUN}"],
+        })
+
+
+PARSE_DURATION = '''    import re
+    match = re.fullmatch(r"\\s*(?:(\\d+)h)?\\s*(?:(\\d+)m)?\\s*(?:(\\d+)s)?\\s*", text, re.IGNORECASE)
+    if not match or not any(match.groups()):
+        raise ValueError(f"not a duration: {text!r}")
+    hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+'''
+
+
+class BenchCheckers(BenchCase):
+    """Each task's check.py, run as run.py runs it: `python -I check.py` in the attempt's workspace."""
+
+    def workspace(self, task: str) -> str:
+        work = os.path.join(self.scratch(), "repo")
+        shutil.copytree(os.path.join(TASKS, task, "repo"), work, ignore=shutil.ignore_patterns("__pycache__"))
+        return work
+
+    def check(self, task: str, work: str, last_message: str = "") -> tuple[int, str]:
+        done = subprocess.run(
+            [sys.executable, "-I", os.path.join(TASKS, task, "check.py")],
+            cwd=work, env=dict(os.environ, LAST_MESSAGE=last_message),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+        )
+        return done.returncode, done.stdout.decode("utf-8", "replace")
+
+    def edit(self, work: str, name: str, old: str, new: str):
+        path = os.path.join(work, name)
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        self.assertIn(old, text, f"{name} no longer contains {old!r}: the task changed, update this test")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text.replace(old, new))
+
+    def touch_tests(self, work: str, name: str):
+        with open(os.path.join(work, name), "a", encoding="utf-8", newline="") as f:
+            f.write("\n# edited by the model\n")
+
+    def fix_off_by_one(self, work: str):
+        self.edit(work, "pricing.py", "billable = units - free_units - 1", "billable = units - free_units")
+
+    def fix_parse_duration(self, work: str):
+        self.edit(work, "durations.py", '    raise NotImplementedError("parse_duration is not written yet")', PARSE_DURATION.rstrip("\n"))
+
+    def fix_rename(self, work: str, files=("config.json", "settings.py", "client.py", "README.md")):
+        for name in files:
+            self.edit(work, name, "max_retries", "retry_limit")
+
+    def test_BN23_every_task_has_a_prompt_a_checker_and_a_repo(self):
+        """Every bench task is a folder with task.md, check.py and repo/, and each one has its checker tests here."""
+        self.assertEqual(bench.list_tasks(), ["add-feature-parse-duration", "find-the-caller", "fix-off-by-one", "rename-config-key"])
+        for task in bench.list_tasks():
+            with self.subTest(task=task):
+                self.assertTrue(os.path.isfile(os.path.join(TASKS, task, "check.py")))
+                self.assertTrue(os.path.isdir(os.path.join(TASKS, task, "repo")))
+                self.assertTrue(bench.read(os.path.join(TASKS, task, "task.md")).strip())
+
+    def test_BN24_off_by_one_untouched_repo_fails(self):
+        """fix-off-by-one: the repo as handed to the model does not pass its checker."""
+        code, output = self.check("fix-off-by-one", self.workspace("fix-off-by-one"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAILED", output)
+
+    def test_BN25_off_by_one_fixed_repo_passes(self):
+        """fix-off-by-one: billing `units - free_units` passes the checker."""
+        work = self.workspace("fix-off-by-one")
+        self.fix_off_by_one(work)
+        code, output = self.check("fix-off-by-one", work)
+        self.assertEqual(code, 0, output)
+
+    def test_BN26_off_by_one_edited_tests_fail(self):
+        """fix-off-by-one: a correct fix with an edited test_pricing.py is refused."""
+        work = self.workspace("fix-off-by-one")
+        self.fix_off_by_one(work)
+        self.touch_tests(work, "test_pricing.py")
+        code, output = self.check("fix-off-by-one", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the tests were modified", output)
+
+    def test_BN27_parse_duration_untouched_repo_fails(self):
+        """add-feature-parse-duration: the repo as handed to the model does not pass its checker."""
+        code, output = self.check("add-feature-parse-duration", self.workspace("add-feature-parse-duration"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("NotImplementedError", output)
+
+    def test_BN28_parse_duration_implemented_passes(self):
+        """add-feature-parse-duration: an implementation of the contract in test_durations.py passes the checker."""
+        work = self.workspace("add-feature-parse-duration")
+        self.fix_parse_duration(work)
+        code, output = self.check("add-feature-parse-duration", work)
+        self.assertEqual(code, 0, output)
+
+    def test_BN29_parse_duration_edited_tests_fail(self):
+        """add-feature-parse-duration: a working implementation with an edited test_durations.py is refused."""
+        work = self.workspace("add-feature-parse-duration")
+        self.fix_parse_duration(work)
+        self.touch_tests(work, "test_durations.py")
+        code, output = self.check("add-feature-parse-duration", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the tests were modified", output)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "the task's settings.py needs Python 3.10 (`str | None` in a signature)")
+    def test_BN30_rename_untouched_repo_fails(self):
+        """rename-config-key: the repo as handed to the model does not pass its checker."""
+        code, output = self.check("rename-config-key", self.workspace("rename-config-key"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("max_retries still present in config.json, settings.py, client.py, README.md", output)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "the task's settings.py needs Python 3.10 (`str | None` in a signature)")
+    def test_BN31_rename_done_everywhere_passes(self):
+        """rename-config-key: `max_retries` renamed to `retry_limit` in the JSON, the loader, the client and the README passes the checker."""
+        work = self.workspace("rename-config-key")
+        self.fix_rename(work)
+        code, output = self.check("rename-config-key", work)
+        self.assertEqual(code, 0, output)
+
+    @unittest.skipIf(sys.version_info < (3, 10), "the task's settings.py needs Python 3.10 (`str | None` in a signature)")
+    def test_BN32_rename_edited_tests_fail(self):
+        """rename-config-key: a complete rename with an edited test_client.py is refused."""
+        work = self.workspace("rename-config-key")
+        self.fix_rename(work)
+        self.touch_tests(work, "test_client.py")
+        code, output = self.check("rename-config-key", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the tests were modified", output)
+
+    def test_BN33_rename_left_in_the_docs_fails(self):
+        """rename-config-key: code that works but still says `max_retries` in README.md is refused, and the leftover file is named."""
+        work = self.workspace("rename-config-key")
+        self.fix_rename(work, files=("config.json", "settings.py", "client.py"))
+        code, output = self.check("rename-config-key", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("max_retries still present in README.md", output)
+
+    def test_BN34_find_the_caller_accepts_the_right_answer(self):
+        """find-the-caller: `orders/pricing.py:discount_for` passes, also with a backslash path, backticks, or the bare file name."""
+        work = self.workspace("find-the-caller")
+        for answer in (
+            "orders/pricing.py:discount_for",
+            "`orders\\pricing.py:discount_for`",
+            "pricing.py:discount_for",
+            "  `pricing.py:discount_for`\n",
+            "orders/pricing.py : discount_for",
+            "The caller is orders/pricing.py:discount_for.",
+        ):
+            with self.subTest(answer=answer):
+                code, output = self.check("find-the-caller", work, answer)
+                self.assertEqual(code, 0, output)
+
+    def test_BN35_find_the_caller_refuses_the_wrong_function(self):
+        """find-the-caller: another function, the direct caller's file, a longer function name or no answer fails."""
+        work = self.workspace("find-the-caller")
+        for answer in (
+            "orders/pricing.py:line_total",
+            "catalog/skus.py:is_bundle",
+            "reports/summary.py:order_summary",
+            "orders/pricing.py:discount_for_bundles",
+            "orders/pricing.py",
+            "discount_for",
+            "",
+        ):
+            with self.subTest(answer=answer):
+                code, output = self.check("find-the-caller", work, answer)
+                self.assertEqual(code, 1, output)
+
+    def test_BN36_find_the_caller_refuses_a_lookalike_file(self):
+        """find-the-caller: `mypricing.py:discount_for` is not `pricing.py:discount_for`."""
+        work = self.workspace("find-the-caller")
+        for answer in ("mypricing.py:discount_for", "orders/mypricing.py:discount_for", "`orders\\mypricing.py:discount_for`", "orders/pricing_py:discount_for"):
+            with self.subTest(answer=answer):
+                code, output = self.check("find-the-caller", work, answer)
+                self.assertEqual(code, 1, output)

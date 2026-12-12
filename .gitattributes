@@ -3,3 +3,13 @@ codex-rs/hooks/schema/generated/** linguist-generated
 codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts linguist-generated
 third_party/voice/sources.json text eol=lf
 patches/v8_array_sort_elements_kind.patch text eol=lf
+
+# hcodex: every text file is checked out with LF on every platform. Prompts, templates and
+# the apply_patch grammar are embedded into the binary with include_str!; a Windows checkout
+# with core.autocrlf=true gave hcodex.exe CRLF prompts, and the code that splits the base
+# prompt on "\n\n" then dropped everything after its first sentence (10/12/2026).
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+# Stored with CRLF on purpose; leave their bytes alone.
+proxies/fusebox/**/OFL-*.txt -text

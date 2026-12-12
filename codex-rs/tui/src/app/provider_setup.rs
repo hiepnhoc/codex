@@ -234,7 +234,11 @@ impl App {
             .await;
             return;
         };
-        if self.threads.pending_server_profiles.contains_key(&thread_id) {
+        if self
+            .threads
+            .pending_server_profiles
+            .contains_key(&thread_id)
+        {
             self.chat_widget.add_error_message(
                 "Wait for permissions to update before switching provider.".into(),
             );
@@ -592,6 +596,22 @@ mod tests {
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_key: key.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn the_api_key_of_a_provider_draft_never_shows_up_in_debug_output() {
+        let with_key = format!("{:?}", draft(Some("sk-very-secret-123")));
+        assert!(!with_key.contains("sk-very-secret-123"), "{with_key}");
+        assert!(with_key.contains("<redacted>"), "{with_key}");
+        assert!(with_key.contains("openrouter"), "{with_key}");
+        assert!(
+            with_key.contains("https://openrouter.ai/api/v1"),
+            "{with_key}"
+        );
+
+        let without_key = format!("{:#?}", draft(None));
+        assert!(without_key.contains("api_key: None"), "{without_key}");
+        assert!(!without_key.contains("<redacted>"), "{without_key}");
     }
 
     #[tokio::test]

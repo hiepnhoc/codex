@@ -77,6 +77,62 @@ mod tests {
     }
 
     #[test]
+    fn backoff_without_header_is_2_4_8_16_30_and_a_zero_attempt_waits_the_floor() {
+        let err = http_err(StatusCode::TOO_MANY_REQUESTS, None);
+        let secs = |attempt| rate_limit_delay(&err, attempt).map(|d| d.as_secs());
+        assert_eq!(
+            [
+                secs(0),
+                secs(1),
+                secs(2),
+                secs(3),
+                secs(4),
+                secs(5),
+                secs(6)
+            ],
+            [
+                Some(2),
+                Some(2),
+                Some(4),
+                Some(8),
+                Some(16),
+                Some(30),
+                Some(30)
+            ]
+        );
+        assert_eq!(secs(u64::MAX), Some(30));
+    }
+
+    #[test]
+    fn a_429_without_any_headers_still_gets_the_slow_backoff() {
+        let err = TransportError::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            url: None,
+            retry_after: None,
+            headers: None,
+            body: None,
+        };
+        assert_eq!(rate_limit_delay(&err, 2), Some(Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn retry_after_is_trimmed_and_non_numeric_forms_fall_back_to_backoff() {
+        let err = http_err(StatusCode::TOO_MANY_REQUESTS, Some(" 5 "));
+        assert_eq!(rate_limit_delay(&err, 1), Some(Duration::from_secs(5)));
+        let err = http_err(StatusCode::TOO_MANY_REQUESTS, Some("60"));
+        assert_eq!(rate_limit_delay(&err, 1), Some(Duration::from_secs(60)));
+        // An HTTP-date or a fraction is not a whole number of seconds: backoff applies.
+        for value in ["Wed, 21 Oct 2026 07:28:00 GMT", "1.5", "-3"] {
+            let err = http_err(StatusCode::TOO_MANY_REQUESTS, Some(value));
+            assert_eq!(
+                rate_limit_delay(&err, 3),
+                Some(Duration::from_secs(8)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn leaves_non_429_to_generic_backoff() {
         let err = http_err(StatusCode::SERVICE_UNAVAILABLE, Some("3"));
         assert_eq!(rate_limit_delay(&err, 1), None);

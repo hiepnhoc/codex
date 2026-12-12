@@ -133,3 +133,138 @@ fn a_patch_that_changes_something_is_not_reported() {
         assert_eq!(unchanged_update_message(patch), None, "{patch}");
     }
 }
+
+#[test]
+fn a_rename_in_a_unified_diff_becomes_a_move() {
+    let diff = "--- a/old.py\n+++ b/new.py\n@@ -1 +1 @@\n-x\n+y\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: old.py\n*** Move to: new.py\n@@\n-x\n+y\n*** End Patch\n"
+    );
+    let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+    assert!(matches!(
+        &parsed.hunks[..],
+        [codex_apply_patch::Hunk::UpdateFile { move_path: Some(to), .. }] if to.ends_with("new.py")
+    ));
+}
+
+#[test]
+fn windows_line_endings_in_a_unified_diff_do_not_survive_into_the_patch() {
+    let diff = "--- a/a.py\r\n+++ b/a.py\r\n@@ -1,2 +1,2 @@\r\n keep\r\n-x\r\n+y\r\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert!(!fixed.contains('\r'), "{fixed:?}");
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: a.py\n@@\n keep\n-x\n+y\n*** End Patch\n"
+    );
+    codex_apply_patch::parse_patch(&fixed).expect("parses");
+}
+
+#[test]
+fn several_files_in_one_unified_diff_become_several_hunks() {
+    let diff = "diff --git a/a.py b/a.py\nindex 1..2 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+A\ndiff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -3,2 +3,2 @@ def f():\n ctx\n-b\n+B\n";
+    let fixed = normalize_apply_patch_input(diff);
+    let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+    assert_eq!(parsed.hunks.len(), 2);
+    assert!(!fixed.contains("diff --git"));
+    assert!(!fixed.contains("index "));
+    assert!(!fixed.contains("@@ -"));
+}
+
+#[test]
+fn a_sentence_between_the_hunks_of_a_unified_diff_is_dropped() {
+    let diff = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+A\nAnd now the second file:\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-b\n+B\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert!(!fixed.contains("And now"), "{fixed}");
+    assert_eq!(
+        codex_apply_patch::parse_patch(&fixed)
+            .expect("parses")
+            .hunks
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_blank_line_inside_a_unified_hunk_is_an_empty_context_line() {
+    let diff = "--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,3 @@\n first\n\n-x\n+y\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: a.py\n@@\n first\n \n-x\n+y\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn a_no_newline_marker_and_tab_separated_timestamps_are_ignored() {
+    let diff = "--- a/a.py\t2026-12-06 10:00:00\n+++ b/a.py\t2026-12-06 10:00:01\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn a_fence_that_is_never_closed_is_still_unwrapped() {
+    let patch = "```diff\n*** Begin Patch\n*** Add File: x.txt\n+one\n*** End Patch\n";
+    let fixed = normalize_apply_patch_input(patch);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Add File: x.txt\n+one\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn an_at_at_line_that_carries_code_context_is_kept() {
+    // `@@ -x @@` with something that is not a line range is apply_patch's own context form.
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@ def f():\n-x\n+y\n*** End Patch\n";
+    assert_eq!(normalize_apply_patch_input(patch), patch);
+    let odd = "*** Begin Patch\n*** Update File: a.py\n@@ -not a range @@\n-x\n+y\n*** End Patch\n";
+    assert_eq!(normalize_apply_patch_input(odd), odd);
+}
+
+#[test]
+fn hunks_without_any_envelope_get_one_and_headerless_text_does_not() {
+    assert_eq!(
+        normalize_apply_patch_input("*** Delete File: gone.txt"),
+        "*** Begin Patch\n*** Delete File: gone.txt\n*** End Patch\n"
+    );
+    // Diff-looking lines with no file header anywhere: the parser's own error is more useful.
+    let headless = "@@ -1 +1 @@\n-x\n+y\n";
+    assert_eq!(normalize_apply_patch_input(headless), headless);
+}
+
+#[test]
+fn two_unchanged_update_hunks_are_both_named_and_the_example_uses_the_first() {
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@\n def f():\n     return 1\n*** Update File: b.py\n@@\n x = 1\n*** End Patch\n";
+    let message = unchanged_update_message(patch).expect("both hunks change nothing");
+    assert!(message.contains("`a.py`, `b.py`"), "{message}");
+    assert!(
+        message.contains("*** Update File: a.py\n@@\n-old line\n+new line"),
+        "{message}"
+    );
+    assert!(!message.contains("*** Update File: b.py"), "{message}");
+}
+
+#[test]
+fn one_unchanged_hunk_among_real_changes_is_still_reported_alone() {
+    let patch = "*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** Update File: b.py\n@@\n same\n*** Add File: c.txt\n+new\n*** End Patch\n";
+    let message = unchanged_update_message(patch).expect("b.py changes nothing");
+    assert!(message.contains("`b.py`"), "{message}");
+    assert!(!message.contains("`a.py`"), "{message}");
+}
+
+#[test]
+fn a_rename_without_edits_an_add_and_a_delete_are_real_changes() {
+    for patch in [
+        "*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n@@\n same\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: c.txt\n+new\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: c.txt\n*** End Patch\n",
+    ] {
+        assert_eq!(unchanged_update_message(patch), None, "{patch}");
+    }
+    // Text the parser rejects is not this check's business.
+    assert_eq!(unchanged_update_message("not a patch"), None);
+}

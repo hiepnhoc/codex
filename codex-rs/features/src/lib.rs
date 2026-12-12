@@ -2781,3 +2781,6 @@ pub fn unstable_features_warning_event(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hcodex_tests;

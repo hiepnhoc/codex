@@ -728,6 +728,35 @@ fn error_summary_spans(error: &str) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use crate::history_cell::HistoryCell;
+
+    /// hcodex: the picker's status column.
+    #[test]
+    fn each_picker_status_has_its_own_glyph_and_search_word() {
+        let cases = [
+            (AgentPickerStatus::Running, "●", "running", false),
+            (AgentPickerStatus::Idle, "•", "idle", false),
+            (AgentPickerStatus::Done, "✓", "done", true),
+            (AgentPickerStatus::Closed, "✗", "closed", true),
+        ];
+        for (status, glyph, word, dim) in cases {
+            let spans = agent_picker_status_spans(status);
+            assert_eq!(spans.len(), 2, "{status:?}");
+            assert_eq!(spans[0].content.as_ref(), glyph, "{status:?}");
+            assert_eq!(spans[1].content.as_ref(), " ", "{status:?}");
+            assert_eq!(
+                spans[0].style.add_modifier.contains(Modifier::DIM),
+                dim,
+                "{status:?}"
+            );
+            if !dim {
+                assert_eq!(spans[0].style.fg, Some(Color::Green), "{status:?}");
+            }
+            assert_eq!(status.search_word(), word);
+        }
+        // The words are what a user types to filter the picker: they must differ.
+        let words: std::collections::HashSet<_> = cases.iter().map(|case| case.2).collect();
+        assert_eq!(words.len(), cases.len());
+    }
     #[cfg(target_os = "macos")]
     use crossterm::event::KeyEvent;
     #[cfg(target_os = "macos")]

@@ -5,6 +5,10 @@
 #   $env:HCODEX_RELEASE = "0.1.0"      install a specific version instead of latest
 #   $env:HCODEX_INSTALL_DIR = "..."    where the binaries go (default %USERPROFILE%\.hcodex\bin)
 #   $env:HCODEX_BACKUP_DIR = "..."     where the old binaries are kept; HCODEX_NO_BACKUP=1 to skip
+#   $env:HCODEX_BASE_URL = "..."       download <asset> and <asset>.sha256 from this URL instead of
+#                                      GitHub (a mirror, a local test server); HCODEX_RELEASE is ignored
+#   $env:HCODEX_NO_PATH_UPDATE = "1"   do not add the install folder to the user PATH
+#   $env:HCODEX_DRY_RUN = "1"          print the URL that would be downloaded and stop
 #
 # Binaries land in %USERPROFILE%\.hcodex\bin, which is added to the user PATH.
 # The previous binaries are kept in %USERPROFILE%\.hcodex\backup. Works in
@@ -20,6 +24,7 @@ $InstallDir = if ([string]::IsNullOrWhiteSpace($env:HCODEX_INSTALL_DIR)) { Join-
 # HCODEX_NO_BACKUP=1 skips the copy: the install is a ~500 MB write and a nearly full C: cannot hold two.
 $BackupDir = if ([string]::IsNullOrWhiteSpace($env:HCODEX_BACKUP_DIR)) { Join-Path $HcodexHome "backup" } else { $env:HCODEX_BACKUP_DIR }
 $NoBackup = ($env:HCODEX_NO_BACKUP -eq "1")
+$NoPathUpdate = ($env:HCODEX_NO_PATH_UPDATE -eq "1")
 $Binaries = @("hcodex", "codex-code-mode-host", "codex-windows-sandbox-setup", "codex-windows-sandbox-service", "codex-command-runner")
 
 function Step([string]$Message) { Write-Host "==> $Message" }
@@ -39,6 +44,11 @@ if ($Release -eq "latest") {
     $Base = "https://github.com/$Repo/releases/download/$Release"
 } else {
     $Base = "https://github.com/$Repo/releases/download/hcodex-v$($Release.TrimStart('v'))"
+}
+if (-not [string]::IsNullOrWhiteSpace($env:HCODEX_BASE_URL)) { $Base = $env:HCODEX_BASE_URL.TrimEnd('/') }
+if ($env:HCODEX_DRY_RUN -eq "1") {
+    Step "dry run: would download $Base/$Asset"
+    return
 }
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hcodex-install-" + [System.Guid]::NewGuid().ToString("N"))
@@ -102,7 +112,7 @@ try {
     if ($UserPath) { $segments = $UserPath.Split(";", [System.StringSplitOptions]::RemoveEmptyEntries) }
     $onPath = $false
     foreach ($s in $segments) { if ($s.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) { $onPath = $true } }
-    if (-not $onPath) {
+    if (-not $onPath -and -not $NoPathUpdate) {
         [Environment]::SetEnvironmentVariable("Path", (($segments + $InstallDir) -join ";"), "User")
         Step "added $InstallDir to the user PATH (open a new terminal to pick it up)"
     }

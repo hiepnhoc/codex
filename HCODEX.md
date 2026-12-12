@@ -658,6 +658,42 @@ attempt gửi lại patch rỗng lần nữa rồi viết đúng `-`/`+` và qua
 quy được cho bản sửa này**: nó chỉ chạm 2 trong 16 attempt, phần còn lại là dao động giữa các
 lần chạy.
 
+## Bộ unit test đầy đủ, và lỗi prompt 130 ký tự trên Windows (10–12/12/2026)
+
+Hướng dẫn cho người mới (cài, dùng, sửa, test): [HCODEX-DEV.md](HCODEX-DEV.md).
+
+Một lệnh chạy mọi unit test: `scripts/harness-unit.sh [py|app|rust]`. Nhóm `cargo test` của
+harness chỉ còn khai báo ở một chỗ, `scripts/harness-unit-groups.txt`; CI và cổng của
+`sync-upstream.sh` đọc file đó. CI có thêm job "Unit tests without a build" (Python,
+installer, app) chạy trong vài chục giây.
+
+| Lớp | Thêm gì |
+|---|---|
+| Rust lõi | router (freeform gọi như function, tên phẳng), text của turn (marker tool-call, tag reasoning, câu báo việc, nudge), retry (backoff, dòng trạng thái, 429), sửa envelope patch, flatten, provider (`local-proxy`, cờ dialect, `retry_429`), catalog proxy và prompt, `model_overrides.toml`, cờ tính năng |
+| Rust TUI | glob của `/model`, phân tích `/provider`, id và URL của provider, nhãn thời gian và glance của khối sub-agents, glyph của picker, key không lộ trong `Debug`, tên `hcodex` |
+| App | vitest, 379 test trên `src/lib` và hàm thuần của component, chạy cả hai nền tảng bằng cách giả `navigator` |
+| Python | `BN` chấm điểm bench và từng `check.py`, `HL` thư viện test và MockProvider, `IN` installer chạy thật với một release giả trên 127.0.0.1 |
+
+Lỗi tìm được khi viết test (đều đã sửa, đều có test khóa lại):
+
+| Lỗi | Ở đâu | Hậu quả |
+|---|---|---|
+| **Prompt nền còn 130 ký tự trên Windows.** Checkout Windows (`core.autocrlf`, cả runner của GitHub) nhúng `models-manager/prompt.md` với CRLF; hàm thay câu mở đầu tìm `\n\n`, không thấy, coi cả prompt là "câu mở đầu" và thay bằng một câu | `model-provider/src/local_proxy_models.rs` (`normalize_proxy_model_instructions`) | Mọi model trên hcodex.exe 0.1.5/0.1.6 chạy không có ~21.000 ký tự hướng dẫn nền. Mac không dính. **Số bench đo trên máy bàn ngày 05–06/12 là đo với prompt cụt**, phải đo lại |
+| Câu "Codex refers to… built by OpenAI" còn sót trong prompt sau khi đã thay câu mở đầu | cùng hàm | Prompt "trung lập" vẫn nhắc tên hãng khác |
+| Glob `*-sol` không khớp `gpt-sol-6-sol` (tìm hậu tố từ trái) | `tui/src/chatwidget/provider_models.rs` | Bộ lọc `/model` bỏ sót model |
+| `http://a` bị từ chối (so độ dài với `https://`) | `tui/src/bottom_pane/provider_setup_view.rs` | Không thêm được provider có URL ngắn |
+| `/provider use groq https://…` chuyển sang model tên là cái URL | `tui/src/chatwidget/provider_setup.rs` | Lượt sau lỗi "unknown model" khó hiểu |
+| `["text","image","text"]` giữ ba modality (`dedup` chỉ bỏ phần tử kề nhau) | `local_proxy_models.rs` | Danh sách modality lặp |
+| "Let me know if you need more:" bị coi là câu báo việc | `core/src/session/turn.rs` | Nudge thừa |
+| Regex `HTTP 5\\d\\d` trong bench không bao giờ khớp `HTTP 503` | `scripts/harness-bench/run.py`, `compare.py` | Lỗi 4xx/5xx của provider bị tính là model rớt |
+| App: lệnh qua Git Bash hiện cả wrapper, tên file từ đường dẫn `C:\…`, che email `a@b.co`, `## Using C#` mất dấu `#` | `hcodex-app/src/lib/*.ts`, `Markdown.tsx` | Hiển thị sai trên Windows |
+
+Chặn lỗi CRLF ở ba tầng: hàm chuẩn hoá về LF trước khi tìm đoạn; `.gitattributes` ép
+`* text=auto eol=lf` (cây cũ cần `git checkout-index -f -a` một lần); test `RQ23` trong suite
+đòi prompt nền dài hơn 5.000 ký tự, không có `\r`, chạy trên đúng binary Windows trước khi
+phát hành. Thêm cho model yếu: tham số của `apply_patch` đặt tên khác `input` (`patch`,
+`content`) vẫn được nhận khi nó là trường chuỗi duy nhất.
+
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 
 Trọng tâm của hcodex là phần harness (vá lõi + quy ước với provider + hợp đồng app-server), nên

@@ -30,7 +30,8 @@ import { FileIcon, Icon, Logo } from "./Icon";
 import { Markdown } from "./Markdown";
 import { ModelPicker } from "./ModelPicker";
 
-const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
+/** `950`, `1.2k`, `48k`: a token count in little room. One decimal below ten thousand, as long as it does not round up to it. */
+export const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 9950 ? 0 : 1)}k` : String(n));
 
 type Props = {
   kind: SessionKind;
@@ -271,10 +272,10 @@ const Working = () => (
   </div>
 );
 
-type Block = { kind: "msg"; ui: UiItem } | { kind: "act"; items: UiItem[] };
+export type Block = { kind: "msg"; ui: UiItem } | { kind: "act"; items: UiItem[] };
 
 /** Messages stay on their own; everything the agent did between two messages is one activity block. */
-function toBlocks(items: UiItem[]): Block[] {
+export function toBlocks(items: UiItem[]): Block[] {
   const blocks: Block[] = [];
   for (const ui of items) {
     const t = ui.item.type;
@@ -320,7 +321,7 @@ type ActivityProps = { items: UiItem[]; live: boolean; plan: Plan | null; onOpen
 type Row = { kind: "files"; items: UiItem[] } | { kind: "item"; ui: UiItem };
 
 /** How long one step took, or has been running; nothing when its start is unknown (history). */
-function rowTime(ui: UiItem, now: number): string | undefined {
+export function rowTime(ui: UiItem, now: number): string | undefined {
   if (!ui.startedAt) return undefined;
   const end = ui.completedAt ?? (ui.done ? null : now);
   return end == null ? undefined : elapsed(end - ui.startedAt);
@@ -474,7 +475,7 @@ function FileRow({ c, file, status, onOpenFile }: { c: Change; file: FileDiff | 
 }
 
 /** Added and removed line counts of a unified diff. */
-function diffStat(diff: string): { added: number; removed: number } {
+export function diffStat(diff: string): { added: number; removed: number } {
   let added = 0;
   let removed = 0;
   for (const line of diff.split("\n")) {

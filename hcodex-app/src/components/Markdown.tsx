@@ -8,9 +8,9 @@ import { Icon } from "./Icon";
  * so nothing the model writes can inject markup. Not a full CommonMark implementation.
  */
 
-type ListItem = { indent: number; ordered: boolean; text: string };
+export type ListItem = { indent: number; ordered: boolean; text: string };
 
-type Block =
+export type Block =
   | { kind: "heading"; level: number; text: string }
   | { kind: "code"; lang: string; text: string }
   | { kind: "rule" }
@@ -20,19 +20,20 @@ type Block =
   | { kind: "paragraph"; text: string };
 
 const FENCE = /^\s*(```+|~~~+)\s*([\w+#.-]*)\s*$/;
-const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+// Closing `#`s come after a space: `## Using C#` keeps its `#`.
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
 const RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 const LIST = /^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$/;
 const TABLE_SEPARATOR = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 
-const cells = (line: string) =>
+export const cells = (line: string) =>
   line
     .trim()
     .replace(/^\||\|$/g, "")
     .split("|")
     .map((c) => c.trim());
 
-function parse(source: string): Block[] {
+export function parse(source: string): Block[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
   let i = 0;

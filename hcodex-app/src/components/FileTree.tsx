@@ -20,7 +20,7 @@ const STATUS_LETTER: Record<FileStatus, string> = { added: "A", modified: "M", d
 const RESULT_LIMIT = 80;
 
 /** Files whose path contains every word typed; a match in the file name ranks above one in a folder name. */
-function search(paths: string[], query: string): string[] {
+export function search(paths: string[], query: string): string[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return [];
   const scored: Array<[number, string]> = [];

@@ -1,5 +1,7 @@
+use super::hcodex_line_announces_an_action;
 use super::hcodex_unfinished_turn_nudge;
 use super::strip_leaked_reasoning_tags;
+use super::strip_leaked_tool_markup;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -98,4 +100,172 @@ fn a_patch_written_as_text_is_sent_back_to_the_tool() {
     let nudge = hcodex_unfinished_turn_nudge(Some(text)).expect("patch as text");
     assert!(nudge.contains("apply_patch"), "{nudge}");
     assert!(nudge.contains("nothing was applied"), "{nudge}");
+}
+
+#[test]
+fn a_leaked_tool_call_opener_is_cut_with_everything_after_it() {
+    assert_eq!(
+        strip_leaked_tool_markup(
+            "Running the tests now.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"x\">"
+        ),
+        Some("Running the tests now.".to_string())
+    );
+    // The ASCII spelling some gateways produce.
+    assert_eq!(
+        strip_leaked_tool_markup("I will look.  <|DSML|function_calls"),
+        Some("I will look.".to_string())
+    );
+    assert_eq!(
+        strip_leaked_tool_markup("ok <｜tool▁calls▁begin｜{\"name\":\"x\"}"),
+        Some("ok".to_string())
+    );
+    assert_eq!(
+        strip_leaked_tool_markup("ok <|tool_call_begin|>x"),
+        Some("ok".to_string())
+    );
+}
+
+#[test]
+fn the_earliest_leaked_marker_wins_and_a_message_that_is_only_markup_becomes_empty() {
+    assert_eq!(
+        strip_leaked_tool_markup("a <|DSML|b <｜tool▁call▁begin｜c"),
+        Some("a".to_string())
+    );
+    assert_eq!(
+        strip_leaked_tool_markup("<|tool_calls_begin|>x"),
+        Some(String::new())
+    );
+}
+
+#[test]
+fn text_without_a_leaked_marker_is_not_touched() {
+    assert_eq!(strip_leaked_tool_markup("plain answer"), None);
+    assert_eq!(strip_leaked_tool_markup(""), None);
+    // Angle brackets and pipes on their own are ordinary text.
+    assert_eq!(strip_leaked_tool_markup("use `a | b` and <T>"), None);
+}
+
+#[test]
+fn every_reasoning_tag_spelling_is_removed() {
+    assert_eq!(
+        strip_leaked_reasoning_tags("done</thinking>"),
+        Some("done".to_string())
+    );
+    assert_eq!(
+        strip_leaked_reasoning_tags("<thinking>"),
+        Some(String::new())
+    );
+    assert_eq!(
+        strip_leaked_reasoning_tags("<think>a</think> b </think>"),
+        Some("a b".to_string())
+    );
+}
+
+#[test]
+fn a_reasoning_tag_in_code_stays_while_one_in_prose_goes() {
+    assert_eq!(
+        strip_leaked_reasoning_tags("`<think>` opens it and </think>"),
+        Some("`<think>` opens it and".to_string())
+    );
+    // Only inside code: nothing to remove.
+    assert_eq!(strip_leaked_reasoning_tags("the tag is `</think>`"), None);
+    assert_eq!(
+        strip_leaked_reasoning_tags("```\n<think>\n```\nafter</think>"),
+        Some("```\n<think>\n```\nafter".to_string())
+    );
+}
+
+#[test]
+fn a_line_that_ends_in_a_colon_or_an_ellipsis_announces_an_action() {
+    for line in [
+        "Now let me check the client.py file:",
+        "Running the tests...",
+        "Đang kiểm tra tiếp…",
+        "   Next step:   ",
+    ] {
+        assert!(hcodex_line_announces_an_action(line), "{line:?}");
+    }
+}
+
+#[test]
+fn an_opening_promise_without_a_second_clause_announces_an_action() {
+    for line in [
+        "Let me check the test file.",
+        "Then, I'll run cargo test.",
+        "First I need to read the config.",
+        "OK, let's update the function.",
+        "ok I will fix it",
+        "LET ME CHECK THE FILE.",
+        "I'm going to rewrite the parser",
+        "We need to rename the key in three files.",
+    ] {
+        assert!(hcodex_line_announces_an_action(line), "{line:?}");
+    }
+}
+
+#[test]
+fn answers_sign_offs_and_questions_do_not_announce_an_action() {
+    for line in [
+        "The caller is discount_for.",
+        "Nowhere else uses it.",
+        "Nextcloud is not involved.",
+        "Let me know if you need anything else.",
+        "Let me know if you need more:",
+        "Should I also update the README?",
+        "I'll be honest: this is the only caller.",
+        "I will not change it. The tests already pass.",
+        "Done.",
+        "",
+    ] {
+        assert!(!hcodex_line_announces_an_action(line), "{line:?}");
+    }
+}
+
+#[test]
+fn the_empty_answer_placeholders_a_model_writes_count_as_empty() {
+    for text in ["(no output)", " (none) ", "(empty)\n"] {
+        let nudge = hcodex_unfinished_turn_nudge(Some(text)).expect("placeholder is empty");
+        assert!(
+            nudge.starts_with("[hcodex] Your last reply was empty."),
+            "{nudge}"
+        );
+    }
+    // A sentence that merely mentions the word is an answer.
+    assert_eq!(
+        hcodex_unfinished_turn_nudge(Some("The list is (empty) by design.")),
+        None
+    );
+}
+
+#[test]
+fn only_the_last_non_blank_line_decides_and_blank_tails_are_skipped() {
+    // An announcement earlier in the message followed by a real answer is finished.
+    assert_eq!(
+        hcodex_unfinished_turn_nudge(Some(
+            "Let me check the file:\n\nIt is fine, nothing to change."
+        )),
+        None
+    );
+    let nudge =
+        hcodex_unfinished_turn_nudge(Some("It builds.\nNow let me run the tests:\n\n   \n"))
+            .expect("the last non-blank line announces");
+    assert!(nudge.contains("\"Now let me run the tests:\""), "{nudge}");
+}
+
+#[test]
+fn half_a_patch_as_text_falls_back_to_the_last_line_rule() {
+    // No `*** End Patch`: not the patch-as-text case; the last line is plain, so no nudge.
+    assert_eq!(
+        hcodex_unfinished_turn_nudge(Some("*** Begin Patch\n*** Update File: a.py\n-x\n+y")),
+        None
+    );
+}
+
+#[test]
+fn the_quoted_line_is_capped_by_characters_not_bytes() {
+    let long = format!("{}:", "é".repeat(300));
+    let nudge = hcodex_unfinished_turn_nudge(Some(&long)).expect("ends with a colon");
+    let quoted = nudge.split('"').nth(1).expect("the nudge quotes the line");
+    assert_eq!(quoted.chars().count(), 120);
+    assert!(quoted.chars().all(|c| c == 'é'));
 }

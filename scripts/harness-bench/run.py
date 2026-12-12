@@ -32,9 +32,32 @@ WINDOWS = sys.platform == "win32"
 BIN = os.environ.get("HCODEX_BIN") or shutil.which("hcodex") or os.path.expanduser("~/.hcodex/bin/hcodex" + (".exe" if WINDOWS else ""))
 HOME = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.hcodex")
 
-for stream in (sys.stdout, sys.stderr):
-    if hasattr(stream, "reconfigure"):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+# Why a provider refused a model, read from the output of an attempt that produced no tokens.
+# quota: try again later (rate limit, overload, a 5xx). incompatible: the harness or the
+# provider has to change (a 4xx on the request shape, an unknown model id). A bare "HTTP 429"
+# is a rate limit, so it is listed under quota, which is looked at first.
+# compare.py carries the same two patterns for rows recorded before the `reason` field.
+QUOTA = re.compile(r"429 Too Many Requests|exceeded retry limit|usage_limit|no available account|HTTP 429|HTTP 5\d\d", re.I)
+INCOMPATIBLE = re.compile(
+    r"Invalid model ID|not supported when using|model not found|unknown model|Validation failed|invalid_request_error|HTTP 4\d\d",
+    re.I,
+)
+
+
+def classify(output: str) -> str:
+    """"quota" or "incompatible" when `output` shows the provider refusing the model, else ""."""
+    if QUOTA.search(output):
+        return "quota"
+    if INCOMPATIBLE.search(output):
+        return "incompatible"
+    return ""
+
+
+def utf8_console() -> None:
+    """The summary prints check marks; the Windows console is cp1252 by default."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def list_tasks() -> list[str]:
@@ -88,12 +111,7 @@ def run_attempt(provider: str, model: str, task: str, effort: str | None, timeou
     # The provider refusing the model is not the model failing a task. Two kinds are kept apart:
     # quota/overload (try again later) and protocol mismatch (the harness or the provider has
     # to change: a 400 on the request shape, an unknown model id).
-    reason = ""
-    if tokens_from_output(output) is None:
-        if re.search(r"429 Too Many Requests|exceeded retry limit|usage_limit|no available account|HTTP 5\\d\\d", output, re.I):
-            reason = "quota"
-        elif re.search(r"Invalid model ID|not supported when using|model not found|unknown model|Validation failed|invalid_request_error|HTTP 4\\d\\d", output, re.I):
-            reason = "incompatible"
+    reason = classify(output) if tokens_from_output(output) is None else ""
     unavailable = bool(reason)
     timed_out = code == 124
     row = {
@@ -224,6 +242,7 @@ def parse_models(value: str) -> list[str]:
 
 
 def main() -> int:
+    utf8_console()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--models", help="comma-separated provider:model pairs, or @file")
     ap.add_argument("--tasks", default="all", help="comma-separated task names, or all")

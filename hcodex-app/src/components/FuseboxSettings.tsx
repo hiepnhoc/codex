@@ -5,7 +5,7 @@ import type { ProxyDef } from "../lib/proxies";
 import { Icon } from "./Icon";
 
 /** A number field keeps what is typed until it is a number in range. */
-const parse = (def: SettingDef, text: string): number | null => {
+export const parse = (def: SettingDef, text: string): number | null => {
   if (def.kind !== "number" || !/^\d+$/.test(text.trim())) return null;
   const n = Number(text);
   return n >= def.min && n <= def.max ? n : null;
