@@ -26,6 +26,26 @@ class Request(HarnessTest):
                 self.assertNotRegex(opening, OPENAI_IDENTITY)
                 self.assertIn("hcodex", opening)
 
+    def test_RQ23_base_guidance_reaches_the_model_whole_and_with_lf_line_endings(self):
+        """The base system prompt arrives whole (its "How you work" and editing rules, thousands of characters), with LF line endings and no other vendor's name."""
+        # hcodex 0.1.5/0.1.6 for Windows embedded the prompt with CRLF; the opening swap then
+        # replaced the whole prompt and every model got one 130-character sentence.
+        for model in ("glm-5", "gemini-3.8-flash-high", "gpt-6.1-terra"):
+            with self.subTest(model=model):
+                provider, sandbox = self.single(model=model)
+                result = sandbox.exec("Reply with exactly: pong")
+                turns = provider.turns()
+                self.assertEqual(len(turns), 1, result.output)
+                texts = system_texts(turns[0])
+                self.assertTrue(texts, "request carries no system prompt")
+                base = texts[0]
+                self.assertGreater(len(base), 5000, f"base prompt is only {len(base)} characters: {base[:200]!r}")
+                for part in ("# How you work", "apply_patch", "## Validating your work"):
+                    self.assertIn(part, base)
+                self.assertNotIn("\r", base, "the base prompt carries Windows line endings")
+                self.assertNotRegex(base, r"OpenAI|Codex|GPT-\d")
+                self.assertGreaterEqual(base.count("\n\n"), 20, "the prompt lost its paragraph breaks")
+
     def test_RQ02_no_namespace_tools_reach_the_provider(self):
         """No tool of type `namespace` is sent; proxies drop tool types they do not know."""
         provider, sandbox = self.single()

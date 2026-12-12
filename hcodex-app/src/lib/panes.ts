@@ -97,7 +97,8 @@ export function paneLabel(tab: PaneTab): string {
         return "Browser";
       }
     case "file":
-      return tab.path.split("/").pop() ?? tab.path;
+      // Either separator: a file the agent changed on Windows comes as `C:\…\name`.
+      return tab.path.split(/[\\/]/).pop() || tab.path;
   }
 }
 

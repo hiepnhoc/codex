@@ -1,0 +1,21 @@
+# The Rust unit tests of the harness, one `cargo test` invocation per line (the arguments
+# after `cargo test -q`). Read by scripts/harness-unit.sh, by the harness CI workflow through
+# that script, and by the gate of scripts/sync-upstream.sh. A new harness test module joins a
+# group by its name: `hcodex_tests` matches every `*_hcodex_tests.rs` / `mod hcodex_tests`.
+#
+# Lines starting with # and blank lines are ignored.
+
+# Turn-level behaviour against a mock provider: overload/rate-limit retry, model overrides.
+-p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
+
+# Core: tool flattening, freeform-as-function routing, patch repair, nudges, retry wording,
+# roles on another provider, the turn meter.
+-p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests apply_patch_compat hcodex_nudge hcodex_freeform hcodex_meter
+
+# Provider definitions, the proxy model catalog and its prompt, model_overrides.toml,
+# feature flags, the 429 delay, the ~/.hcodex home. The two skips are upstream tests that
+# spawn `sh` with a 5 s timeout and flake on a loaded machine.
+-p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -p codex-client -p codex-utils-home-dir -- --skip credential_export --skip credential_files_scope_token
+
+# TUI: /provider, the merged /model picker, the live sub-agents block, update checks, branding.
+-p codex-tui -- provider_setup command_popup provider_models::tests agents_live update_versions update_action each_picker_status hcodex_tests

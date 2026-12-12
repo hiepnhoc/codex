@@ -6,6 +6,9 @@
 #   HCODEX_RELEASE=0.1.0 ...   install a specific version instead of latest
 #   HCODEX_INSTALL_DIR=...     where the binaries go (default ~/.hcodex/bin)
 #   HCODEX_BACKUP_DIR=...      where the old binaries are kept; HCODEX_NO_BACKUP=1 to skip
+#   HCODEX_BASE_URL=...        download <asset> and <asset>.sha256 from this URL instead of
+#                              GitHub (a mirror, a local test server); HCODEX_RELEASE is ignored
+#   HCODEX_DRY_RUN=1           print the URL that would be downloaded and stop
 #
 # Binaries land in ~/.hcodex/bin (same place scripts/sync-upstream.sh installs
 # to) and a symlink is put in ~/.cargo/bin or ~/.local/bin so `hcodex` is on
@@ -38,6 +41,13 @@ case "$RELEASE" in
   hcodex-v*) base="https://github.com/${REPO}/releases/download/${RELEASE}" ;;
   *) base="https://github.com/${REPO}/releases/download/hcodex-v${RELEASE#v}" ;;
 esac
+if [ -n "${HCODEX_BASE_URL:-}" ]; then
+  base="${HCODEX_BASE_URL%/}"
+fi
+if [ "${HCODEX_DRY_RUN:-0}" = "1" ]; then
+  step "dry run: would download $base/$asset"
+  exit 0
+fi
 
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 tmp="$(mktemp -d)"

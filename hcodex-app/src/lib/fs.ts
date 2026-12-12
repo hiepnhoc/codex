@@ -53,12 +53,18 @@ export async function unwatch(watchId: string): Promise<void> {
   await rpc.request("fs/unwatch", { watchId }).catch(() => {});
 }
 
+/**
+ * A path below `dir`. The host may be Windows (`C:\work`): a folder that already ends with
+ * either separator gets none added, and `/` is what is added otherwise. Windows takes it, and
+ * the paths of a diff or of `git ls-files` use it there too, so the two kinds compare equal.
+ */
 export function join(dir: string, name: string) {
-  return dir.endsWith("/") ? dir + name : `${dir}/${name}`;
+  return /[\\/]$/.test(dir) ? dir + name : `${dir}/${name}`;
 }
 
+/** The last part of a path, whichever separator the host uses. */
 export function basename(p: string) {
-  return p.split("/").pop() ?? p;
+  return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
 }
 
 const EXT_LANG: Record<string, string> = {
@@ -73,5 +79,6 @@ export function languageFor(path: string): string {
   const name = basename(path).toLowerCase();
   if (name === "dockerfile") return "dockerfile";
   const ext = name.includes(".") ? name.split(".").pop()! : "";
-  return EXT_LANG[ext] ?? "plaintext";
+  // Own keys only: `x.constructor` must not find Object.prototype's.
+  return Object.prototype.hasOwnProperty.call(EXT_LANG, ext) ? EXT_LANG[ext] : "plaintext";
 }

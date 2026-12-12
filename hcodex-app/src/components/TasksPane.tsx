@@ -3,7 +3,7 @@ import { agentLabel, displayCommand, useAgentRows, useAllItems, useThreads, type
 import { elapsed, useNow } from "../lib/time";
 import { Icon, type IconName } from "./Icon";
 
-type TaskStatus = "running" | "done" | "failed";
+export type TaskStatus = "running" | "done" | "failed";
 
 type Task = {
   key: string;
@@ -21,7 +21,7 @@ type Task = {
 
 const STATUS_WORD: Record<TaskStatus, string> = { running: "running", done: "", failed: "Failed" };
 
-function commandStatus(ui: UiItem): TaskStatus {
+export function commandStatus(ui: UiItem): TaskStatus {
   const item = ui.item;
   if (item.type !== "commandExecution") return "done";
   if (item.status === "inProgress") return "running";

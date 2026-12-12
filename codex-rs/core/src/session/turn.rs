@@ -2992,14 +2992,15 @@ pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option
 /// if ..." is a sign-off, not a promise, and a question is left alone.
 pub(super) fn hcodex_line_announces_an_action(line: &str) -> bool {
     let line = line.trim();
+    let lower = line.to_lowercase();
+    // A sign-off stays a sign-off whatever it ends with ("Let me know if you need more:").
+    if lower.contains("let me know") {
+        return false;
+    }
     if line.ends_with(':') || line.ends_with("...") || line.ends_with('…') {
         return true;
     }
     if line.ends_with('?') {
-        return false;
-    }
-    let lower = line.to_lowercase();
-    if lower.contains("let me know") {
         return false;
     }
     let mut rest = lower.as_str();

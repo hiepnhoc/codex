@@ -102,7 +102,16 @@ fn input_modalities_from_strings(values: &[String]) -> Option<Vec<InputModality>
             _ => None,
         })
         .collect();
-    modalities.dedup();
+    // Keep the first occurrence of each modality (`dedup` alone only drops neighbours, so
+    // `["text", "image", "text"]` kept three entries).
+    let mut seen = Vec::with_capacity(modalities.len());
+    modalities.retain(|modality| {
+        let first = !seen.contains(modality);
+        if first {
+            seen.push(*modality);
+        }
+        first
+    });
     (!modalities.is_empty()).then_some(modalities)
 }
 
@@ -330,6 +339,14 @@ fn normalize_proxy_model_instructions(mut info: ModelInfo) -> ModelInfo {
     let Some(instructions) = messages.instructions_template.as_mut() else {
         return info;
     };
+    // A binary built from a Windows checkout (core.autocrlf) embeds the fallback prompt with
+    // CRLF line endings. There is then no "\n\n" after the opening paragraph, the whole
+    // prompt counted as the opening, and it was replaced by the one hcodex sentence: every
+    // model on the Windows release ran without the base guidance (found 10/12/2026 by this
+    // file's own unit test failing on Windows). The prompt goes out with LF only.
+    if instructions.contains('\r') {
+        *instructions = instructions.replace("\r\n", "\n").into();
+    }
     let opening_end = instructions.find("\n\n").unwrap_or(instructions.len());
     let opening = &instructions[..opening_end];
     let opening_lowercase = opening.to_ascii_lowercase();
@@ -351,13 +368,20 @@ fn normalize_proxy_model_instructions(mut info: ModelInfo) -> ModelInfo {
     }
 
     // `instructions_template` is an interned string upstream; build the new text and swap it in.
-    let rewritten = format!(
-        "{HCODEX_INSTRUCTIONS_OPENING}{}",
-        &instructions[opening_end..]
-    );
+    // The fallback prompt also explains what "Codex" means ("... not the old Codex language
+    // model built by OpenAI"). With the opening replaced nothing uses that name any more, and
+    // the sentence is the last place the prompt names another vendor.
+    let guidance = instructions[opening_end..]
+        .split("\n\n")
+        .filter(|paragraph| !paragraph.trim_start().starts_with(UPSTREAM_NAME_NOTE))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let rewritten = format!("{HCODEX_INSTRUCTIONS_OPENING}{guidance}");
     *instructions = rewritten.into();
     info
 }
+
+const UPSTREAM_NAME_NOTE: &str = "Within this context, Codex refers to";
 
 pub(crate) fn normalize_proxy_model_catalog(mut catalog: ModelsResponse) -> ModelsResponse {
     catalog.models = catalog

@@ -324,13 +324,17 @@ build_gate_install() {
       done
       return 1
     }
-    gate_run -p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
-    # `hcodex_tests` matches the harness-only test modules (`*_hcodex_tests.rs`).
-    gate_run -p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests apply_patch_compat hcodex_nudge hcodex_freeform hcodex_meter
-    # Skip upstream GCP/Bedrock credential-process tests: they spawn `sh` with a 5 s
-    # deadline and time out whenever this machine is swapping (not harness code).
-    gate_run -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -- --skip credential_export --skip credential_files_scope_token
-    gate_run -p codex-tui -- provider_setup command_popup
+    # The groups are listed once, in scripts/harness-unit-groups.txt (also what CI and
+    # scripts/harness-unit.sh run). One `cargo test` per line.
+    local group
+    while IFS= read -r group || [[ -n "$group" ]]; do
+      group="${group%$'\r'}"
+      [[ -z "${group// }" || "$group" == \#* ]] && continue
+      # shellcheck disable=SC2086  # a line is a list of cargo arguments on purpose
+      gate_run $group
+    done < "$ROOT/scripts/harness-unit-groups.txt"
+    # The layers that need no build: bench scoring, installers, the app's pure TypeScript.
+    bash "$ROOT/scripts/harness-unit.sh" py app
   fi
 
   # Keep the machine usable while building: low priority and a bounded job count

@@ -80,10 +80,23 @@ pub(crate) fn freeform_call_input(arguments: &str) -> String {
         Ok(serde_json::Value::Object(mut fields)) => match fields.remove("input") {
             Some(serde_json::Value::String(input)) => input,
             Some(other) => other.to_string(),
-            None => arguments.to_string(),
+            // A model that names the one argument its own way (`patch`, `content`, `diff`)
+            // still means "this is the text": a lone string field is taken as the input.
+            None => match single_string_field(&fields) {
+                Some(text) => text.to_string(),
+                None => arguments.to_string(),
+            },
         },
         Ok(serde_json::Value::String(input)) => input,
         _ => arguments.to_string(),
+    }
+}
+
+fn single_string_field(fields: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let mut values = fields.values();
+    match (values.next(), values.next()) {
+        (Some(serde_json::Value::String(text)), None) => Some(text),
+        _ => None,
     }
 }
 

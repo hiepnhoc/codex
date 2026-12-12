@@ -19,7 +19,7 @@ const STATE_WORD: Record<AgentState, string> = {
   notLoaded: "done",
 };
 
-function detail(row: AgentRow, now: number): string {
+export function detail(row: AgentRow, now: number): string {
   const parts = [STATE_WORD[row.state]];
   if (row.model) parts.push(row.model);
   if (row.turnStartedAt) parts.push(elapsed(now - row.turnStartedAt));

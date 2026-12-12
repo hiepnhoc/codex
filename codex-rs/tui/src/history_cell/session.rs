@@ -429,3 +429,21 @@ impl HistoryCell for SessionHeaderHistoryCell {
 #[cfg(test)]
 #[path = "session_transcript_tests.rs"]
 mod transcript_tests;
+
+#[cfg(test)]
+mod hcodex_tests {
+    use super::codex_title;
+    use ratatui::style::Modifier;
+
+    /// hcodex: the session header and the status card say `hcodex`, not the upstream name.
+    #[test]
+    fn the_title_is_hcodex_with_the_version_in_parentheses() {
+        let spans = codex_title("1.2.3");
+        let text: Vec<&str> = spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text, [">_ ", "hcodex", " (v1.2.3)"]);
+        assert!(spans[1].style.add_modifier.contains(Modifier::BOLD));
+        assert!(spans[2].style.add_modifier.contains(Modifier::DIM));
+        let joined: String = text.concat();
+        assert!(!joined.to_lowercase().contains("openai"), "{joined}");
+    }
+}

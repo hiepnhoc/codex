@@ -96,7 +96,11 @@ pub(super) fn glance(store: &ThreadEventStore) -> AgentGlance {
 }
 
 pub(super) fn elapsed_label(since: Instant) -> String {
-    let secs = since.elapsed().as_secs();
+    format_elapsed(since.elapsed().as_secs())
+}
+
+/// `4m 05s` under an hour, `1h 02m` from there on.
+pub(super) fn format_elapsed(secs: u64) -> String {
     if secs >= 3600 {
         format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
     } else {
@@ -106,7 +110,10 @@ pub(super) fn elapsed_label(since: Instant) -> String {
 
 /// Coarse "N ago" label for finished agents.
 pub(super) fn ago_label(since: Instant) -> String {
-    let secs = since.elapsed().as_secs();
+    format_ago(since.elapsed().as_secs())
+}
+
+pub(super) fn format_ago(secs: u64) -> String {
     if secs < 60 {
         "just now".to_string()
     } else if secs < 3600 {
@@ -118,7 +125,8 @@ pub(super) fn ago_label(since: Instant) -> String {
 
 /// Model/activity snapshot of a sub-agent thread for the picker, if its events are buffered.
 pub(super) fn glance_thread(app: &App, thread_id: ThreadId) -> AgentGlance {
-    app.threads.thread_event_channels
+    app.threads
+        .thread_event_channels
         .get(&thread_id)
         .and_then(|channel| channel.store.try_lock().ok().map(|store| glance(&store)))
         .unwrap_or_default()
@@ -226,3 +234,7 @@ impl App {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "agents_live_tests.rs"]
+mod tests;

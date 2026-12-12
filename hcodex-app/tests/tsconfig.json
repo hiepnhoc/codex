@@ -1,0 +1,6 @@
+{
+  // Type check of the tests themselves: `pnpm exec tsc -p tests`. The app's own `tsc` (the
+  // build) reads the tsconfig.json above and never sees this folder.
+  "extends": "../tsconfig.json",
+  "include": [".", "../src"]
+}

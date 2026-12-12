@@ -15,6 +15,11 @@ on:
       - "codex-rs/**"
       - "scripts/harness-tests/**"
       - "scripts/harness-test.sh"
+      - "scripts/harness-unit.sh"
+      - "scripts/harness-unit-groups.txt"
+      - "scripts/harness-bench/**"
+      - "scripts/install/**"
+      - ".gitattributes"
       - "hcodex-app/**"
       - "docs/hcodex-skills/**"
       - ".github/workflows/hcodex-harness-ci.yml"
@@ -129,6 +134,35 @@ jobs:
           path: harness-tests.log
           retention-days: 7
 
+  # Seconds, no Rust build: a broken installer, bench scorer or app helper fails here first.
+  light-unit:
+    name: Unit tests without a build (Python, installers, app)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          (cd hcodex-app && pnpm install --frozen-lockfile)
+
+      - name: Python and app unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/harness-unit.sh py app
+
   harness-unit:
     name: Rust unit tests of the harness patches
     runs-on: ubuntu-latest
@@ -184,7 +218,5 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*   # see the build job
-          cargo test -q -p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
-          cargo test -q -p codex-core --lib -- flat_namespaces hcodex_namespace spec_plan::tests::multi_agent agent::role::tests hcodex_tests apply_patch_compat hcodex_nudge hcodex_freeform hcodex_meter
-          cargo test -q -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -- --skip credential_export --skip credential_files_scope_token
-          cargo test -q -p codex-tui -- provider_setup command_popup
+          # The groups live in scripts/harness-unit-groups.txt, shared with sync-upstream.sh.
+          bash ../scripts/harness-unit.sh rust

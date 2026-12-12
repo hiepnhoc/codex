@@ -248,7 +248,7 @@ export type Settings = {
   restartFields: string[];
 };
 
-type RawSettings = {
+export type RawSettings = {
   revision: string;
   path: string;
   values: Record<string, unknown>;
@@ -257,7 +257,7 @@ type RawSettings = {
 };
 
 /** Keep the settings this page edits and nothing else of the config. */
-function pick(all: Record<string, unknown>): Record<string, SettingValue> {
+export function pick(all: Record<string, unknown>): Record<string, SettingValue> {
   const out: Record<string, SettingValue> = {};
   for (const key of SETTING_KEYS) {
     const v = all?.[key];
@@ -266,7 +266,7 @@ function pick(all: Record<string, unknown>): Record<string, SettingValue> {
   return out;
 }
 
-const settingsOf = (raw: RawSettings): Settings => ({
+export const settingsOf = (raw: RawSettings): Settings => ({
   revision: raw.revision,
   path: raw.path,
   values: pick(raw.values),

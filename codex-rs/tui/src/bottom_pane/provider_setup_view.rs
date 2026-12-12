@@ -415,9 +415,12 @@ pub(crate) fn sanitize_provider_id(raw: &str) -> String {
 pub(crate) fn normalize_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let lower = trimmed.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        .then(|| trimmed.to_string())
-        .filter(|url| url.len() > "https://".len())
+    // Something must follow the scheme. (The old length test compared against
+    // "https://" for both schemes, so the 8-character `http://a` was refused.)
+    let host = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    (!host.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -439,5 +442,73 @@ mod tests {
         );
         assert_eq!(normalize_base_url("openrouter.ai/api/v1"), None);
         assert_eq!(normalize_base_url("https://"), None);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn a_base_url_needs_an_http_scheme_and_something_after_it() {
+        for raw in ["http://", "https://", "https:///", "  http://  ", "", "   "] {
+            assert_eq!(normalize_base_url(raw), None, "{raw:?}");
+        }
+        for raw in ["ftp://x.test/v1", "x.test/v1", "localhost:8317", "//x.test"] {
+            assert_eq!(normalize_base_url(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_local_url_is_accepted() {
+        assert_eq!(normalize_base_url("http://a"), Some("http://a".to_string()));
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:8317/v1"),
+            Some("http://127.0.0.1:8317/v1".to_string())
+        );
+    }
+
+    #[test]
+    fn trailing_slashes_and_spaces_go_the_rest_is_kept_as_typed() {
+        assert_eq!(
+            normalize_base_url("  https://x.test/v1///  "),
+            Some("https://x.test/v1".to_string())
+        );
+        // The scheme is matched without regard to case; the text itself is not rewritten.
+        assert_eq!(
+            normalize_base_url("HTTPS://X.TEST/V1/"),
+            Some("HTTPS://X.TEST/V1".to_string())
+        );
+        assert_eq!(
+            normalize_base_url("https://x.test/v1?key=a b"),
+            Some("https://x.test/v1?key=a b".to_string())
+        );
+    }
+
+    #[test]
+    fn a_provider_id_is_a_bare_toml_key_and_a_safe_file_name() {
+        assert_eq!(sanitize_provider_id("a..b"), "a--b");
+        assert_eq!(sanitize_provider_id("_x_"), "_x_");
+        assert_eq!(sanitize_provider_id("Open Router/2"), "open-router-2");
+        assert_eq!(sanitize_provider_id("-lead-and-trail-"), "lead-and-trail");
+        // Letters outside ASCII become dashes; a name made only of them is empty.
+        assert_eq!(sanitize_provider_id("Ünï"), "n");
+        assert_eq!(sanitize_provider_id("提供者"), "");
+        assert_eq!(sanitize_provider_id("../../etc/passwd"), "etc-passwd");
+        assert_eq!(sanitize_provider_id(""), "");
+    }
+
+    #[test]
+    fn sanitizing_twice_changes_nothing() {
+        for raw in ["My Provider!", "a..b", "_x_", "HiBox-2"] {
+            let once = sanitize_provider_id(raw);
+            assert_eq!(sanitize_provider_id(&once), once, "{raw:?}");
+            assert!(
+                once.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'),
+                "{once:?}"
+            );
+        }
     }
 }

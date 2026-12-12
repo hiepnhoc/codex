@@ -127,7 +127,7 @@ const LINE = /^(\d{4}-\d\d-\d\dT[\d:.]+Z?)\s+(INFO|WARN|ERROR|DEBUG|TRACE)\s+(.*
 const ACCOUNT = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 /** Account names in the log are other people's too: show two letters unless asked. */
-export const maskAccounts = (text: string) => text.replace(ACCOUNT, (m) => `${m.slice(0, 2)}…@…`);
+export const maskAccounts = (text: string) => text.replace(ACCOUNT, (m) => `${m.slice(0, Math.min(2, m.indexOf("@")))}…@…`);
 
 export function parseLog(lines: string[]): LogLine[] {
   return lines.map((coloured) => {

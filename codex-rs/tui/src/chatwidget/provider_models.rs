@@ -204,28 +204,25 @@ pub(crate) fn model_matches_filters(filters: Option<&[String]>, slug: &str) -> b
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let Some(first) = parts.next() else {
-        return true;
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let [first, middle @ .., last] = parts.as_slice() else {
+        // No `*` in the pattern: exact match only.
+        return pattern == text;
     };
-    if !text.starts_with(first) {
+    // The text must begin with the first segment and end with the last one, without the
+    // two overlapping (`a*a` does not match `a`). Anchoring the last segment at the end
+    // matters: looking for its first occurrence made `*-sol` miss `gpt-sol-6-sol`.
+    if text.len() < first.len() + last.len() || !text.starts_with(first) || !text.ends_with(last) {
         return false;
     }
-    let mut rest = &text[first.len()..];
-    let mut last: Option<&str> = None;
-    for part in parts {
-        last = Some(part);
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for part in middle {
         match rest.find(part) {
             Some(idx) => rest = &rest[idx + part.len()..],
             None => return false,
         }
     }
-    match last {
-        // No `*` in the pattern: exact match only.
-        None => rest.is_empty(),
-        // Trailing `*` accepts any suffix; otherwise the last segment must end the text.
-        Some(part) => part.is_empty() || rest.is_empty(),
-    }
+    true
 }
 
 #[cfg(test)]
@@ -248,5 +245,51 @@ mod tests {
         assert!(!f(&["gemini-3.8-flash-high"], "gemini-3.8-flash-high-x"));
         assert!(f(&["*-sol"], "gpt-6-sol"));
         assert!(!f(&["*-sol"], "gpt-6-sol-thinking"));
+    }
+
+    fn matches(patterns: &[&str], slug: &str) -> bool {
+        let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+        model_matches_filters(Some(&patterns), slug)
+    }
+
+    #[test]
+    fn a_suffix_pattern_matches_the_end_of_the_slug_even_when_the_suffix_repeats() {
+        // The suffix used to be searched from the left, so its first occurrence hid the last.
+        assert!(matches(&["*-sol"], "gpt-sol-6-sol"));
+        assert!(matches(&["*-high"], "gemini-high-flash-high"));
+        assert!(!matches(&["*-sol"], "gpt-sol-6-luna"));
+    }
+
+    #[test]
+    fn a_pattern_with_a_star_in_the_middle_needs_both_ends() {
+        assert!(matches(&["gpt*mini"], "gpt-5-mini"));
+        assert!(matches(&["gpt*mini"], "gptmini"));
+        assert!(!matches(&["gpt*mini"], "gpt-5-mini-high"));
+        assert!(!matches(&["gpt*mini"], "x-gpt-5-mini"));
+        // The two ends may not share characters.
+        assert!(!matches(&["a*a"], "a"));
+        assert!(matches(&["a*a"], "aa"));
+        assert!(matches(&["claude-*-5*"], "claude-sonnet-5-5"));
+        assert!(matches(&["*a*b*c*"], "xxaxxbxxcxx"));
+        assert!(!matches(&["*a*b*c*"], "xxcxxbxxaxx"));
+    }
+
+    #[test]
+    fn a_lone_star_matches_everything_and_several_patterns_are_alternatives() {
+        assert!(matches(&["*"], ""));
+        assert!(matches(&["*"], "anything"));
+        assert!(matches(&["**"], "anything"));
+        assert!(matches(&["gpt-6*", "*flash*"], "gemini-3.8-flash"));
+        assert!(!matches(&["gpt-6*", "*flash*"], "claude-opus-5-5"));
+        // An exact pattern is not a prefix match.
+        assert!(!matches(&["gpt-6"], "gpt-6-sol"));
+        assert!(matches(&[""], ""));
+        assert!(!matches(&[""], "x"));
+    }
+
+    #[test]
+    fn patterns_and_slugs_compare_without_regard_to_case() {
+        assert!(matches(&["*FLASH*"], "Gemini-3.8-Flash"));
+        assert!(matches(&["KIMI-K3"], "kimi-k3"));
     }
 }

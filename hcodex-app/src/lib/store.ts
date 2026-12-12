@@ -117,7 +117,7 @@ function subscribe(l: () => void) {
 
 // ---------------------------------------------------------------- thread metadata
 
-function stateFromStatus(status: ThreadStatus, prev: ThreadMeta | undefined, isSub: boolean): AgentState {
+export function stateFromStatus(status: ThreadStatus, prev: ThreadMeta | undefined, isSub: boolean): AgentState {
   switch (status.type) {
     case "active":
       return status.activeFlags.length > 0 ? "waiting" : "running";
@@ -132,8 +132,8 @@ function stateFromStatus(status: ThreadStatus, prev: ThreadMeta | undefined, isS
   }
 }
 
-function titleOf(t: Thread): string {
-  const text = (t.name ?? t.preview ?? "").trim().split("\n")[0];
+export function titleOf(t: Thread): string {
+  const text = (t.name ?? t.preview ?? "").trim().split("\n")[0].trimEnd();
   return text || "(untitled)";
 }
 
@@ -203,27 +203,49 @@ function ensureThread(id: string, parentId: string | null = null, patch?: Partia
 // ---------------------------------------------------------------- items
 
 /**
- * The agent runs commands through a shell (`zsh -lc '…'` on macOS, `powershell.exe -Command …`
- * or `cmd.exe /c …` on Windows); show what it actually ran.
+ * The interpreter a command line starts with: its bare name, or its full path. A path with a
+ * space in it (`C:/Program Files/Git/bin/bash.exe`) comes quoted, or from a drive letter on;
+ * its separators are `/` or `\`, the latter sometimes doubled by the quoting.
+ */
+const interpreter = (names: string) => {
+  const exe = `(?:${names})(?:\\.exe)?`;
+  return `(?:"(?:[^"]*[\\\\/])?${exe}"|'(?:[^']*[\\\\/])?${exe}'|(?:[A-Za-z]:[\\\\/]+(?:[^"'\\\\/]+[\\\\/]+)*|[^\\s"']*[\\\\/])?${exe})`;
+};
+const POSIX_SHELL = new RegExp(`^${interpreter("zsh|bash|sh")}\\s+-l?c\\s+([\\s\\S]*)$`);
+const WINDOWS_SHELL = new RegExp(
+  `^${interpreter("powershell|pwsh|cmd")}\\s+(?:-NoProfile\\s+|-NoLogo\\s+|-NonInteractive\\s+|-ExecutionPolicy\\s+\\S+\\s+)*(?:-Command|-c|\\/c)\\s+([\\s\\S]*)$`,
+  "i",
+);
+
+/**
+ * The agent runs commands through a shell (`zsh -lc '…'` on macOS; `powershell.exe -Command …`,
+ * `cmd.exe /c …` or Git Bash's `"C:/Program Files/Git/bin/bash.exe" -lc '…'` on Windows); show
+ * what it actually ran.
  */
 export function displayCommand(command: string): string {
-  const posix = command.match(/^(?:\S*\/)?(?:zsh|bash|sh)\s+-l?c\s+(['"])([\s\S]*)\1$/);
-  if (posix) return posix[2];
-  const win = command.match(/^"?(?:[A-Za-z]:\\+(?:[^"\\]+\\+)*)?(?:powershell|pwsh|cmd)(?:\.exe)?"?\s+(?:-NoProfile\s+|-NoLogo\s+|-NonInteractive\s+|-ExecutionPolicy\s+\S+\s+)*(?:-Command|-c|\/c)\s+([\s\S]*)$/i);
+  const posix = POSIX_SHELL.exec(command);
+  if (posix) {
+    // The script is one argument: quoted, or a single word. Anything else is not this wrapper.
+    const script = posix[1].trim();
+    const quoted = script.match(/^(['"])([\s\S]*)\1$/);
+    if (quoted) return quoted[2];
+    return /^[^\s'"]+$/.test(script) ? script : command;
+  }
+  const win = WINDOWS_SHELL.exec(command);
   if (!win) return command;
   const inner = win[1].trim();
   const quoted = inner.match(/^(['"])([\s\S]*)\1$/);
   return quoted ? quoted[2] : inner;
 }
 
-function activityOf(item: ThreadItem): string | null {
+export function activityOf(item: ThreadItem): string | null {
   switch (item.type) {
     case "commandExecution":
       return `$ ${displayCommand(item.command)}`;
     case "agentMessage":
-      return item.text ? item.text.trim().split("\n")[0] : null;
+      return item.text ? item.text.trim().split("\n")[0].trimEnd() : null;
     case "fileChange":
-      return item.changes.length ? `edit ${item.changes.map((c) => c.path.split("/").pop()).join(", ")}` : null;
+      return item.changes.length ? `edit ${item.changes.map((c) => c.path.split(/[\\/]/).pop()).join(", ")}` : null;
     case "mcpToolCall":
       return `tool ${item.server}.${item.tool}`;
     default:
@@ -417,7 +439,7 @@ const permissionsFor = (kind: SessionKind | undefined) => (kind === "chat" ? CHA
  * provider; on any other provider that name does not exist and every spawn fails, so sub-agents
  * of such a session default to the session's own model.
  */
-function configOverrides(choice: ModelChoice | null, defaultProvider: string) {
+export function configOverrides(choice: ModelChoice | null, defaultProvider: string) {
   if (!choice?.model || !choice.provider || choice.provider === defaultProvider) return {};
   return { config: { "agents.default_subagent_model": choice.model } };
 }
