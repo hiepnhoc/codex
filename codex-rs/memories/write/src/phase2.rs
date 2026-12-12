@@ -17,10 +17,12 @@ use crate::workspace::validate_consolidation_artifacts_for_version;
 use crate::workspace::write_workspace_diff;
 use codex_config::Constrained;
 use codex_core::config::Config;
+use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_features::Feature;
 use codex_model_provider::ModelProvider;
 use codex_protocol::MemoryVersion;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AgentStatus;
@@ -52,6 +54,26 @@ pub async fn run(
     config: Arc<Config>,
     parent_permission_profile: PermissionProfile,
 ) {
+    // hcodex: on Windows without the sandbox backend, the agent of a sandboxed session is
+    // refused every command and every patch, so the run could only spend a request and end
+    // in `failed_agent`. The job stays unclaimed: a session with the Windows sandbox on, or
+    // with full access, picks it up.
+    if crate::hcodex::consolidation_agent_cannot_act(
+        cfg!(windows),
+        WindowsSandboxLevel::from_config(config.as_ref()),
+        &parent_permission_profile,
+    ) {
+        tracing::warn!(
+            "memory consolidation skipped: on Windows it needs the sandbox ([windows] sandbox = \"unelevated\") or a full-access session"
+        );
+        context.counter(
+            MEMORY_PHASE_TWO_JOBS,
+            /*inc*/ 1,
+            &[("status", "skipped_no_windows_sandbox")],
+        );
+        return;
+    }
+
     let phase_two_e2e_timer = context.start_timer(MEMORY_PHASE_TWO_E2E_MS);
 
     let Some(db) = context.memory_store().await else {
@@ -95,7 +117,7 @@ pub async fn run(
     }
 
     // 3. Build the locked-down config used by the consolidation agent.
-    let Some(agent_config) = agent::get_config(
+    let Some(mut agent_config) = agent::get_config(
         config.as_ref(),
         parent_permission_profile,
         context.provider(),
@@ -105,6 +127,18 @@ pub async fn run(
         job::failed(context.as_ref(), &db, &claim, "failed_sandbox_policy").await;
         return;
     };
+    // hcodex: on a provider that is not OpenAI's, `gpt-6.1-terra` is used only when the
+    // provider lists it; otherwise the agent runs on the session's model.
+    agent_config.model = Some(
+        context
+            .hcodex_memory_model(
+                config.as_ref(),
+                config.memories.consolidation_model.as_deref(),
+                context.provider().memory_consolidation_preferred_model(),
+                codex_model_provider::DEFAULT_MEMORY_CONSOLIDATION_PREFERRED_MODEL,
+            )
+            .await,
+    );
 
     // 4. Load current DB-backed Phase 2 inputs.
     let raw_memories = match db
@@ -427,6 +461,9 @@ mod agent {
             }
 
             let artifacts_valid = if agent_completed {
+                // hcodex: Windows PowerShell 5.1 writes text with a byte-order mark, which
+                // would fail the `v1` first-line check on an otherwise valid summary.
+                crate::hcodex::strip_bom_from_artifacts(&memory_root).await;
                 match validate_consolidation_artifacts_for_version(&memory_root, version).await {
                     Ok(()) => true,
                     Err(err) => {

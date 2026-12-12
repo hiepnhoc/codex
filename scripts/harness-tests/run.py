@@ -38,6 +38,7 @@ AREAS = {
     "PV": "providers, profiles, credentials",
     "AG": "sub-agents",
     "AS": "app-server contract of the desktop app",
+    "MM": "memories: summary, background models, Windows",
     "SC": "scripts and shipped files",
     "BN": "harness bench: pure functions and task checkers",
     "HL": "the test library itself",

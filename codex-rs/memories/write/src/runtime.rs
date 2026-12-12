@@ -30,6 +30,7 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::openai_models::ModelOrigin;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
@@ -265,6 +266,46 @@ impl MemoryStartupContext {
 
     pub(crate) fn provider(&self) -> &dyn ModelProvider {
         self.provider.as_ref()
+    }
+
+    /// hcodex: the model a background memory job runs on.
+    ///
+    /// Upstream names a model id of OpenAI's whatever the provider is. That stays true for
+    /// the built-in backends and for a provider that picks its own id; on any other
+    /// provider the id is used only when the session's catalog found it there, and the
+    /// session's own model otherwise. See [`crate::hcodex::memory_model`].
+    pub(crate) async fn hcodex_memory_model(
+        &self,
+        config: &Config,
+        configured: Option<&str>,
+        preferred: &str,
+        upstream_default: &str,
+    ) -> String {
+        let info = self.provider.info();
+        let provider_chose_preferred = preferred != upstream_default
+            || info.is_openai()
+            || info.is_amazon_bedrock()
+            || info.is_gcp();
+        let (preferred_origin, session_model) = if configured.is_some() || provider_chose_preferred
+        {
+            // Decided without the catalog.
+            (ModelOrigin::Synthetic, String::new())
+        } else {
+            let preferred_origin = self
+                .thread
+                .model_info(preferred, &config.to_models_manager_config())
+                .await
+                .origin;
+            let config_snapshot = self.thread.config_snapshot().await;
+            (preferred_origin, config_snapshot.model)
+        };
+        crate::hcodex::memory_model(
+            configured,
+            preferred,
+            provider_chose_preferred,
+            preferred_origin,
+            &session_model,
+        )
     }
 
     pub(crate) fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) {
