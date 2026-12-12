@@ -689,10 +689,27 @@ Lỗi tìm được khi viết test (đều đã sửa, đều có test khóa l�
 | App: lệnh qua Git Bash hiện cả wrapper, tên file từ đường dẫn `C:\…`, che email `a@b.co`, `## Using C#` mất dấu `#` | `hcodex-app/src/lib/*.ts`, `Markdown.tsx` | Hiển thị sai trên Windows |
 
 Chặn lỗi CRLF ở ba tầng: hàm chuẩn hoá về LF trước khi tìm đoạn; `.gitattributes` ép
-`* text=auto eol=lf` (cây cũ cần `git checkout-index -f -a` một lần); test `RQ23` trong suite
+`* text=auto eol=lf` (cây cũ cần `git rm --cached -r -q . && git reset --hard -q` một lần, trên cây đã commit hết); test `RQ23` trong suite
 đòi prompt nền dài hơn 5.000 ký tự, không có `\r`, chạy trên đúng binary Windows trước khi
 phát hành. Thêm cho model yếu: tham số của `apply_patch` đặt tên khác `input` (`patch`,
 `content`) vẫn được nhận khi nó là trường chuỗi duy nhất.
+
+## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
+
+Đo lại 7 model trên bản có system prompt đầy đủ (chi tiết:
+`scripts/harness-bench/REPORT-2026-12-12.md`). Ba model mạnh vẫn 8/8; model rẻ không khá lên
+nhờ prompt (kimi-k3 7/8, glm-5 6/8, minimax-m2.5 6/8, deepseek-3.2 4/8): lỗi 130 ký tự là lỗi
+thật nhưng không phải lý do model rẻ rớt.
+
+Đọc rollout các lần rớt của deepseek thấy một kiểu harness đỡ được: dòng context của patch
+không có dấu cách đầu dòng. Dòng thụt lề vẫn parse, dòng ở cột 0 (`}`, `def f():`) thì bị
+`invalid hunk`; model gửi lại đúng patch đó ba lần rồi xoá nhầm một dòng. Sửa ở
+`core/src/tools/apply_patch_compat.rs` (`prefix_bare_context_lines`): trong hunk `Update File`,
+dòng không có prefix nào được coi là context. Test: 5 unit test mới cạnh file, `RQ24` trong suite.
+
+Test upstream `model_picker_restores_provider_models_and_ignores_late_replies` hỏng trong fork
+vì ghi cứng provider `openai` trong khi mặc định của fork là `local-proxy` (catalog của test
+khoá theo provider cấu hình): sửa ở test, nhóm TUI lại lọc theo `provider_models`.
 
 ## Hàng rào cho harness: bộ test chạy ở mọi nơi binary được build (05/12/2026)
 

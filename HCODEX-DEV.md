@@ -118,7 +118,7 @@ Ba bẫy đã từng dính:
 
 - **Xuống dòng CRLF.** File nhúng vào binary bằng `include_str!` (prompt, template, grammar)
   phải là LF. `.gitattributes` ép `eol=lf`; nếu checkout cũ còn CRLF thì chạy
-  `git checkout-index -f -a` trên cây sạch. Bản Windows 0.1.5/0.1.6 gửi system prompt 130 ký
+  `git rm --cached -r -q . && git reset --hard -q` trên cây sạch (đã commit hết). Bản Windows 0.1.5/0.1.6 gửi system prompt 130 ký
   tự vì lỗi này (test RQ23 và unit test của `local_proxy_models.rs` giờ chặn nó).
 - **Test bị skip trên một hệ điều hành** thì lỗi chỉ lộ trên hệ kia. Trước khi `skipIf`, tìm
   cách chạy được ở cả hai (RQ10 từng skip trên Windows và che một lỗi thật).
