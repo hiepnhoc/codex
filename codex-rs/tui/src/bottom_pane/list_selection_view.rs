@@ -1599,7 +1599,12 @@ impl BottomPaneView for ListSelectionView {
 
 impl Renderable for ListSelectionView {
     fn cursor_pos(&self, _area: Rect) -> Option<(u16, u16)> {
-        if self.on_demand_search_active() || self.search_editor.is_some() {
+        // hcodex: a visible filter line owns the cursor, so an input method draws the text it is
+        // still composing there instead of after the last row.
+        if self.on_demand_search_active()
+            || self.search_editor.is_some()
+            || self.search_field_visible()
+        {
             self.search_cursor.get()
         } else {
             None
@@ -1866,6 +1871,15 @@ impl Renderable for ListSelectionView {
                 )));
             } else {
                 Line::from(query_span).render(search_area, buf);
+                // hcodex: the cursor sits after the typed filter text.
+                let cursor_offset = self
+                    .search_query
+                    .width()
+                    .min(usize::from(search_area.width.saturating_sub(/*rhs*/ 1)));
+                self.search_cursor.set(Some((
+                    search_area.x.saturating_add(cursor_offset as u16),
+                    search_area.y,
+                )));
             }
         }
 
@@ -3630,3 +3644,7 @@ mod tests {
 #[cfg(test)]
 #[path = "selection_picker_tests.rs"]
 mod picker_tests;
+
+#[cfg(test)]
+#[path = "search_cursor_hcodex_tests.rs"]
+mod search_cursor_hcodex_tests;
