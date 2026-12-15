@@ -61,13 +61,13 @@ run_app() {
     cd "$ROOT/hcodex-app" || exit 1
     [[ -d node_modules/vitest ]] || pnpm install --frozen-lockfile || exit 1
     pnpm test || exit 1
-    # The app's own type check needs src/protocol, generated from an installed hcodex.
+    # Both type checks need src/protocol, generated from an installed hcodex: the tests import
+    # the app's sources. Without it, SC07 of the harness suite does them against a built binary.
     if [[ -d src/protocol ]]; then
-      pnpm exec tsc --noEmit || exit 1
+      pnpm exec tsc --noEmit && pnpm exec tsc --noEmit -p tests
     else
-      echo "skipped the app type check: src/protocol is not generated (pnpm gen:protocol needs hcodex)"
+      echo "skipped the type checks: src/protocol is not generated (pnpm gen:protocol needs hcodex)"
     fi
-    pnpm exec tsc --noEmit -p tests
   )
 }
 
