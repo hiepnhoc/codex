@@ -133,5 +133,11 @@ class Scripts(HarnessTest):
         pnpm = shutil.which("pnpm") or "pnpm"
         generated = subprocess.run([node, "scripts/gen-protocol.mjs"], cwd=APP, env=env, capture_output=True, text=True, timeout=180)
         self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
-        checked = subprocess.run([pnpm, "-s", "exec", "tsc", "--noEmit"], cwd=APP, env=env, capture_output=True, text=True, timeout=300)
-        self.assertEqual(checked.returncode, 0, (checked.stdout + checked.stderr)[-3000:])
+        projects = {"app": []}
+        # The app's unit tests import vitest, which an older install may not have yet.
+        if os.path.isdir(os.path.join(APP, "node_modules", "vitest")):
+            projects["tests"] = ["-p", "tests"]
+        for name, args in projects.items():
+            with self.subTest(project=name):
+                checked = subprocess.run([pnpm, "-s", "exec", "tsc", "--noEmit", *args], cwd=APP, env=env, capture_output=True, text=True, timeout=300)
+                self.assertEqual(checked.returncode, 0, (checked.stdout + checked.stderr)[-3000:])
