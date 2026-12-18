@@ -406,6 +406,23 @@ async fn run_compact_task_inner_impl(
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
             }
+            // hcodex: compaction resends the whole history, blocked requests included.
+            Err(e)
+                if crate::hcodex_blocked_turn::compaction_hit_blocked_turn(
+                    &e,
+                    history.annotated_items(),
+                    turn_context.provider.info().requires_openai_auth,
+                ) =>
+            {
+                let marker =
+                    crate::hcodex_blocked_turn::mark_earlier_blocked_turns(&sess, &turn_context)
+                        .await;
+                history.record_items(
+                    &[marker],
+                    turn_context.model_info().truncation_policy.into(),
+                );
+                retry_state = ResponsesStreamRetryState::default();
+            }
             Err(e) => {
                 handle_response_stream_error(
                     &mut retry_state,
@@ -768,7 +785,12 @@ pub(crate) fn build_compacted_history(
 ) -> Vec<ResponseItemEnvelope> {
     build_compacted_history_with_limit(
         &ActiveInputContext::from_history(history),
-        history.annotated_items(),
+        // hcodex: compaction keeps user messages verbatim; a blocked one must not come back.
+        &{
+            let mut items = history.annotated_items().to_vec();
+            crate::hcodex_blocked_turn::remove_blocked_turns(&mut items);
+            items
+        },
         summary_text,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
         &history.file_audio_durations,

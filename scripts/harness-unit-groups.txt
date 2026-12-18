@@ -6,7 +6,7 @@
 # Lines starting with # and blank lines are ignored.
 
 # Turn-level behaviour against a mock provider: overload/rate-limit retry, model overrides.
--p codex-core --test all -- hcodex_overload_retry model_overrides first_turn_model_change
+-p codex-core --test all -- hcodex_blocked_turn hcodex_overload_retry model_overrides first_turn_model_change
 
 # Core: tool flattening, freeform-as-function routing, patch repair, nudges, retry wording,
 # roles on another provider, the turn meter.

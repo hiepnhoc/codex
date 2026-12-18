@@ -1295,6 +1295,13 @@ pub(crate) async fn run_turn(
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
                 let mut error_event = terminal_error_event(&e, /*message_prefix*/ None);
+                // hcodex: a blocked turn must not block every later one.
+                if let Some(message) =
+                    crate::hcodex_blocked_turn::set_aside_blocked_turn(&sess, &turn_context, &e)
+                        .await
+                {
+                    error_event.message = message;
+                }
                 if crate::compact_audio::combined_limit(e.details()) {
                     error_event.message.push_str(
                         " Please shorten the recordings or send fewer recordings together.",

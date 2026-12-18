@@ -153,6 +153,14 @@ pub(crate) async fn handle_response_stream_error(
             &[ContextualUserFragment::into(guidance)],
         )
         .await;
+        // hcodex: the guidance gets one chance; more attempts resend the same blocked history.
+        if crate::hcodex_blocked_turn::content_filter_retries_exhausted(
+            &err,
+            retry_state.retries,
+            turn_context.provider.info().requires_openai_auth,
+        ) {
+            return Err(err);
+        }
     }
     let (operation, phase) = match request {
         ResponsesStreamRequest::Sampling => (RetryOperation::Sampling, None),
