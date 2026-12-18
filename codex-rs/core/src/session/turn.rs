@@ -1096,6 +1096,13 @@ pub(crate) async fn run_turn(
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
                 let mut error_event = e.to_error_event(/*message_prefix*/ None);
+                // hcodex: a blocked turn must not block every later one.
+                if let Some(message) =
+                    crate::hcodex_blocked_turn::set_aside_blocked_turn(&sess, &turn_context, &e)
+                        .await
+                {
+                    error_event.message = message;
+                }
                 if matches!(e.details(), CodexErrorDetails::InvalidAudioInput { .. })
                     || turn_context
                         .extension_data

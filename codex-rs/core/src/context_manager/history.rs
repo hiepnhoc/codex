@@ -1320,6 +1320,9 @@ impl ContextManager {
     pub(crate) fn normalize_history(&mut self, input_modalities: &[InputModality]) {
         let items = Arc::make_mut(&mut self.items);
 
+        // hcodex: turns the provider's content filter blocked stay out of every prompt.
+        crate::hcodex_blocked_turn::remove_blocked_turns(items);
+
         // all function/tool calls must have a corresponding output
         normalize::ensure_call_outputs_present(items, self.restored_through_sequence);
 
