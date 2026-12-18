@@ -39,6 +39,7 @@ AREAS = {
     "AG": "sub-agents",
     "AS": "app-server contract of the desktop app",
     "MM": "memories: summary, background models, Windows",
+    "SK": "skills: listing, trigger phrases, home isolation",
     "SC": "scripts and shipped files",
     "BN": "harness bench: pure functions and task checkers",
     "HL": "the test library itself",

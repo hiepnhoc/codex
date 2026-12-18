@@ -15,6 +15,9 @@ def answer(request_id, result):
     sys.stdout.flush()
 
 
+# MCP is UTF-8 on the wire; Windows would read stdin in the console code page.
+sys.stdin.reconfigure(encoding="utf-8")
+
 for line in sys.stdin:
     try:
         message = json.loads(line)
