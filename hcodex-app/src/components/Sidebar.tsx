@@ -1,18 +1,25 @@
 import type { ReactNode } from "react";
 import type { SessionKind } from "../lib/store";
 import type { Thread } from "../protocol/v2/Thread";
+import { isWindows } from "../lib/platform";
 import { Icon, Logo, type IconName } from "./Icon";
 import { Sessions } from "./Sessions";
 
-export type Page = "plugins" | "skills" | "mcp" | "providers" | "proxies";
+export type Page = "plugins" | "skills" | "mcp" | "providers" | "hibox" | "proxies";
 
 const NAV: Array<{ page: Page; label: string; icon: IconName }> = [
   { page: "plugins", label: "Plugins", icon: "plug" },
   { page: "skills", label: "Skills", icon: "book" },
   { page: "mcp", label: "MCP servers", icon: "tool" },
   { page: "providers", label: "Providers", icon: "server" },
+  { page: "hibox", label: "Hibox", icon: "globe" },
   { page: "proxies", label: "Proxies", icon: "pulse" },
 ];
+
+/** The entries this machine can use: the Proxies page drives launchd jobs, which only macOS has. */
+export function navPages(windows: boolean): Page[] {
+  return NAV.map((n) => n.page).filter((p) => !(windows && p === "proxies"));
+}
 
 type Props = {
   kind: SessionKind;
@@ -34,6 +41,7 @@ type Props = {
 /** Left column: Chat/Code switch, new session, extensions, then workspaces or chat history. */
 export function Sidebar(props: Props) {
   const { kind, onKind, page, onPage, onNew } = props;
+  const shown = navPages(isWindows);
 
   return (
     <aside className="sidebar">
@@ -54,7 +62,7 @@ export function Sidebar(props: Props) {
       </button>
 
       <nav className="nav">
-        {NAV.map((n) => (
+        {NAV.filter((n) => shown.includes(n.page)).map((n) => (
           <div key={n.page} className={`nav-row ${page === n.page ? "selected" : ""}`} onClick={() => onPage(page === n.page ? null : n.page)}>
             <Icon name={n.icon} /> {n.label}
           </div>
