@@ -8,6 +8,7 @@ import type { PluginListResponse } from "../protocol/v2/PluginListResponse";
 import type { PluginSummary } from "../protocol/v2/PluginSummary";
 import type { SkillMetadata } from "../protocol/v2/SkillMetadata";
 import type { SkillsListResponse } from "../protocol/v2/SkillsListResponse";
+import { HiboxPage } from "./HiboxPage";
 import { Icon } from "./Icon";
 import { ProxiesPage } from "./ProxiesPage";
 import type { Page } from "./Sidebar";
@@ -17,6 +18,7 @@ const TITLES: Record<Page, string> = {
   skills: "Skills",
   mcp: "MCP servers",
   providers: "Providers",
+  hibox: "Hibox",
   proxies: "Proxies",
 };
 
@@ -37,11 +39,12 @@ export function Pages({ page, cwd, home, catalog, onClose }: Props) {
           <Icon name="refresh" />
         </button>
       </header>
-      <div className="page-body">
+      <div className={page === "hibox" ? "page-body page-frame" : "page-body"}>
         {page === "skills" && <SkillsPage key={reload} cwd={cwd} force={reload > 0} />}
         {page === "plugins" && <PluginsPage key={reload} cwd={cwd} />}
         {page === "mcp" && <McpPage key={reload} />}
         {page === "providers" && <ProvidersPage key={reload} catalog={catalog} />}
+        {page === "hibox" && <HiboxPage key={reload} />}
         {page === "proxies" && <ProxiesPage key={reload} home={home} />}
       </div>
     </section>

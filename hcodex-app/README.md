@@ -62,8 +62,14 @@ Three columns: sidebar, conversation, workspace pane.
   `src-tauri` with `rustup override set`), WebView2 (built into Windows 11), and Git for
   Windows at `C:\Program Files\Git`: the Changes tab and the file search run their POSIX
   scripts through its `bin/bash.exe` (`src/lib/platform.ts`). The Terminal pane opens
-  PowerShell there instead of zsh. The Proxies page's start/stop/status is launchd-only
-  (macOS); the Accounts and Settings tabs work anywhere Fusebox answers on 127.0.0.1:8317.
+  PowerShell there instead of zsh. The Proxies page drives launchd jobs, so it is left out
+  of the sidebar on Windows.
+
+The **Hibox** page shows the dashboard that the proxy behind the `hibox` provider serves at
+the root of its address (accounts, a key per tool with its limits, models, usage, config):
+the provider's base URL without its `/v1`. It is a sandboxed frame; the dashboard asks for
+its management key itself and keeps it in its own storage, the app stores no key
+(`src/lib/hibox.ts`, `src/components/HiboxPage.tsx`).
 
 ## Run
 
