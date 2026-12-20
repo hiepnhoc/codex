@@ -17,9 +17,10 @@ use codex_exec_server::LOCAL_FS;
 use codex_protocol::protocol::SkillScope;
 use codex_skills::system_cache_root_dir;
 use codex_utils_absolute_path::AbsolutePathBuf;
+// hcodex: `USERPROFILE` is honoured on Windows, the way `HOME` is elsewhere.
+use codex_utils_home_dir::user_home_dir as home_dir;
 use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::PluginSkillRoot;
-use dirs::home_dir;
 use futures::StreamExt;
 use toml::Value as TomlValue;
 

@@ -5,7 +5,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_core::config::Config;
-use dirs::home_dir;
+// hcodex: the same home as the skills loader (`USERPROFILE` is honoured on Windows).
+use codex_utils_home_dir::user_home_dir as home_dir;
 
 const MAX_TRUSTED_SKILLS: usize = 16;
 const MAX_TRUSTED_SKILL_PATH_BYTES: usize = 512;
