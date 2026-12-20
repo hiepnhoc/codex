@@ -73,15 +73,17 @@ grep -rIn -i hcodex --include=*.rs codex-rs | grep -v target
 scripts/harness-unit.sh            # mọi unit test: py, app, rust
 scripts/harness-unit.sh py app     # vài chục giây, không build gì
 scripts/harness-unit.sh rust       # vài phút tới vài chục phút (lần đầu biên dịch)
+scripts/harness-unit.sh desktop    # phần Rust của app desktop (biên dịch Tauri; không nằm trong lượt mặc định)
 scripts/harness-test.sh [binary]   # bộ test từ bên ngoài, trên binary thật
 ```
 
 | Lớp | Test cái gì | Ở đâu | Khi nào chạy |
 |---|---|---|---|
 | `py` | Chấm điểm của bench, thư viện test, installer với một release giả trên 127.0.0.1 | `scripts/harness-tests/test_*_unit.py` (mã BN, HL, IN) | Sửa `scripts/` |
-| `app` | Mọi hàm thuần của app trên cả Windows lẫn macOS, rồi type-check | `hcodex-app/tests/*.test.ts` (vitest) | Sửa `hcodex-app/` |
+| `app` | Thư viện của app (hàm thuần, client JSON-RPC, hai transport, store nhận notification) trong node; từng component render trong jsdom: trạng thái hiển thị, thao tác của người dùng và request nó gây ra; rồi type-check | `hcodex-app/tests/*.test.ts` (thư viện), `<Component>.ui.test.tsx` (component), `tests/dom.ts` (vitest + Testing Library) | Sửa `hcodex-app/` |
+| `desktop` | Phần Rust của app: chọn binary và home, chuyển output của app-server thành event, ghi request | `hcodex-app/src-tauri/src/tests.rs` | Sửa `hcodex-app/src-tauri/` |
 | `rust` | Từng bản vá harness trong lõi và TUI | cạnh file được vá, tên `*hcodex*tests*.rs`; nhóm ở `scripts/harness-unit-groups.txt` | Sửa `codex-rs/` |
-| suite | Hành vi của **binary**: request gửi provider, retry, catalog, sub-agent, hợp đồng app-server | `scripts/harness-tests/test_*.py` (mã ID, RQ, TN, RT, MD, PV, AG, AS, SC) | Sau khi build |
+| suite | Hành vi của **binary**: request gửi provider, retry, catalog, sub-agent, hợp đồng app-server | `scripts/harness-tests/test_*.py` (mã ID, RQ, TN, RT, MD, PV, AG, AS, MM, SK, PL, SC) | Sau khi build |
 
 Unit test trả lời "hàm này đúng chưa" trong vài giây; suite trả lời "binary sắp phát hành có
 làm đúng với provider không". Cả hai chạy trên CI mỗi lần push `my-harness`

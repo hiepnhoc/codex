@@ -4,7 +4,9 @@
 //! Webview -> Rust: `rpc_send(line)` writes one JSON line to app-server stdin.
 //! Rust -> Webview: every stdout line is emitted as the `codex-rpc` event.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
@@ -25,42 +27,119 @@ struct ServerInfo {
 }
 
 /// The user's home directory on macOS/Linux (`HOME`) and Windows (`USERPROFILE`).
-fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
+fn home_dir() -> Option<PathBuf> {
+    home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
 }
 
-fn default_codex_bin() -> String {
-    if let Ok(v) = std::env::var("CODEX_BIN") {
-        return v;
+fn home_from(home: Option<OsString>, userprofile: Option<OsString>) -> Option<PathBuf> {
+    home.or(userprofile).map(PathBuf::from)
+}
+
+fn exe_name(windows: bool) -> &'static str {
+    if windows {
+        "hcodex.exe"
+    } else {
+        "hcodex"
     }
-    let exe = if cfg!(windows) { "hcodex.exe" } else { "hcodex" };
-    // The installed harness (`~/.hcodex/bin`, where the install scripts and the sync script
-    // put it), its symlink in `~/.cargo/bin`, then this checkout's own release build, then PATH.
+}
+
+/// Where the harness binary may be, best first: the installed harness (`~/.hcodex/bin`, where
+/// the install scripts and the sync script put it), its symlink in `~/.cargo/bin`, then this
+/// checkout's own release build.
+fn bin_candidates(home: Option<&Path>, checkout: &Path, exe: &str) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(home) = home_dir() {
+    if let Some(home) = home {
         candidates.push(home.join(".hcodex").join("bin").join(exe));
         candidates.push(home.join(".cargo").join("bin").join(exe));
     }
-    candidates.push(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../codex-rs/target/release")
-            .join(exe),
-    );
+    candidates.push(checkout.join("../../codex-rs/target/release").join(exe));
+    candidates
+}
+
+/// `CODEX_BIN` when set, else the first candidate that exists, else `hcodex` from PATH.
+fn pick_codex_bin(
+    from_env: Option<String>,
+    candidates: Vec<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> String {
+    if let Some(v) = from_env {
+        return v;
+    }
     candidates
         .into_iter()
-        .find(|candidate| candidate.exists())
+        .find(|candidate| exists(candidate))
         .map(|candidate| candidate.display().to_string())
         .unwrap_or_else(|| "hcodex".to_string())
 }
 
-fn default_codex_home() -> Option<String> {
-    if let Ok(v) = std::env::var("CODEX_HOME") {
+fn default_codex_bin() -> String {
+    let home = home_dir();
+    let candidates = bin_candidates(
+        home.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        exe_name(cfg!(windows)),
+    );
+    pick_codex_bin(std::env::var("CODEX_BIN").ok(), candidates, Path::exists)
+}
+
+/// `CODEX_HOME` when set, else `~/.hcodex` when it exists, else whatever the binary defaults to.
+fn pick_codex_home(
+    from_env: Option<String>,
+    home: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    if let Some(v) = from_env {
         return Some(v);
     }
-    let candidate = home_dir()?.join(".hcodex");
-    candidate.exists().then(|| candidate.display().to_string())
+    let candidate = home?.join(".hcodex");
+    exists(&candidate).then(|| candidate.display().to_string())
+}
+
+fn default_codex_home() -> Option<String> {
+    pick_codex_home(
+        std::env::var("CODEX_HOME").ok(),
+        home_dir().as_deref(),
+        Path::exists,
+    )
+}
+
+/// Hands each line of the server's output to `emit`, until the stream ends or cannot be read.
+/// A line that is not valid UTF-8 is passed on with the bad bytes replaced: giving up there
+/// would close the pipe under a server that is still running. Blank lines are passed on only
+/// when `keep_blank` is set (log output has them, the JSON-RPC stream must not).
+fn forward_lines(mut reader: impl BufRead, keep_blank: bool, mut emit: impl FnMut(String)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if keep_blank || !line.trim().is_empty() {
+            emit(line.into_owned());
+        }
+    }
+}
+
+/// One JSON-RPC message per line: the line, a newline, and a flush so the server sees it now.
+fn write_line(out: &mut impl Write, line: &str) -> std::io::Result<()> {
+    out.write_all(line.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// The folder a new window opens: `HCODEX_APP_CWD`, else where the app was started, else `/`.
+fn pick_cwd(from_env: Option<String>, current: Option<PathBuf>) -> String {
+    from_env
+        .or_else(|| current.map(|p| p.display().to_string()))
+        .unwrap_or_else(|| "/".into())
 }
 
 /// Start (or restart) the app-server child process.
@@ -96,24 +175,18 @@ fn start_server(
     // stdout: one JSON-RPC message per line -> `codex-rpc` event
     let app_out = app.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(l) if !l.trim().is_empty() => {
-                    let _ = app_out.emit("codex-rpc", l);
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
+        forward_lines(BufReader::new(stdout), false, |line| {
+            let _ = app_out.emit("codex-rpc", line);
+        });
         let _ = app_out.emit("codex-exit", ());
     });
 
     // stderr: tracing logs -> `codex-log` event
     let app_err = app.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        forward_lines(BufReader::new(stderr), true, |line| {
             let _ = app_err.emit("codex-log", line);
-        }
+        });
     });
 
     *state.stdin.lock().unwrap() = Some(stdin);
@@ -141,19 +214,15 @@ fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
 fn rpc_send(state: State<'_, ServerState>, line: String) -> Result<(), String> {
     let mut guard = state.stdin.lock().unwrap();
     let stdin = guard.as_mut().ok_or("app-server not running")?;
-    stdin
-        .write_all(line.as_bytes())
-        .and_then(|_| stdin.write_all(b"\n"))
-        .and_then(|_| stdin.flush())
-        .map_err(|e| format!("write failed: {e}"))
+    write_line(stdin, &line).map_err(|e| format!("write failed: {e}"))
 }
 
 #[tauri::command]
 fn default_cwd() -> String {
-    std::env::var("HCODEX_APP_CWD")
-        .ok()
-        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()))
-        .unwrap_or_else(|| "/".into())
+    pick_cwd(
+        std::env::var("HCODEX_APP_CWD").ok(),
+        std::env::current_dir().ok(),
+    )
 }
 
 /// Frontend console/error forwarding so `pnpm tauri dev` shows webview problems on stderr.
@@ -183,3 +252,6 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+#[cfg(test)]
+mod tests;

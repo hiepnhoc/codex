@@ -40,6 +40,7 @@ AREAS = {
     "AS": "app-server contract of the desktop app",
     "MM": "memories: summary, background models, Windows",
     "SK": "skills: listing, trigger phrases, home isolation",
+    "PL": "plugins: marketplace, install, skills, MCP, hook approval",
     "SC": "scripts and shipped files",
     "BN": "harness bench: pure functions and task checkers",
     "HL": "the test library itself",

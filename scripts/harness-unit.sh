@@ -7,7 +7,11 @@
 #   (no layer)   all of them, in the order below
 #   py           Python: bench scoring, the suite's own library, installers against a fake
 #                release (seconds)
-#   app          hcodex-app: vitest over the pure TypeScript, then the type check (seconds)
+#   app          hcodex-app: vitest over the libraries (node) and the components (jsdom), then
+#                the type check (under a minute)
+#   desktop      hcodex-app's Tauri backend: `cargo test` in hcodex-app/src-tauri. Not part of
+#                the default run: it compiles Tauri, which on Linux needs the WebKitGTK
+#                development packages.
 #   rust         the harness patches in codex-rs (minutes; the first run compiles the crates)
 #
 # Environment:
@@ -71,6 +75,14 @@ run_app() {
   )
 }
 
+run_desktop() {
+  note "desktop: the Tauri backend of hcodex-app"
+  command -v cargo >/dev/null 2>&1 || { echo "cargo is not installed (https://rustup.rs)"; return 1; }
+  # `tauri::generate_context!` embeds the built frontend, so the folder has to exist.
+  [[ -d "$ROOT/hcodex-app/dist" ]] || mkdir -p "$ROOT/hcodex-app/dist"
+  (cd "$ROOT/hcodex-app/src-tauri" && cargo test -q -j "${BUILD_JOBS:-4}")
+}
+
 run_rust() {
   note "rust: harness patches in codex-rs"
   command -v cargo >/dev/null 2>&1 || { echo "cargo is not installed (https://rustup.rs)"; return 1; }
@@ -96,7 +108,8 @@ for layer in "${layers[@]}"; do
     py) run_py ;;
     app) run_app ;;
     rust) run_rust ;;
-    *) echo "unknown layer '$layer' (py, app, rust)"; exit 2 ;;
+    desktop) run_desktop ;;
+    *) echo "unknown layer '$layer' (py, app, rust, desktop)"; exit 2 ;;
   esac
   finish "$layer" $? $((SECONDS - started))
 done

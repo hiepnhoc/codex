@@ -114,6 +114,60 @@ class Scripts(HarnessTest):
         risky = re.compile(r"(^|/)(config\.yaml|\.env|auth\.json)$|\.(pem|key|token|sqlite3)(-wal|-shm)?$")
         self.assertEqual([path for path in done.stdout.splitlines() if risky.search(path)], [])
 
+    def test_SC12_update_checks_point_at_the_harness_releases(self):
+        """The TUI's update check and `hcodex doctor` both ask the fork's GitHub releases and read `hcodex-v<version>` tags (the TUI module is compiled in release builds only, so no unit test sees it)."""
+        releases = "https://api.github.com/repos/hiepnhoc/codex/releases/latest"
+        rust = os.path.join(REPO, "codex-rs")
+        for relative, tag_parser in (
+            ("tui/src/updates.rs", "tui/src/update_versions.rs"),
+            ("cli/src/doctor/updates.rs", "cli/src/doctor/updates.rs"),
+        ):
+            with self.subTest(file=relative):
+                with open(os.path.join(rust, relative), encoding="utf-8") as f:
+                    source = f.read()
+                urls = re.findall(r'"(https://api\.github\.com/repos/[^"]+/releases/latest)"', source)
+                self.assertEqual(urls, [releases])
+                with open(os.path.join(rust, tag_parser), encoding="utf-8") as f:
+                    self.assertIn('strip_prefix("hcodex-v")', f.read())
+
+    def test_SC13_every_harness_test_file_is_compiled_and_run(self):
+        """Each `*hcodex*tests*.rs` file in codex-rs is declared as a module by a file next to it, and its crate is in scripts/harness-unit-groups.txt: a test file nobody compiles passes forever."""
+        rust = os.path.join(REPO, "codex-rs")
+        with open(os.path.join(SCRIPTS, "harness-unit-groups.txt"), encoding="utf-8") as f:
+            groups = [line for line in f.read().splitlines() if line.strip() and not line.startswith("#")]
+        packages = set(re.findall(r"-p (\S+)", "\n".join(groups)))
+        found = [
+            path
+            for path in glob.glob(os.path.join(rust, "**", "*.rs"), recursive=True)
+            if re.search(r"hcodex\w*tests?\w*\.rs$|hcodex_\w+_tests\.rs$", os.path.basename(path))
+            and f"{os.sep}target{os.sep}" not in path
+        ]
+        self.assertGreater(len(found), 10, "the harness test files were not found")
+        for path in found:
+            name = os.path.basename(path)
+            with self.subTest(file=os.path.relpath(path, rust)):
+                folder = os.path.dirname(path)
+                stem = name[: -len(".rs")]
+                # Declared by `#[path = ".../<name>"]`, or by `mod <stem>;` in a file of the
+                # same folder or of its parent (`tests/x.rs` under `tests.rs`).
+                declared = False
+                for neighbour in glob.glob(os.path.join(folder, "*.rs")) + glob.glob(os.path.join(os.path.dirname(folder), "*.rs")):
+                    if neighbour == path:
+                        continue
+                    with open(neighbour, encoding="utf-8") as f:
+                        text = f.read()
+                    if re.search(rf'#\[path = "[^"]*{re.escape(name)}"\]', text) or re.search(rf"(?m)^\s*(pub(\(\w+\))? )?mod {re.escape(stem)};", text):
+                        declared = True
+                        break
+                self.assertTrue(declared, f"{name} is not declared as a module anywhere near it")
+
+                crate = folder
+                while not os.path.exists(os.path.join(crate, "Cargo.toml")):
+                    crate = os.path.dirname(crate)
+                with open(os.path.join(crate, "Cargo.toml"), encoding="utf-8") as f:
+                    package = re.search(r'(?m)^name = "([^"]+)"', f.read()).group(1)
+                self.assertIn(package, packages, f"{package} is in no group of harness-unit-groups.txt")
+
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_SC06_app_scripts_parse(self):
         """The desktop app's node scripts pass `node --check`."""

@@ -26,7 +26,6 @@ import json
 import os
 import re
 import sys
-import unittest
 
 from harness_lib import WINDOWS, HarnessTest, call, output_for, say, system_texts, tool_names, user_texts
 
@@ -35,7 +34,6 @@ FULL_ACCESS = "--dangerously-bypass-approvals-and-sandbox"
 PHRASE = "dùng chế độ nghiên cứu"
 DESCRIPTION = f"Lập kế hoạch kiểm thử ngoại tuyến; dùng khi tin nhắn chứa cụm chính xác '{PHRASE}'."
 BODY_MARK = "SKILL-BODY-7f3a"
-windows_gap = unittest.expectedFailure if WINDOWS else (lambda test: test)
 
 
 def skill_md(name: str, description: str = DESCRIPTION) -> str:
@@ -157,13 +155,12 @@ class Skills(HarnessTest):
         self.assertEqual(carried, [])
         self.assertEqual(tool_names(turns[1]), tool_names(turns[0]))
 
-    @windows_gap
     def test_SK08_a_skill_of_the_user_home_is_listed(self):
-        """KNOWN GAP on Windows: a skill in `~/.agents/skills` of the process's user home is listed.
+        """A skill in `~/.agents/skills` of the process's user home is listed.
 
-        Found 18/12/2026: the skills loader takes the home from `dirs::home_dir()`, which on
-        Windows asks the system for the profile folder and ignores `USERPROFILE`, so the home a
-        test (or a wrapper script) sets is not the one that is read.
+        On Windows the home is `USERPROFILE` when it is set. Until 19/12/2026 the loader asked
+        the system for the profile folder (`dirs::home_dir()`), so the home a test or a wrapper
+        script set was not the one that was read.
         """
         provider, sandbox = self.single(default=say("ok"))
         sandbox.write(".agents/skills/user-skill/SKILL.md", skill_md("user-skill", "User-home skill."), base=sandbox.userhome)
@@ -171,15 +168,111 @@ class Skills(HarnessTest):
         self.assertEqual(result.returncode, 0, result.output[-800:])
         self.assertIn("- user-skill: User-home skill.", skills_block(provider.turns()[0]))
 
-    @windows_gap
     def test_SK09_a_test_home_sees_only_its_own_skill_folders(self):
-        """KNOWN GAP on Windows: every folder of the "Skill roots" table lies inside the throwaway home, so the real `~/.agents/skills` is in no request of the suite.
+        """Every folder of the "Skill roots" table lies inside the throwaway home, so the real `~/.agents/skills` is in no request of the suite.
 
-        Same cause as SK08. Until it is fixed, the skills a developer has installed are part of
-        every request the suite sends to its mock provider on Windows.
+        Same cause as SK08: before the fix, the skills a developer had installed were part of
+        every request the suite sent to its mock provider on Windows.
         """
         _provider, sandbox, turns = self.turn()
         roots = skill_roots(turns[0])
         self.assertTrue(roots, skills_block(turns[0])[:400])
         outside = [root for root in roots if not under(root, sandbox.root)]
         self.assertEqual(len(outside), 0, f"{len(outside)} skill root(s) outside the test home")
+
+    # ------------------------------------------------------------------ malformed, long, duplicate
+
+    def listing(self, sandbox, provider) -> str:
+        result = sandbox.exec("hi")
+        self.assertEqual(result.returncode, 0, result.output[-800:])
+        return skills_block(provider.turns()[-1])
+
+    def test_SK10_a_skill_file_without_front_matter_is_skipped_not_fatal(self):
+        """A `SKILL.md` with no `---` front matter is left out of the list and reported on stderr; the turn runs and the other skills are listed."""
+        provider, sandbox = self.single(default=say("ok"))
+        sandbox.write("skills/good-skill/SKILL.md", skill_md("good-skill"))
+        sandbox.write("skills/broken-skill/SKILL.md", "# No front matter\n\nJust text.\n")
+        result = sandbox.exec("hi")
+        self.assertEqual(result.returncode, 0, result.output[-800:])
+        block = skills_block(provider.turns()[0])
+        self.assertIn("- good-skill: ", block)
+        self.assertNotIn("broken-skill", block)
+        mine = [line for line in result.output.splitlines() if "broken-skill" in line]
+        self.assertTrue(any("failed to load skill" in line for line in mine), result.output[-800:])
+
+    def test_SK11_a_skill_without_a_name_takes_its_folder_name(self):
+        """Front matter with a description but no `name` lists the skill under the name of its folder."""
+        provider, sandbox = self.single(default=say("ok"))
+        sandbox.write("skills/folder-named/SKILL.md", '---\ndescription: "Only a description."\n---\n\nbody\n')
+        self.assertIn("- folder-named: Only a description.", self.listing(sandbox, provider))
+
+    def test_SK12_a_very_long_description_is_cut_in_the_list_for_the_model(self):
+        """A 3000-character description reaches the model shortened (at most 1024 characters), so one skill cannot flood the prompt; the entry keeps its file path."""
+        provider, sandbox = self.single(default=say("ok"))
+        sandbox.write("skills/long-skill/SKILL.md", skill_md("long-skill", "L" * 3000))
+        block = self.listing(sandbox, provider)
+        line = next((l for l in block.splitlines() if l.startswith("- long-skill: ")), "")
+        self.assertTrue(line, block[:600])
+        sent = len(re.findall("L", line))
+        self.assertGreater(sent, 100)
+        self.assertLessEqual(sent, 1024)
+        self.assertRegex(line, r"\(file: r\d+/long-skill/SKILL\.md\)$")
+
+    def test_SK13_the_same_name_in_the_home_and_the_workspace_lists_both(self):
+        """A skill of the workspace does not hide one of the home with the same name: both are listed, each with its own file."""
+        provider, sandbox = self.single(default=say("ok"))
+        sandbox.write("skills/twin/SKILL.md", skill_md("twin", "Home copy."))
+        sandbox.write(".agents/skills/twin/SKILL.md", skill_md("twin", "Workspace copy."), base=sandbox.cwd)
+        block = self.listing(sandbox, provider)
+        entries = re.findall(r"(?m)^- twin: (.+) \(file: (r\d+)/twin/SKILL\.md\)$", block)
+        self.assertEqual(sorted(text for text, _root in entries), ["Home copy.", "Workspace copy."])
+        self.assertEqual(len({root for _text, root in entries}), 2)
+
+    def test_SK14_a_skill_in_a_subfolder_is_found(self):
+        """`skills/<group>/<name>/SKILL.md` is listed with the path under its root."""
+        provider, sandbox = self.single(default=say("ok"))
+        sandbox.write("skills/group/inner-skill/SKILL.md", skill_md("inner-skill", "Nested."))
+        self.assertRegex(self.listing(sandbox, provider), r"(?m)^- inner-skill: Nested\. \(file: r\d+/group/inner-skill/SKILL\.md\)$")
+
+    def test_SK15_a_skill_switched_off_in_the_config_is_not_listed(self):
+        """`[[skills.config]] name = ..., enabled = false` removes that skill from the list sent to the model and leaves the others."""
+        off = '[[skills.config]]\nname = "off-skill"\nenabled = false\n'
+        provider, sandbox = self.single(default=say("ok"), config_extra=off)
+        sandbox.write("skills/off-skill/SKILL.md", skill_md("off-skill", "Switched off."))
+        sandbox.write("skills/on-skill/SKILL.md", skill_md("on-skill", "Still on."))
+        block = self.listing(sandbox, provider)
+        self.assertIn("- on-skill: Still on.", block)
+        self.assertNotIn("off-skill", block)
+
+    def test_SK16_no_skills_block_when_the_instructions_are_switched_off(self):
+        """`[skills] include_instructions = false` sends no skills list at all; the turn runs."""
+        provider, sandbox = self.single(default=say("ok"), config_extra="[skills]\ninclude_instructions = false\n")
+        sandbox.write("skills/probe-skill/SKILL.md", skill_md("probe-skill"))
+        result = sandbox.exec("hi")
+        self.assertEqual(result.returncode, 0, result.output[-800:])
+        self.assertEqual(skills_block(provider.turns()[0]), "")
+
+    def test_SK17_skills_list_reports_scope_and_the_whole_description(self):
+        """`skills/list` of the app-server (the app's Skills page) reports a home skill as `user` and a workspace skill as `repo`, enabled, with the description uncut."""
+        long_text = "D" * 3000
+        _provider, sandbox = self.single(default=say("ok"))
+        sandbox.write("skills/home-skill/SKILL.md", skill_md("home-skill", long_text))
+        sandbox.write(".agents/skills/repo-skill/SKILL.md", skill_md("repo-skill", "Workspace skill."), base=sandbox.cwd)
+        server = sandbox.app_server()
+        server.initialize()
+        listed = server.request("skills/list", {"cwds": [sandbox.cwd], "forceReload": True})
+        skills = {s["name"]: s for entry in listed["data"] for s in entry["skills"] if under(s["path"], sandbox.root)}
+        self.assertEqual((skills["home-skill"]["scope"], skills["home-skill"]["enabled"]), ("user", True))
+        self.assertEqual((skills["repo-skill"]["scope"], skills["repo-skill"]["enabled"]), ("repo", True))
+        self.assertEqual(skills["home-skill"]["description"], long_text)
+
+    def test_SK18_skills_list_marks_a_switched_off_skill_as_disabled(self):
+        """A skill disabled in the config is still returned by `skills/list`, with `enabled: false`, so the app can show it greyed out."""
+        off = '[[skills.config]]\nname = "off-skill"\nenabled = false\n'
+        _provider, sandbox = self.single(default=say("ok"), config_extra=off)
+        sandbox.write("skills/off-skill/SKILL.md", skill_md("off-skill", "Switched off."))
+        server = sandbox.app_server()
+        server.initialize()
+        listed = server.request("skills/list", {"cwds": [sandbox.cwd], "forceReload": True})
+        mine = [s for entry in listed["data"] for s in entry["skills"] if s["name"] == "off-skill"]
+        self.assertEqual([s["enabled"] for s in mine], [False])

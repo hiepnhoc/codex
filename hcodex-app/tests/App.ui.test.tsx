@@ -1,0 +1,1564 @@
+// @vitest-environment jsdom
+import type { ComponentProps } from "react";
+import { beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
+import { act, fireEvent, flush, render, screen, waitFor } from "./dom";
+
+import type { ChatPane } from "../src/components/ChatPane";
+import type { RightPane } from "../src/components/RightPane";
+
+type ChatProps = ComponentProps<typeof ChatPane>;
+type RightProps = ComponentProps<typeof RightPane>;
+
+vi.mock("../src/lib/rpc", () => ({
+  rpc: {
+    request: vi.fn(),
+    notify: vi.fn(),
+    onNotification: vi.fn(),
+    onServerRequest: vi.fn(),
+    onAnyNotification: vi.fn(),
+    onLog: vi.fn(),
+    onExit: vi.fn(),
+    start: vi.fn(),
+    initialize: vi.fn(),
+    stop: vi.fn(),
+  },
+}));
+vi.mock("../src/lib/transport", () => ({
+  inTauri: false,
+  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn() },
+}));
+// jsdom reports no platform; say so outright rather than depend on its user agent.
+vi.mock("../src/lib/platform", async (original) => ({ ...(await original<typeof import("../src/lib/platform")>()), isWindows: false }));
+// The store has its own tests. Here its hooks return what a test says the session looks like.
+vi.mock("../src/lib/store", async (original) => ({
+  ...(await original<typeof import("../src/lib/store")>()),
+  wireStore: vi.fn(),
+  resumeThread: vi.fn(),
+  useThread: vi.fn(),
+  useThreads: vi.fn(),
+  useDiff: vi.fn(),
+  useAgentRows: vi.fn(),
+}));
+
+// The two heavy panes are stand-ins that keep the props the app gave them: a test reads what
+// the app passed down, and calls a callback to play what the pane would do.
+const chat = vi.hoisted(() => ({ props: null as ChatProps | null }));
+const right = vi.hoisted(() => ({ props: null as RightProps | null }));
+vi.mock("../src/components/ChatPane", () => ({
+  ChatPane: (props: ChatProps) => {
+    chat.props = props;
+    return <div data-testid="chat-pane" />;
+  },
+}));
+vi.mock("../src/components/RightPane", () => ({
+  RightPane: (props: RightProps) => {
+    right.props = props;
+    return <div data-testid="right-pane" />;
+  },
+}));
+// Monaco and xterm need a real browser. Nothing here mounts them, and nothing should load them.
+vi.mock("../src/components/Editor", () => ({ Editor: () => null, useReloadOnChange: vi.fn() }));
+vi.mock("../src/components/Terminal", () => ({ Terminal: () => null }));
+vi.mock("../src/components/ProxiesPage", () => ({
+  ProxiesPage: ({ home }: { home: string }) => <div data-testid="proxies-page">{home}</div>,
+}));
+
+import App from "../src/App";
+import { rpc } from "../src/lib/rpc";
+import { resumeThread, useAgentRows, useDiff, useThread, useThreads, wireStore, type AgentRow, type AgentState, type ThreadMeta } from "../src/lib/store";
+import { transport } from "../src/lib/transport";
+import type { InitializeResponse } from "../src/protocol/InitializeResponse";
+import type { Thread } from "../src/protocol/v2/Thread";
+
+type Handler = (params: Record<string, unknown>) => unknown;
+
+const HOME = "/home/me/.hcodex";
+const CHAT_DIR = "/home/me/.hcodex/chat";
+const CWD = "/work/app";
+const STARTED = "pid 4242 · /usr/local/bin/hcodex";
+
+const request = vi.mocked(rpc.request);
+/** What the server answers, by method. A method without an entry fails the request. */
+let routes: Record<string, Handler>;
+/** The sessions `thread/list` answers with. */
+let sessions: Thread[];
+/** What the app subscribed with, so a test can play a log line or the server's exit. */
+let server: { log: (line: string) => void; exit: () => void; offLog: Mock<() => void>; offExit: Mock<() => void> };
+/** Live state of threads, as the store would report it. */
+let threadStates: Record<string, AgentState>;
+
+const calls = (method: string) => request.mock.calls.filter(([m]) => m === method).map(([, params]) => params as Record<string, unknown>);
+const last = <T,>(list: T[]): T | undefined => list[list.length - 1];
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function thread(id: string, over: Partial<Thread> = {}): Thread {
+  return {
+    id,
+    sessionId: id,
+    forkedFromId: null,
+    parentThreadId: null,
+    preview: "",
+    ephemeral: false,
+    section: null,
+    sectionEnteredAt: null,
+    projectId: null,
+    historyMode: "legacy",
+    modelProvider: "hibox",
+    model: "claude-opus-4",
+    reasoningEffort: null,
+    createdAt: 1_797_000_000,
+    updatedAt: 1_797_000_000,
+    recencyAt: null,
+    status: { type: "notLoaded" },
+    path: null,
+    cwd: CWD,
+    cliVersion: "0.1.7",
+    originator: null,
+    source: "appServer",
+    threadSource: null,
+    agentNickname: null,
+    agentRole: null,
+    gitInfo: null,
+    name: id,
+    turns: [],
+    ...over,
+  };
+}
+
+const initResponse = (codexHome = HOME): InitializeResponse => ({ userAgent: "hcodex/0.1.7", codexHome, platformFamily: "unix", platformOs: "linux" });
+
+/** Lets promises that are already resolved, and the timers they start, reach the app. */
+const settle = () => act(flush);
+
+const chatProps = () => chat.props!;
+const rightProps = () => right.props!;
+const layout = () => document.querySelector<HTMLElement>(".layout")!;
+const columns = () => layout().style.gridTemplateColumns;
+/** The grid without the workspace pane. jsdom may write the zero of `minmax(0, 1fr)` back as `0px`. */
+const twoColumns = (side: number) => new RegExp(`^${side}px minmax\\(0(px)?, 1fr\\)$`);
+const bootScreen = () => document.querySelector<HTMLElement>(".boot");
+const footer = () => document.querySelector(".side-footer .ellipsis")?.textContent;
+const rightHost = () => screen.getByTestId("right-pane").parentElement!;
+const navRow = (label: string) => {
+  const row = Array.from(document.querySelectorAll<HTMLElement>(".nav-row")).find((r) => r.textContent?.trim() === label);
+  if (!row) throw new Error(`no nav row "${label}"`);
+  return row;
+};
+const pageTitle = () => document.querySelector(".page .chat-title")?.textContent ?? null;
+const sessionRow = (title: string) => {
+  const row = Array.from(document.querySelectorAll<HTMLElement>(".session-row")).find((r) => r.querySelector(".session-title")?.textContent === title);
+  if (!row) throw new Error(`no session "${title}"`);
+  return row;
+};
+const tabIds = () => rightProps().panes.tabs.map((t) => t.id);
+
+/** Renders the app and waits until it is past the boot screen and the session list is in. */
+async function ready() {
+  const view = render(<App />);
+  await screen.findByTestId("chat-pane");
+  await settle();
+  return view;
+}
+
+const clickTab = async (name: "Chat" | "Code") => {
+  fireEvent.click(screen.getByRole("tab", { name }));
+  await settle();
+};
+
+/** Opens a saved session from the sidebar and waits for the app to take it in. */
+const openSession = async (title: string) => {
+  fireEvent.click(sessionRow(title));
+  // Once for the resume, once for the session list it makes the sidebar fetch again.
+  await settle();
+  await settle();
+};
+
+beforeEach(() => {
+  localStorage.clear();
+  chat.props = null;
+  right.props = null;
+  sessions = [];
+  threadStates = {};
+  // jsdom has no pointer capture; the resizers ask for it.
+  Element.prototype.setPointerCapture = vi.fn();
+  Element.prototype.releasePointerCapture = vi.fn();
+
+  server = { log: () => {}, exit: () => {}, offLog: vi.fn<() => void>(), offExit: vi.fn<() => void>() };
+  vi.mocked(rpc.onLog).mockImplementation((handler) => {
+    server.log = handler;
+    return server.offLog;
+  });
+  vi.mocked(rpc.onExit).mockImplementation((handler) => {
+    server.exit = handler;
+    return server.offExit;
+  });
+  vi.mocked(rpc.start).mockResolvedValue({ pid: 4242, codex_bin: "/usr/local/bin/hcodex", codex_home: null });
+  vi.mocked(rpc.initialize).mockResolvedValue(initResponse());
+  vi.mocked(transport.defaultCwd).mockResolvedValue(CWD);
+
+  routes = {
+    "fs/createDirectory": () => ({}),
+    "config/read": () => ({ config: { model_provider: "hibox", model: "claude-opus-4" } }),
+    "model/list": ({ modelProvider }) => ({
+      data: (modelProvider === "ollama" ? ["qwen3"] : ["claude-opus-4", "gpt-5"]).map((model) => ({ model })),
+      nextCursor: null,
+    }),
+    "modelProvider/list": () => ({
+      data: [
+        { id: "hibox", name: "HiBox", canEdit: true, baseUrl: "https://hibox.example.dev/v1", settings: { type: "openai" } },
+        { id: "ollama", name: "Ollama", canEdit: true, baseUrl: "http://localhost:11434/v1", settings: { type: "openai" } },
+      ],
+      defaultProviderId: "hibox",
+      canChangeDefault: true,
+    }),
+    "thread/list": () => ({ data: sessions, nextCursor: null, backwardsCursor: null }),
+  };
+  request.mockImplementation(((method: string, params?: unknown) => {
+    const handler = routes[method];
+    if (!handler) return Promise.reject(new Error(`unexpected request ${method}`));
+    return Promise.resolve(handler((params ?? {}) as Record<string, unknown>));
+  }) as typeof rpc.request);
+
+  vi.mocked(useThreads).mockReturnValue({});
+  vi.mocked(useThread).mockImplementation((id) => (id && threadStates[id] ? ({ id, state: threadStates[id] } as ThreadMeta) : null));
+  vi.mocked(useDiff).mockReturnValue(null);
+  vi.mocked(useAgentRows).mockReturnValue([]);
+  vi.mocked(resumeThread).mockImplementation(async (id) => id);
+});
+
+describe("App: starting", () => {
+  it("says the server is starting until it has started", async () => {
+    const start = deferred<Awaited<ReturnType<typeof rpc.start>>>();
+    vi.mocked(rpc.start).mockReturnValue(start.promise);
+    render(<App />);
+    await settle();
+    expect(bootScreen()?.classList.contains("status-booting")).toBe(true);
+    expect(bootScreen()?.textContent).toBe(" hcodexstarting app-server…");
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+    expect(rpc.initialize).not.toHaveBeenCalled();
+    // No log dump on a start that has not failed.
+    expect(document.querySelector(".logs-pre")).toBeNull();
+  });
+
+  it("shows the server's process and binary while the handshake is on its way", async () => {
+    const init = deferred<InitializeResponse>();
+    vi.mocked(rpc.initialize).mockReturnValue(init.promise);
+    render(<App />);
+    await settle();
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe(STARTED);
+    expect(bootScreen()?.classList.contains("status-booting")).toBe(true);
+  });
+
+  it("introduces itself to the server as hcodex-app", async () => {
+    await ready();
+    expect(rpc.start).toHaveBeenCalledTimes(1);
+    expect(rpc.initialize).toHaveBeenCalledTimes(1);
+    expect(rpc.initialize).toHaveBeenCalledWith({ name: "hcodex-app", title: "hcodex", version: "0.1.0" });
+  });
+
+  it("subscribes the store to the server's events once the handshake is done, not before", async () => {
+    const init = deferred<InitializeResponse>();
+    vi.mocked(rpc.initialize).mockReturnValue(init.promise);
+    render(<App />);
+    await settle();
+    expect(wireStore).not.toHaveBeenCalled();
+    init.resolve(initResponse());
+    await screen.findByTestId("chat-pane");
+    expect(wireStore).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes sure the chat folder exists, under the hcodex home", async () => {
+    await ready();
+    expect(calls("fs/createDirectory")).toEqual([{ path: CHAT_DIR, recursive: true }]);
+  });
+
+  it("puts the chat folder under a Windows home with a forward slash, which Windows takes", async () => {
+    vi.mocked(rpc.initialize).mockResolvedValue(initResponse("C:\\Users\\Hiệp\\.hcodex"));
+    await ready();
+    expect(calls("fs/createDirectory")).toEqual([{ path: "C:\\Users\\Hiệp\\.hcodex/chat", recursive: true }]);
+  });
+
+  it("goes on when the chat folder cannot be created, with a warning", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    routes["fs/createDirectory"] = () => Promise.reject(new Error("read-only file system"));
+    await ready();
+    expect(screen.getByTestId("chat-pane")).not.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toBe("chat folder:");
+  });
+
+  it("reads the configuration and the models of the folder the app was started in", async () => {
+    await ready();
+    expect(transport.defaultCwd).toHaveBeenCalledTimes(1);
+    expect(calls("config/read")).toEqual([{ cwd: CWD }]);
+  });
+
+  it("opens in Code, in the start folder, on the configured provider and model", async () => {
+    await ready();
+    expect(bootScreen()).toBeNull();
+    expect(chatProps().kind).toBe("code");
+    expect(chatProps().cwd).toBe(CWD);
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "claude-opus-4" });
+    expect(chatProps().catalog.providers.map((p) => [p.id, p.models])).toEqual([
+      ["hibox", ["claude-opus-4", "gpt-5"]],
+      ["ollama", ["qwen3"]],
+    ]);
+    expect(screen.getByRole("tab", { name: "Code" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("opens with no session, no sub-agent in view and no page", async () => {
+    await ready();
+    expect(chatProps().rootId).toBeNull();
+    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().rootId).toBeNull();
+    expect(pageTitle()).toBeNull();
+    expect(document.querySelectorAll(".session-row.selected")).toHaveLength(0);
+  });
+
+  it("keeps the server's process and binary in the sidebar's footer", async () => {
+    await ready();
+    expect(footer()).toBe(STARTED);
+  });
+
+  it("lists the saved sessions of every folder in the sidebar", async () => {
+    sessions = [thread("t-1", { name: "Fix login" }), thread("t-2", { name: "Viết unit test", cwd: "/work/site" })];
+    await ready();
+    expect(calls("thread/list")).toEqual([{ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: null, modelProviders: [], cwd: null }]);
+    expect(Array.from(document.querySelectorAll(".session-title")).map((t) => t.textContent)).toEqual(["Fix login", "Viết unit test"]);
+  });
+});
+
+describe("App: a start that fails", () => {
+  let error: MockInstance<typeof console.error>;
+  beforeEach(() => {
+    error = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("shows why the server could not start, and no workspace", async () => {
+    vi.mocked(rpc.start).mockRejectedValue(new Error("hcodex binary not found"));
+    render(<App />);
+    await settle();
+    expect(bootScreen()?.classList.contains("status-error")).toBe(true);
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe("Error: hcodex binary not found");
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+    expect(rpc.initialize).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith("boot failed:", expect.any(Error));
+  });
+
+  it("shows a failure that is not an Error as it came", async () => {
+    vi.mocked(rpc.start).mockRejectedValue("cannot reach app-server at ws://localhost:1420/codex-ws");
+    render(<App />);
+    await settle();
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe("cannot reach app-server at ws://localhost:1420/codex-ws");
+  });
+
+  it("shows why the handshake failed", async () => {
+    vi.mocked(rpc.initialize).mockRejectedValue(new Error("Already initialized"));
+    render(<App />);
+    await settle();
+    expect(bootScreen()?.classList.contains("status-error")).toBe(true);
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe("Error: Already initialized");
+    expect(wireStore).not.toHaveBeenCalled();
+  });
+
+  it("shows why the configuration could not be read", async () => {
+    routes["config/read"] = () => Promise.reject(new Error("config.toml: invalid TOML at line 3"));
+    render(<App />);
+    await settle();
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe("Error: config.toml: invalid TOML at line 3");
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+  });
+
+  it("starts all the same when the models cannot be listed: the picker says which provider failed", async () => {
+    routes["model/list"] = () => Promise.reject(new Error("502 Bad Gateway"));
+    await ready();
+    expect(chatProps().catalog.providers.map((p) => [p.id, p.models, p.error])).toEqual([
+      ["hibox", ["claude-opus-4"], "Error: 502 Bad Gateway"],
+      ["ollama", [], "Error: 502 Bad Gateway"],
+    ]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("shows the server's last log lines under the error", async () => {
+    const start = deferred<Awaited<ReturnType<typeof rpc.start>>>();
+    vi.mocked(rpc.start).mockReturnValue(start.promise);
+    render(<App />);
+    await settle();
+    act(() => {
+      server.log("listening on stdio");
+      server.log("error: lỗi đọc cấu hình ~/.hcodex/config.toml");
+    });
+    expect(document.querySelector(".logs-pre")).toBeNull();
+    start.reject(new Error("exited with code 1"));
+    await settle();
+    expect(document.querySelector(".logs-pre")?.textContent).toBe("listening on stdio\nerror: lỗi đọc cấu hình ~/.hcodex/config.toml");
+  });
+
+  it("shows the last thirty of many log lines", async () => {
+    vi.mocked(rpc.start).mockRejectedValue(new Error("exited"));
+    render(<App />);
+    await settle();
+    act(() => {
+      for (let i = 1; i <= 250; i++) server.log(`line ${i}`);
+    });
+    const lines = document.querySelector(".logs-pre")!.textContent!.split("\n");
+    expect(lines).toHaveLength(30);
+    expect(lines[0]).toBe("line 221");
+    expect(lines[29]).toBe("line 250");
+  });
+
+  it("shows an empty log box when the server said nothing", async () => {
+    vi.mocked(rpc.start).mockRejectedValue(new Error("exited"));
+    render(<App />);
+    await settle();
+    expect(document.querySelector(".logs-pre")?.textContent).toBe("");
+  });
+});
+
+describe("App: the server going away", () => {
+  it("replaces the workspace with an error when the server exits", async () => {
+    await ready();
+    act(() => server.log("panic: connection reset"));
+    act(() => server.exit());
+    expect(bootScreen()?.classList.contains("status-error")).toBe(true);
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe("app-server exited");
+    expect(document.querySelector(".logs-pre")?.textContent).toBe("panic: connection reset");
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+    expect(document.querySelector(".layout")).toBeNull();
+  });
+
+  it("says the server exited when it does so during the start", async () => {
+    const init = deferred<InitializeResponse>();
+    vi.mocked(rpc.initialize).mockReturnValue(init.promise);
+    render(<App />);
+    await settle();
+    act(() => server.exit());
+    expect(bootScreen()?.classList.contains("status-error")).toBe(true);
+    expect(bootScreen()?.querySelector(".muted")?.textContent).toBe("app-server exited");
+  });
+
+  it("listens for log lines and the exit once, and stops when it is closed", async () => {
+    const view = await ready();
+    expect(rpc.onLog).toHaveBeenCalledTimes(1);
+    expect(rpc.onExit).toHaveBeenCalledTimes(1);
+    expect(server.offLog).not.toHaveBeenCalled();
+    view.unmount();
+    expect(server.offLog).toHaveBeenCalledTimes(1);
+    expect(server.offExit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("App: Chat and Code", () => {
+  it("switches the conversation to the chat folder on Chat", async () => {
+    await ready();
+    await clickTab("Chat");
+    expect(chatProps().kind).toBe("chat");
+    expect(chatProps().cwd).toBe(CHAT_DIR);
+    expect(rightProps().kind).toBe("chat");
+    expect(screen.getByRole("tab", { name: "Chat" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("button", { name: "New chat" })).not.toBeNull();
+  });
+
+  it("lists the chat history, asked for by the chat folder", async () => {
+    await ready();
+    await clickTab("Chat");
+    expect(last(calls("thread/list"))).toEqual({ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: null, modelProviders: [], cwd: CHAT_DIR });
+    expect(document.querySelector(".side-heading .grow")?.textContent).toBe("History");
+  });
+
+  it("keeps the workspace pane on the code folder while in Chat", async () => {
+    await ready();
+    await clickTab("Chat");
+    expect(rightProps().cwd).toBe(CWD);
+  });
+
+  it("goes back to the workspace on Code", async () => {
+    await ready();
+    await clickTab("Chat");
+    await clickTab("Code");
+    expect(chatProps().kind).toBe("code");
+    expect(chatProps().cwd).toBe(CWD);
+    expect(screen.getByRole("button", { name: "New session" })).not.toBeNull();
+  });
+
+  it("keeps the open session of each mode while the other is shown", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("code-thread"));
+    await clickTab("Chat");
+    expect(chatProps().rootId).toBeNull();
+    act(() => chatProps().onRootChange("chat-thread"));
+    expect(chatProps().rootId).toBe("chat-thread");
+    await clickTab("Code");
+    expect(chatProps().rootId).toBe("code-thread");
+    expect(rightProps().rootId).toBe("code-thread");
+    await clickTab("Chat");
+    expect(chatProps().rootId).toBe("chat-thread");
+  });
+
+  it("goes back to the main thread when the mode changes", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("code-thread"));
+    act(() => chatProps().onViewChange("sub-agent"));
+    expect(chatProps().viewId).toBe("sub-agent");
+    await clickTab("Chat");
+    expect(chatProps().viewId).toBeNull();
+    await clickTab("Code");
+    expect(chatProps().viewId).toBeNull();
+  });
+
+  it("keeps the chosen model across the switch", async () => {
+    await ready();
+    act(() => chatProps().onChoice({ provider: "ollama", model: "qwen3" }));
+    await clickTab("Chat");
+    expect(chatProps().choice).toEqual({ provider: "ollama", model: "qwen3" });
+  });
+});
+
+describe("App: the workspace pane", () => {
+  it("is shown beside the conversation in Code, in three columns", async () => {
+    await ready();
+    expect(rightHost().className).toBe("right-host");
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 430px)");
+  });
+
+  it("is hidden, yet stays mounted, when the conversation's toggle closes it", async () => {
+    await ready();
+    expect(chatProps().rightOpen).toBe(true);
+    act(() => chatProps().onToggleRight());
+    expect(chatProps().rightOpen).toBe(false);
+    expect(rightHost().className).toBe("hidden");
+    expect(screen.getByTestId("right-pane")).not.toBeNull();
+    expect(columns()).toMatch(twoColumns(252));
+  });
+
+  it("comes back on a second toggle", async () => {
+    await ready();
+    act(() => chatProps().onToggleRight());
+    act(() => chatProps().onToggleRight());
+    expect(chatProps().rightOpen).toBe(true);
+    expect(rightHost().className).toBe("right-host");
+  });
+
+  it("is hidden in a chat without sub-agents: a chat has no workspace", async () => {
+    await ready();
+    await clickTab("Chat");
+    expect(rightHost().className).toBe("hidden");
+    expect(columns()).toMatch(twoColumns(252));
+    // The conversation still holds it as open, so it is there again back in Code.
+    expect(chatProps().rightOpen).toBe(true);
+  });
+
+  it("is hidden in a chat whose only agent is the main thread", async () => {
+    vi.mocked(useAgentRows).mockReturnValue([{ id: "chat-thread", depth: 0 } as AgentRow]);
+    await ready();
+    await clickTab("Chat");
+    expect(rightHost().className).toBe("hidden");
+  });
+
+  it("is shown in a chat that has sub-agents, to list them", async () => {
+    vi.mocked(useAgentRows).mockReturnValue([{ id: "chat-thread", depth: 0 } as AgentRow, { id: "sub", depth: 1 } as AgentRow]);
+    await ready();
+    await clickTab("Chat");
+    expect(rightHost().className).toBe("right-host");
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 430px)");
+  });
+
+  it("asks the store for the agents of the open session of the mode in view", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("code-thread"));
+    expect(vi.mocked(useAgentRows).mock.lastCall).toEqual(["code-thread"]);
+    await clickTab("Chat");
+    expect(vi.mocked(useAgentRows).mock.lastCall).toEqual([null]);
+  });
+
+  it("opens when the conversation asks to show the agents", async () => {
+    await ready();
+    act(() => chatProps().onToggleRight());
+    act(() => chatProps().onShowAgents());
+    expect(chatProps().rightOpen).toBe(true);
+    expect(rightHost().className).toBe("right-host");
+  });
+
+  it("starts with Changes, Files and one Terminal, Files in front", async () => {
+    await ready();
+    expect(rightProps().panes).toEqual({
+      tabs: [
+        { id: "changes", kind: "changes" },
+        { id: "files", kind: "files" },
+        { id: "terminal-1", kind: "terminal", n: 1 },
+      ],
+      active: "files",
+    });
+    expect(rightProps().files).toEqual([]);
+  });
+
+  it("starts with the tabs that were open the last time", async () => {
+    localStorage.setItem(
+      "hcodex.panes",
+      JSON.stringify({ tabs: [{ id: "files", kind: "files" }, { id: "browser-2", kind: "browser", n: 2, url: "http://localhost:5173/" }], active: "browser-2" }),
+    );
+    await ready();
+    expect(rightProps().panes).toEqual({
+      tabs: [
+        { id: "files", kind: "files" },
+        { id: "browser-2", kind: "browser", n: 2, url: "http://localhost:5173/" },
+      ],
+      active: "browser-2",
+    });
+  });
+
+  it("adds a new terminal for every pick in the + menu", async () => {
+    await ready();
+    act(() => rightProps().onOpenPane("terminal"));
+    act(() => rightProps().onOpenPane("terminal"));
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1", "terminal-2", "terminal-3"]);
+    expect(rightProps().panes.active).toBe("terminal-3");
+  });
+
+  it("brings Changes forward, not a second one, from the + menu", async () => {
+    await ready();
+    act(() => rightProps().onOpenPane("changes"));
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+    expect(rightProps().panes.active).toBe("changes");
+  });
+
+  it("opens the pane when a tab is picked while it is hidden", async () => {
+    await ready();
+    act(() => chatProps().onToggleRight());
+    act(() => rightProps().onOpenPane("tasks"));
+    expect(rightHost().className).toBe("right-host");
+    expect(rightProps().panes.active).toBe("tasks");
+  });
+
+  it("closes a tab, moving to its neighbour", async () => {
+    await ready();
+    act(() => rightProps().onClosePane("files"));
+    expect(tabIds()).toEqual(["changes", "terminal-1"]);
+    expect(rightProps().panes.active).toBe("terminal-1");
+  });
+
+  it("takes a layout the pane sets itself", async () => {
+    await ready();
+    act(() => rightProps().setPanes((p) => ({ ...p, active: "terminal-1" })));
+    expect(rightProps().panes.active).toBe("terminal-1");
+  });
+
+  it("remembers the tabs for the next launch", async () => {
+    await ready();
+    act(() => rightProps().onOpenPane("browser"));
+    expect(JSON.parse(localStorage.getItem("hcodex.panes")!)).toEqual({
+      tabs: [
+        { id: "changes", kind: "changes" },
+        { id: "files", kind: "files" },
+        { id: "terminal-1", kind: "terminal", n: 1 },
+        { id: "browser-1", kind: "browser", n: 1, url: "" },
+      ],
+      active: "browser-1",
+    });
+  });
+});
+
+describe("App: shortcuts of the workspace pane", () => {
+  const press = (key: string, init: KeyboardEventInit = {}) => fireEvent.keyDown(window, { key, metaKey: true, ...init });
+
+  it("brings the terminal forward on ⌘J, reusing the one that is open", async () => {
+    await ready();
+    expect(press("j")).toBe(false);
+    expect(rightProps().panes.active).toBe("terminal-1");
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+  });
+
+  it("brings Changes forward on ⇧⌘D, whose key arrives in upper case", async () => {
+    await ready();
+    press("D", { shiftKey: true });
+    expect(rightProps().panes.active).toBe("changes");
+  });
+
+  it("brings Files forward on ⇧⌘F", async () => {
+    await ready();
+    press("j");
+    press("F", { shiftKey: true });
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("opens Tasks on ⇧⌘T and a browser on ⇧⌘B when there is none yet", async () => {
+    await ready();
+    press("T", { shiftKey: true });
+    expect(rightProps().panes.active).toBe("tasks");
+    press("B", { shiftKey: true });
+    expect(rightProps().panes.active).toBe("browser-1");
+    press("j");
+    press("B", { shiftKey: true });
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1", "tasks", "browser-1"]);
+  });
+
+  it("opens the pane when a shortcut is used while it is hidden", async () => {
+    await ready();
+    act(() => chatProps().onToggleRight());
+    press("j");
+    expect(rightHost().className).toBe("right-host");
+  });
+
+  it("needs ⇧ where the shortcut has it, and its absence where it has not", async () => {
+    await ready();
+    expect(press("d")).toBe(true);
+    expect(press("J", { shiftKey: true })).toBe(true);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("leaves Ctrl+J and Ctrl+D to the shell", async () => {
+    await ready();
+    expect(press("j", { metaKey: false, ctrlKey: true })).toBe(true);
+    expect(press("D", { metaKey: false, ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("ignores the key with ⌘ and Ctrl, or ⌘ and Alt, held together", async () => {
+    await ready();
+    expect(press("j", { ctrlKey: true })).toBe(true);
+    expect(press("j", { altKey: true })).toBe(true);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("ignores a bare key and ⌘ with a key that is no shortcut", async () => {
+    await ready();
+    expect(press("j", { metaKey: false })).toBe(true);
+    expect(press("k")).toBe(true);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("has no shortcuts in Chat, and has them again back in Code", async () => {
+    await ready();
+    await clickTab("Chat");
+    expect(press("j")).toBe(true);
+    expect(rightProps().panes.active).toBe("files");
+    await clickTab("Code");
+    press("j");
+    expect(rightProps().panes.active).toBe("terminal-1");
+  });
+
+  it("stops listening when the app is closed", async () => {
+    const view = await ready();
+    const remove = vi.spyOn(window, "removeEventListener");
+    view.unmount();
+    expect(remove.mock.calls.some(([type, , capture]) => type === "keydown" && capture === true)).toBe(true);
+  });
+});
+
+describe("App: the turn's diff", () => {
+  const DIFF = "diff --git a/src/main.ts b/src/main.ts\n--- a/src/main.ts\n+++ b/src/main.ts\n@@ -1 +1 @@\n-old\n+new\n";
+
+  it("hands the workspace pane the diff of the code session, in Chat too", async () => {
+    const view = await ready();
+    act(() => chatProps().onRootChange("code-thread"));
+    expect(vi.mocked(useDiff).mock.lastCall).toEqual(["code-thread"]);
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(rightProps().turnDiff).toBe(DIFF);
+    await clickTab("Chat");
+    expect(vi.mocked(useDiff).mock.lastCall).toEqual(["code-thread"]);
+    expect(rightProps().turnDiff).toBe(DIFF);
+  });
+
+  it("brings Changes forward as soon as a turn produces a diff", async () => {
+    const view = await ready();
+    expect(rightProps().panes.active).toBe("files");
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(rightProps().panes.active).toBe("changes");
+  });
+
+  it("opens Changes again for the diff when its tab was closed", async () => {
+    const view = await ready();
+    act(() => rightProps().onClosePane("changes"));
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(tabIds()).toEqual(["files", "terminal-1", "changes"]);
+    expect(rightProps().panes.active).toBe("changes");
+  });
+
+  it("leaves a terminal in front: the user is in the middle of something", async () => {
+    const view = await ready();
+    act(() => rightProps().setPanes((p) => ({ ...p, active: "terminal-1" })));
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(rightProps().panes.active).toBe("terminal-1");
+  });
+
+  it("leaves a browser in front", async () => {
+    const view = await ready();
+    act(() => rightProps().onOpenPane("browser"));
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(rightProps().panes.active).toBe("browser-1");
+  });
+
+  it("does not take the front again while the same turn's diff grows", async () => {
+    const view = await ready();
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    act(() => rightProps().setPanes((p) => ({ ...p, active: "files" })));
+    vi.mocked(useDiff).mockReturnValue(`${DIFF}+one more line\n`);
+    view.rerender(<App />);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("takes the front again for the next diff, after the first one was gone", async () => {
+    const view = await ready();
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    act(() => rightProps().setPanes((p) => ({ ...p, active: "files" })));
+    vi.mocked(useDiff).mockReturnValue(null);
+    view.rerender(<App />);
+    expect(rightProps().panes.active).toBe("files");
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(rightProps().panes.active).toBe("changes");
+  });
+
+  it("does not open a hidden pane for a diff", async () => {
+    const view = await ready();
+    act(() => chatProps().onToggleRight());
+    vi.mocked(useDiff).mockReturnValue(DIFF);
+    view.rerender(<App />);
+    expect(rightHost().className).toBe("hidden");
+    expect(rightProps().panes.active).toBe("changes");
+  });
+});
+
+describe("App: the session in the conversation", () => {
+  it("takes the thread the conversation started as the open session, everywhere", async () => {
+    sessions = [thread("t-1", { name: "Fix login" })];
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    await settle();
+    expect(chatProps().rootId).toBe("t-1");
+    expect(rightProps().rootId).toBe("t-1");
+    expect(sessionRow("Fix login").classList.contains("selected")).toBe(true);
+    expect(vi.mocked(useThread).mock.lastCall).toEqual(["t-1"]);
+  });
+
+  it("fetches the session list again when a session starts, to show it", async () => {
+    await ready();
+    const before = rightProps().refreshKey;
+    sessions = [thread("t-new", { name: "Brand new" })];
+    act(() => chatProps().onRootChange("t-new"));
+    await settle();
+    expect(calls("thread/list")).toHaveLength(2);
+    expect(rightProps().refreshKey).toBe(before + 1);
+    expect(sessionRow("Brand new")).not.toBeNull();
+  });
+
+  it("does not fetch the list for a conversation that was cleared", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    await settle();
+    act(() => chatProps().onRootChange(null));
+    await settle();
+    expect(chatProps().rootId).toBeNull();
+    expect(calls("thread/list")).toHaveLength(2);
+  });
+
+  it("shows the sub-agent the conversation or the agent list picked", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => chatProps().onViewChange("sub-1"));
+    expect(chatProps().viewId).toBe("sub-1");
+    expect(rightProps().viewId).toBe("sub-1");
+    act(() => rightProps().onSelectAgent("sub-2"));
+    expect(chatProps().viewId).toBe("sub-2");
+  });
+
+  it("goes back to the main thread when it is picked in the agent list", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => rightProps().onSelectAgent("sub-1"));
+    act(() => rightProps().onSelectAgent("t-1"));
+    expect(chatProps().viewId).toBeNull();
+  });
+
+  it("goes back to the main thread when another session becomes the open one", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => chatProps().onViewChange("sub-1"));
+    act(() => chatProps().onRootChange("t-2"));
+    expect(chatProps().viewId).toBeNull();
+  });
+
+  it("takes the model the conversation chose", async () => {
+    await ready();
+    act(() => chatProps().onChoice({ provider: "ollama", model: "qwen3" }));
+    expect(chatProps().choice).toEqual({ provider: "ollama", model: "qwen3" });
+  });
+});
+
+describe("App: when the main thread finishes a turn", () => {
+  async function running(state: AgentState = "running") {
+    const view = await ready();
+    threadStates["t-1"] = state;
+    act(() => chatProps().onRootChange("t-1"));
+    await settle();
+    return view;
+  }
+
+  it.each(["running", "waiting"] as const)("fetches the session list again once a %s turn is over: new title, new order", async (state) => {
+    const view = await running(state);
+    const before = { key: rightProps().refreshKey, lists: calls("thread/list").length };
+    threadStates["t-1"] = "idle";
+    view.rerender(<App />);
+    await settle();
+    expect(rightProps().refreshKey).toBe(before.key + 1);
+    expect(calls("thread/list")).toHaveLength(before.lists + 1);
+  });
+
+  it("does so when the turn ends in an error too", async () => {
+    const view = await running();
+    const before = rightProps().refreshKey;
+    threadStates["t-1"] = "error";
+    view.rerender(<App />);
+    expect(rightProps().refreshKey).toBe(before + 1);
+  });
+
+  it("fetches nothing while the turn goes from running to waiting for an approval and back", async () => {
+    const view = await running();
+    const before = { key: rightProps().refreshKey, lists: calls("thread/list").length };
+    threadStates["t-1"] = "waiting";
+    view.rerender(<App />);
+    threadStates["t-1"] = "running";
+    view.rerender(<App />);
+    await settle();
+    expect(rightProps().refreshKey).toBe(before.key);
+    expect(calls("thread/list")).toHaveLength(before.lists);
+  });
+
+  it("fetches nothing for a thread that was idle all along", async () => {
+    const view = await running("idle");
+    const before = rightProps().refreshKey;
+    view.rerender(<App />);
+    threadStates["t-1"] = "done";
+    view.rerender(<App />);
+    expect(rightProps().refreshKey).toBe(before);
+  });
+
+  it("fetches once per turn, not once per render after it", async () => {
+    const view = await running();
+    const before = rightProps().refreshKey;
+    threadStates["t-1"] = "idle";
+    view.rerender(<App />);
+    view.rerender(<App />);
+    view.rerender(<App />);
+    expect(rightProps().refreshKey).toBe(before + 1);
+  });
+});
+
+describe("App: New session", () => {
+  it("clears the conversation of the mode in view, and leaves the other mode's", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("code-thread"));
+    await clickTab("Chat");
+    act(() => chatProps().onRootChange("chat-thread"));
+    fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+    expect(chatProps().rootId).toBeNull();
+    await clickTab("Code");
+    expect(chatProps().rootId).toBe("code-thread");
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(chatProps().rootId).toBeNull();
+    expect(rightProps().rootId).toBeNull();
+  });
+
+  it("goes back to the main thread", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => chatProps().onViewChange("sub-1"));
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(chatProps().viewId).toBeNull();
+  });
+
+  it("keeps the model that is chosen", async () => {
+    await ready();
+    act(() => chatProps().onChoice({ provider: "ollama", model: "qwen3" }));
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(chatProps().choice).toEqual({ provider: "ollama", model: "qwen3" });
+  });
+
+  it("goes back to the configured model when none is chosen", async () => {
+    await ready();
+    act(() => chatProps().onChoice({ provider: "ollama", model: "" }));
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "claude-opus-4" });
+  });
+
+  it("closes an open page", async () => {
+    routes["skills/list"] = () => ({ data: [] });
+    await ready();
+    fireEvent.click(navRow("Skills"));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(pageTitle()).toBeNull();
+  });
+
+  it("does not fetch the session list: nothing was saved yet", async () => {
+    await ready();
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    await settle();
+    expect(calls("thread/list")).toHaveLength(1);
+  });
+});
+
+describe("App: pages", () => {
+  beforeEach(() => {
+    routes["skills/list"] = () => ({ data: [] });
+    routes["plugin/list"] = () => ({ marketplaces: [], marketplaceLoadErrors: [], featuredPluginIds: [] });
+    routes["mcpServerStatus/list"] = () => ({ data: [], nextCursor: null });
+  });
+
+  const open = async (label: string) => {
+    fireEvent.click(navRow(label));
+    await settle();
+  };
+
+  it("shows the page in place of the conversation, which stays mounted", async () => {
+    await ready();
+    const pane = screen.getByTestId("chat-pane");
+    expect(pane.parentElement?.className).toBe("center-chat");
+    await open("Skills");
+    expect(pageTitle()).toBe("Skills");
+    expect(navRow("Skills").classList.contains("selected")).toBe(true);
+    expect(screen.getByTestId("chat-pane")).toBe(pane);
+    expect(pane.parentElement?.className).toBe("hidden");
+  });
+
+  it("asks for the skills of the workspace in Code", async () => {
+    await ready();
+    await open("Skills");
+    expect(calls("skills/list")).toEqual([{ cwds: [CWD], forceReload: false }]);
+  });
+
+  it("asks for the skills and plugins of the chat folder in Chat", async () => {
+    await ready();
+    await clickTab("Chat");
+    await open("Skills");
+    expect(calls("skills/list")).toEqual([{ cwds: [CHAT_DIR], forceReload: false }]);
+    await open("Plugins");
+    expect(calls("plugin/list")).toEqual([{ cwds: [CHAT_DIR] }]);
+  });
+
+  it("lists on the Providers page the providers of the model picker", async () => {
+    await ready();
+    await open("Providers");
+    expect(Array.from(document.querySelectorAll(".page .list-name")).map((n) => n.textContent)).toEqual(["hibox", "ollama"]);
+    expect(Array.from(document.querySelectorAll(".page .list-detail")).map((n) => n.textContent)).toEqual([
+      "2 models · https://hibox.example.dev/v1",
+      "1 model · http://localhost:11434/v1",
+    ]);
+  });
+
+  it("gives the Proxies page the hcodex home", async () => {
+    await ready();
+    await open("Proxies");
+    expect(screen.getByTestId("proxies-page").textContent).toBe(HOME);
+  });
+
+  it("goes back to the conversation on Back", async () => {
+    await ready();
+    await open("Skills");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(pageTitle()).toBeNull();
+    expect(screen.getByTestId("chat-pane").parentElement?.className).toBe("center-chat");
+    expect(document.querySelectorAll(".nav-row.selected")).toHaveLength(0);
+  });
+
+  it("closes the page when its row in the sidebar is clicked again", async () => {
+    await ready();
+    await open("MCP servers");
+    expect(pageTitle()).toBe("MCP servers");
+    await open("MCP servers");
+    expect(pageTitle()).toBeNull();
+  });
+
+  it("goes from one page straight to another", async () => {
+    await ready();
+    await open("Skills");
+    await open("Plugins");
+    expect(pageTitle()).toBe("Plugins");
+    expect(document.querySelectorAll(".page")).toHaveLength(1);
+  });
+
+  it("closes the page when Chat or Code is clicked, the mode already on included", async () => {
+    await ready();
+    await open("Skills");
+    await clickTab("Code");
+    expect(pageTitle()).toBeNull();
+    await open("Skills");
+    await clickTab("Chat");
+    expect(pageTitle()).toBeNull();
+  });
+
+  it("closes the page when a saved session is opened", async () => {
+    sessions = [thread("t-1", { name: "Fix login" })];
+    await ready();
+    await open("Skills");
+    await openSession("Fix login");
+    expect(pageTitle()).toBeNull();
+    expect(chatProps().rootId).toBe("t-1");
+  });
+
+  it("closes the page when a workspace is clicked, the current one included", async () => {
+    await ready();
+    await open("Skills");
+    fireEvent.click(document.querySelector(".workspace-row.current")!);
+    expect(pageTitle()).toBeNull();
+    expect(chatProps().cwd).toBe(CWD);
+  });
+
+  it("keeps the workspace pane beside an open page", async () => {
+    await ready();
+    await open("Skills");
+    expect(rightHost().className).toBe("right-host");
+  });
+});
+
+describe("App: opening a saved session", () => {
+  it("resumes a session of the workspace as a code session and shows it", async () => {
+    sessions = [thread("t-1", { name: "Fix login", modelProvider: "ollama", model: "qwen3" })];
+    await ready();
+    await openSession("Fix login");
+    expect(resumeThread).toHaveBeenCalledTimes(1);
+    expect(resumeThread).toHaveBeenCalledWith("t-1", "code");
+    expect(chatProps().kind).toBe("code");
+    expect(chatProps().rootId).toBe("t-1");
+    expect(rightProps().rootId).toBe("t-1");
+    expect(sessionRow("Fix login").classList.contains("selected")).toBe(true);
+  });
+
+  it("shows the thread the server resumed, when its id is not the one asked for", async () => {
+    sessions = [thread("t-1", { name: "Fix login" })];
+    vi.mocked(resumeThread).mockResolvedValue("t-1-resumed");
+    await ready();
+    await openSession("Fix login");
+    expect(chatProps().rootId).toBe("t-1-resumed");
+  });
+
+  it("keeps the session on the provider and model it was recorded with", async () => {
+    sessions = [thread("t-1", { name: "Fix login", modelProvider: "ollama", model: "qwen3" })];
+    await ready();
+    await openSession("Fix login");
+    expect(chatProps().choice).toEqual({ provider: "ollama", model: "qwen3" });
+  });
+
+  it("leaves the model empty for a session whose model the server does not know", async () => {
+    sessions = [thread("t-1", { name: "Fix login", modelProvider: "ollama", model: null })];
+    await ready();
+    await openSession("Fix login");
+    expect(chatProps().choice).toEqual({ provider: "ollama", model: "" });
+  });
+
+  it("keeps the current choice for a session recorded without a provider", async () => {
+    sessions = [thread("t-1", { name: "Fix login", modelProvider: "", model: "gpt-5" })];
+    await ready();
+    await openSession("Fix login");
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "claude-opus-4" });
+  });
+
+  it("goes back to the main thread and fetches the session list again", async () => {
+    sessions = [thread("t-1", { name: "Fix login" })];
+    await ready();
+    act(() => chatProps().onRootChange("t-0"));
+    act(() => chatProps().onViewChange("sub-1"));
+    await settle();
+    const lists = calls("thread/list").length;
+    await openSession("Fix login");
+    expect(chatProps().viewId).toBeNull();
+    expect(calls("thread/list")).toHaveLength(lists + 1);
+  });
+
+  it("moves to the folder of a session of another workspace", async () => {
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    await ready();
+    await openSession("Site work");
+    expect(chatProps().cwd).toBe("/work/site");
+    expect(rightProps().cwd).toBe("/work/site");
+    expect(chatProps().rootId).toBe("t-2");
+    expect(document.querySelector(".workspace-row.current")?.getAttribute("title")).toBe("/work/site");
+  });
+
+  it("closes the files of the workspace it leaves, and keeps the other tabs", async () => {
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("text") });
+    await ready();
+    await act(async () => chatProps().onOpenFile("/work/app/src/main.ts"));
+    expect(rightProps().files).toHaveLength(1);
+    await openSession("Site work");
+    expect(rightProps().files).toEqual([]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("keeps the open files for a session of the same workspace", async () => {
+    sessions = [thread("t-1", { name: "Fix login" })];
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("text") });
+    await ready();
+    await act(async () => chatProps().onOpenFile("/work/app/src/main.ts"));
+    await openSession("Fix login");
+    expect(rightProps().files.map((f) => f.path)).toEqual(["/work/app/src/main.ts"]);
+    expect(rightProps().panes.active).toBe("file:/work/app/src/main.ts");
+  });
+
+  it("resumes a chat from the history as a chat session, read-only", async () => {
+    await ready();
+    sessions = [thread("c-1", { name: "Công thức phở", cwd: CHAT_DIR })];
+    await clickTab("Chat");
+    await openSession("Công thức phở");
+    expect(resumeThread).toHaveBeenCalledWith("c-1", "chat");
+    expect(chatProps().kind).toBe("chat");
+    expect(chatProps().rootId).toBe("c-1");
+    expect(chatProps().cwd).toBe(CHAT_DIR);
+    // The workspace of Code is untouched by a chat.
+    expect(rightProps().cwd).toBe(CWD);
+  });
+
+  it("opens a session of a project folder as a code session, even from Chat", async () => {
+    await ready();
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    await clickTab("Chat");
+    await openSession("Site work");
+    expect(resumeThread).toHaveBeenCalledWith("t-2", "code");
+    expect(chatProps().kind).toBe("code");
+    expect(chatProps().cwd).toBe("/work/site");
+    expect(chatProps().rootId).toBe("t-2");
+    expect(screen.getByRole("tab", { name: "Code" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("says in the footer why a session could not be opened, and keeps the one that is open", async () => {
+    sessions = [thread("t-1", { name: "Fix login", modelProvider: "ollama", model: "qwen3" })];
+    vi.mocked(resumeThread).mockRejectedValue(new Error("no rollout found for thread t-1"));
+    await ready();
+    act(() => chatProps().onRootChange("t-0"));
+    await settle();
+    await openSession("Fix login");
+    expect(footer()).toBe("open session failed: Error: no rollout found for thread t-1");
+    expect(chatProps().rootId).toBe("t-0");
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "claude-opus-4" });
+    expect(bootScreen()).toBeNull();
+  });
+
+  it("keeps an open page when the session could not be opened", async () => {
+    routes["skills/list"] = () => ({ data: [] });
+    sessions = [thread("t-1", { name: "Fix login" })];
+    vi.mocked(resumeThread).mockRejectedValue(new Error("boom"));
+    await ready();
+    fireEvent.click(navRow("Skills"));
+    await settle();
+    await openSession("Fix login");
+    expect(pageTitle()).toBe("Skills");
+  });
+});
+
+describe("App: switching workspace", () => {
+  const addFolder = (path: string) => {
+    fireEvent.click(screen.getByRole("button", { name: "Open another folder" }));
+    const input = document.querySelector<HTMLInputElement>("input.add-folder")!;
+    fireEvent.change(input, { target: { value: path } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  };
+
+  it("makes the typed folder the workspace of the conversation and of the pane", async () => {
+    await ready();
+    addFolder("/work/site");
+    expect(chatProps().cwd).toBe("/work/site");
+    expect(rightProps().cwd).toBe("/work/site");
+    expect(document.querySelector(".workspace-row.current")?.getAttribute("title")).toBe("/work/site");
+  });
+
+  it("starts the new workspace with no open session", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => chatProps().onViewChange("sub-1"));
+    addFolder("/work/site");
+    expect(chatProps().rootId).toBeNull();
+    expect(chatProps().viewId).toBeNull();
+  });
+
+  it("closes the files of the workspace it leaves", async () => {
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("text") });
+    await ready();
+    await act(async () => chatProps().onOpenFile("/work/app/src/main.ts"));
+    addFolder("/work/site");
+    expect(rightProps().files).toEqual([]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+  });
+
+  it("moves to a workspace clicked in the sidebar", async () => {
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    await ready();
+    fireEvent.click(document.querySelector('.workspace-row[title="/work/site"]')!);
+    expect(chatProps().cwd).toBe("/work/site");
+    // Clicking a folder opens none of its sessions.
+    expect(resumeThread).not.toHaveBeenCalled();
+    expect(chatProps().rootId).toBeNull();
+  });
+
+  it("changes nothing when the folder is the one already open", async () => {
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("text") });
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    await act(async () => chatProps().onOpenFile("/work/app/src/main.ts"));
+    addFolder(CWD);
+    expect(chatProps().rootId).toBe("t-1");
+    expect(rightProps().files).toHaveLength(1);
+    expect(rightProps().panes.active).toBe("file:/work/app/src/main.ts");
+  });
+
+  it("leaves the chat's session alone", async () => {
+    await ready();
+    await clickTab("Chat");
+    act(() => chatProps().onRootChange("chat-thread"));
+    await clickTab("Code");
+    addFolder("/work/site");
+    await clickTab("Chat");
+    expect(chatProps().rootId).toBe("chat-thread");
+    expect(chatProps().cwd).toBe(CHAT_DIR);
+  });
+});
+
+describe("App: opening a file", () => {
+  const PATH = "/work/app/src/main.ts";
+  const openFile = (path = PATH) => act(async () => chatProps().onOpenFile(path));
+
+  beforeEach(() => {
+    // "xin chào" in UTF-8, base64 as the server sends file bytes.
+    routes["fs/readFile"] = () => ({ dataBase64: "eGluIGNow6Bv" });
+  });
+
+  it("reads the file from the server and opens it as a tab in front", async () => {
+    await ready();
+    await openFile();
+    expect(calls("fs/readFile")).toEqual([{ path: PATH }]);
+    expect(rightProps().files).toEqual([{ path: PATH, content: "xin chào", saved: "xin chào" }]);
+    expect(last(rightProps().panes.tabs)).toEqual({ id: `file:${PATH}`, kind: "file", path: PATH });
+    expect(rightProps().panes.active).toBe(`file:${PATH}`);
+  });
+
+  it("opens a file picked in the workspace pane the same way", async () => {
+    await ready();
+    await act(async () => rightProps().onOpenFile(PATH));
+    expect(rightProps().files.map((f) => f.path)).toEqual([PATH]);
+    expect(rightProps().panes.active).toBe(`file:${PATH}`);
+  });
+
+  it("opens the workspace pane when it was hidden", async () => {
+    await ready();
+    act(() => chatProps().onToggleRight());
+    await openFile();
+    expect(rightHost().className).toBe("right-host");
+  });
+
+  it("brings an open file forward without reading it again, keeping its unsaved text", async () => {
+    await ready();
+    await openFile();
+    act(() => rightProps().setFiles((files) => files.map((f) => ({ ...f, content: "edited, not saved" }))));
+    act(() => rightProps().setPanes((p) => ({ ...p, active: "files" })));
+    await openFile();
+    expect(calls("fs/readFile")).toHaveLength(1);
+    expect(rightProps().files).toEqual([{ path: PATH, content: "edited, not saved", saved: "xin chào" }]);
+    expect(rightProps().panes.active).toBe(`file:${PATH}`);
+    expect(tabIds().filter((id) => id === `file:${PATH}`)).toHaveLength(1);
+  });
+
+  it("opens several files, each a tab of its own", async () => {
+    await ready();
+    await openFile("/work/app/a.ts");
+    await openFile("/work/app/b.ts");
+    expect(rightProps().files.map((f) => f.path)).toEqual(["/work/app/a.ts", "/work/app/b.ts"]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1", "file:/work/app/a.ts", "file:/work/app/b.ts"]);
+    expect(rightProps().panes.active).toBe("file:/work/app/b.ts");
+  });
+
+  it("opens the file once when it is asked for twice before the first read is back", async () => {
+    const reads = [deferred<unknown>(), deferred<unknown>()];
+    let n = 0;
+    routes["fs/readFile"] = () => reads[n++].promise;
+    await ready();
+    const open = chatProps().onOpenFile;
+    act(() => {
+      open(PATH);
+      open(PATH);
+    });
+    reads[0].resolve({ dataBase64: btoa("first") });
+    reads[1].resolve({ dataBase64: btoa("second") });
+    await settle();
+    expect(rightProps().files).toEqual([{ path: PATH, content: "first", saved: "first" }]);
+    expect(tabIds().filter((id) => id === `file:${PATH}`)).toHaveLength(1);
+  });
+
+  it("opens nothing, with a warning, when the file cannot be read", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    routes["fs/readFile"] = () => Promise.reject(new Error("No such file or directory"));
+    await ready();
+    act(() => chatProps().onToggleRight());
+    await openFile("/work/app/gone.ts");
+    expect(rightProps().files).toEqual([]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+    expect(rightProps().panes.active).toBe("files");
+    expect(rightHost().className).toBe("hidden");
+    expect(warn).toHaveBeenCalledWith("open failed:", expect.any(Error));
+  });
+
+  it("forgets a file's text when its tab is closed", async () => {
+    await ready();
+    await openFile("/work/app/a.ts");
+    await openFile("/work/app/b.ts");
+    act(() => rightProps().onClosePane("file:/work/app/a.ts"));
+    expect(rightProps().files.map((f) => f.path)).toEqual(["/work/app/b.ts"]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1", "file:/work/app/b.ts"]);
+  });
+
+  it("reads a closed file again the next time it is opened", async () => {
+    await ready();
+    await openFile();
+    act(() => rightProps().onClosePane(`file:${PATH}`));
+    await openFile();
+    expect(calls("fs/readFile")).toHaveLength(2);
+    expect(rightProps().files).toHaveLength(1);
+  });
+
+  it("keeps the open files when another kind of tab is closed", async () => {
+    await ready();
+    await openFile();
+    act(() => rightProps().onClosePane("terminal-1"));
+    expect(rightProps().files.map((f) => f.path)).toEqual([PATH]);
+  });
+
+  it("ignores the close of a tab that is not there", async () => {
+    await ready();
+    await openFile();
+    act(() => rightProps().onClosePane("file:/work/app/never-opened.ts"));
+    expect(rightProps().files.map((f) => f.path)).toEqual([PATH]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1", `file:${PATH}`]);
+  });
+
+  it("does not remember open files for the next launch: they belong to a workspace", async () => {
+    await ready();
+    await openFile();
+    const saved = JSON.parse(localStorage.getItem("hcodex.panes")!) as { tabs: Array<{ id: string }>; active: string };
+    expect(saved.tabs.map((t) => t.id)).toEqual(["changes", "files", "terminal-1"]);
+    expect(saved.active).toBe("files");
+  });
+});
+
+describe("App: panel widths", () => {
+  const sideHandle = () => document.querySelector<HTMLElement>(".sidebar .resizer.right")!;
+  const rightHandle = () => document.querySelector<HTMLElement>(".right-host .resizer.left")!;
+  const drag = (handle: HTMLElement, x: number) => {
+    fireEvent.pointerDown(handle, { pointerId: 1 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: x });
+    fireEvent.pointerUp(handle, { pointerId: 1 });
+  };
+
+  it("starts with the default sidebar and a workspace pane of 42% of the window", async () => {
+    // jsdom's window is 1024 wide.
+    expect(window.innerWidth).toBe(1024);
+    await ready();
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 430px)");
+  });
+
+  it("starts with the widths saved the last time", async () => {
+    localStorage.setItem("hcodex.sideWidth", "300");
+    localStorage.setItem("hcodex.rightWidth", "500");
+    await ready();
+    expect(columns()).toBe("300px minmax(320px, 1fr) minmax(320px, 500px)");
+  });
+
+  it("has a handle on the right edge of the sidebar and one on the left edge of the workspace pane", async () => {
+    await ready();
+    expect(document.querySelectorAll('[role="separator"]')).toHaveLength(2);
+    expect(sideHandle()).not.toBeNull();
+    expect(rightHandle()).not.toBeNull();
+  });
+
+  it("makes the sidebar as wide as the pointer is far from the left, and remembers it", async () => {
+    await ready();
+    drag(sideHandle(), 300);
+    expect(columns()).toBe("300px minmax(320px, 1fr) minmax(320px, 430px)");
+    expect(localStorage.getItem("hcodex.sideWidth")).toBe("300");
+  });
+
+  it("keeps the sidebar between 200 and 440 pixels", async () => {
+    await ready();
+    drag(sideHandle(), 40);
+    expect(columns().startsWith("200px ")).toBe(true);
+    drag(sideHandle(), 900);
+    expect(columns().startsWith("440px ")).toBe(true);
+  });
+
+  it("puts the sidebar back to its default on a double-click", async () => {
+    await ready();
+    drag(sideHandle(), 300);
+    fireEvent.doubleClick(sideHandle());
+    expect(columns().startsWith("252px ")).toBe(true);
+    expect(localStorage.getItem("hcodex.sideWidth")).toBe("252");
+  });
+
+  it("makes the workspace pane as wide as the pointer is far from the right, and remembers it", async () => {
+    await ready();
+    drag(rightHandle(), 650);
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 374px)");
+    expect(localStorage.getItem("hcodex.rightWidth")).toBe("374");
+  });
+
+  it("keeps the workspace pane at 320 pixels or more", async () => {
+    await ready();
+    drag(rightHandle(), 1000);
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 320px)");
+  });
+
+  it("leaves 320 pixels to the conversation, beside the sidebar as wide as it is", async () => {
+    await ready();
+    drag(rightHandle(), 100);
+    // 1024 - 252 (sidebar) - 320 (conversation)
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 452px)");
+    drag(sideHandle(), 440);
+    drag(rightHandle(), 100);
+    expect(columns()).toBe("440px minmax(320px, 1fr) minmax(320px, 320px)");
+  });
+
+  it("puts the workspace pane back to 42% of the window on a double-click", async () => {
+    await ready();
+    drag(rightHandle(), 650);
+    fireEvent.doubleClick(rightHandle());
+    expect(columns()).toBe("252px minmax(320px, 1fr) minmax(320px, 430px)");
+  });
+
+  it("keeps the sidebar's width when the workspace pane is hidden", async () => {
+    await ready();
+    drag(sideHandle(), 300);
+    act(() => chatProps().onToggleRight());
+    expect(columns()).toMatch(twoColumns(300));
+  });
+});
+
+describe("App: what it never does on its own", () => {
+  it("starts no thread and resumes none while starting", async () => {
+    sessions = [thread("t-1")];
+    await ready();
+    expect(resumeThread).not.toHaveBeenCalled();
+    expect(request.mock.calls.map(([method]) => method).filter((m) => m.startsWith("thread/") && m !== "thread/list")).toEqual([]);
+  });
+
+  it("sends nothing to the server but what starting and the sidebar need", async () => {
+    await ready();
+    await waitFor(() => expect(calls("thread/list")).toHaveLength(1));
+    expect(request.mock.calls.map(([method]) => method).sort()).toEqual(
+      ["config/read", "fs/createDirectory", "model/list", "model/list", "modelProvider/list", "thread/list"].sort(),
+    );
+  });
+});

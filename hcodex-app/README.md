@@ -136,6 +136,30 @@ Without `HCODEX_APP_WS` the proxy is off, which is the case for `pnpm tauri dev`
 - Sub-agents are not announced by `thread/started`; they arrive as `subAgentActivity` items
   of the parent and as events tagged with their own `threadId`.
 
+## Unit tests
+
+```bash
+pnpm test                        # vitest: libraries in node, components in jsdom (under a minute)
+pnpm exec tsc --noEmit -p tests  # type check of the tests (needs src/protocol: pnpm gen:protocol)
+cd src-tauri && cargo test       # the Rust side: which binary and home, the app-server pipes
+```
+
+`scripts/harness-unit.sh app` (and `desktop` for the Rust side) runs the same from the repo root.
+
+| Files | What they test |
+|---|---|
+| `tests/*.test.ts` | Pure functions of `src/lib` and of components, on both platforms by replacing `navigator` |
+| `tests/rpc.test.ts`, `transport.test.ts`, `git.test.ts` | The JSON-RPC client, the WebSocket and Tauri transports, the git helpers, against a fake transport |
+| `tests/store-wiring.test.tsx` | The real store, driven by the notifications an app-server sends |
+| `tests/<Component>.ui.test.tsx` | One file per component, rendered in jsdom: what is shown in each state, what a click or a key sends |
+| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the working directory |
+
+A component test starts with `// @vitest-environment jsdom` and imports `render`, `screen`,
+`fireEvent` from `./dom`, which unmounts after each test. Requests are checked on a mocked
+`rpc`, never on a running app-server. The file is named `<Component>.ui.test.tsx` because
+Windows and macOS would take `Sessions.test.tsx` and `sessions.test.ts` for one file in the
+type check.
+
 ## Smoke tests (no GUI needed)
 
 ```bash

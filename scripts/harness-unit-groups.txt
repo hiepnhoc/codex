@@ -23,3 +23,6 @@
 # Memories on a provider that is not OpenAI's, and on Windows: the model of the background
 # jobs, the skip when the consolidation agent cannot act, a summary written with a BOM.
 -p codex-memories-write -- hcodex_tests
+
+# app-server: a thread recorded on another configured provider stays writable and resumable.
+-p codex-app-server --lib -- hcodex_tests

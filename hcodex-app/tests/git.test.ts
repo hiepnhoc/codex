@@ -1,0 +1,129 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn() } }));
+
+import { listFiles, workspaceDiff } from "../src/lib/git";
+import { shCommand } from "../src/lib/platform";
+import { rpc } from "../src/lib/rpc";
+
+const request = vi.mocked(rpc.request);
+const exec = (stdout: string, exitCode = 0, stderr = "") => ({ exitCode, stdout, stderr });
+
+type ExecParams = { command: string[]; cwd: string; timeoutMs: number; outputBytesCap: number; env: Record<string, string> };
+const params = (call = 0) => request.mock.calls[call][1] as ExecParams;
+const script = (call = 0) => params(call).command[2];
+
+const TWO_FILES = [
+  "diff --git a/src/a.ts b/src/a.ts",
+  "--- a/src/a.ts",
+  "+++ b/src/a.ts",
+  "@@ -1 +1 @@",
+  "-old",
+  "+new",
+  "diff --git a/ghi chú.md b/ghi chú.md",
+  "new file mode 100644",
+  "--- /dev/null",
+  "+++ b/ghi chú.md",
+  "@@ -0,0 +1 @@",
+  "+xin chào",
+  "",
+].join("\n");
+
+beforeEach(() => {
+  request.mockResolvedValue(exec(""));
+});
+
+describe("workspaceDiff", () => {
+  it("runs one shell script in the workspace, through command/exec", async () => {
+    await workspaceDiff("/work/app");
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0][0]).toBe("command/exec");
+    expect(params().cwd).toBe("/work/app");
+    expect(params().command).toEqual(shCommand(script()));
+  });
+
+  it("never takes git's index lock away from the agent", async () => {
+    await workspaceDiff("/work/app");
+    expect(params().env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });
+  });
+
+  it("limits how long it waits and how much it reads", async () => {
+    await workspaceDiff("/work/app");
+    expect(params().timeoutMs).toBe(15000);
+    expect(params().outputBytesCap).toBe(2_000_000);
+  });
+
+  it("asks for tracked changes against HEAD and for untracked files, relative to the folder", async () => {
+    await workspaceDiff("/work/app");
+    expect(script()).toContain("git rev-parse --is-inside-work-tree");
+    expect(script()).toContain("git diff HEAD --no-color --relative");
+    expect(script()).toContain("git ls-files -z --others --exclude-standard");
+    expect(script()).toContain("--no-index /dev/null");
+  });
+
+  it("ends the script with `true`: `git diff --no-index` exits 1 whenever it has something to show", async () => {
+    await workspaceDiff("/work/app");
+    expect(script().endsWith("; true")).toBe(true);
+  });
+
+  it("returns the diff and counts its files", async () => {
+    request.mockResolvedValue(exec(TWO_FILES));
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "diff", text: TWO_FILES, files: 2 });
+  });
+
+  it("counts only headers at the start of a line, not the same words inside a change", async () => {
+    const text = ["diff --git a/notes.md b/notes.md", "@@ -1 +1 @@", "+see the line `diff --git a/x b/x` above", " diff --git a/y b/y", ""].join("\n");
+    request.mockResolvedValue(exec(text));
+    expect(await workspaceDiff("/work/app")).toMatchObject({ kind: "diff", files: 1 });
+  });
+
+  it("is an empty diff of no files in a clean workspace", async () => {
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "diff", text: "", files: 0 });
+  });
+
+  it("is unavailable, with git's own words, outside a repository", async () => {
+    request.mockResolvedValue(exec("", 3, "fatal: not a git repository (or any of the parent directories): .git\n"));
+    expect(await workspaceDiff("/tmp/plain")).toEqual({
+      kind: "unavailable",
+      reason: "fatal: not a git repository (or any of the parent directories): .git",
+    });
+  });
+
+  it("says so when the script failed without a word", async () => {
+    request.mockResolvedValue(exec("", 3, "  \n"));
+    expect(await workspaceDiff("/tmp/plain")).toEqual({ kind: "unavailable", reason: "not a git repository" });
+  });
+
+  it("is unavailable, not an exception, when the request itself fails", async () => {
+    request.mockRejectedValue(new Error("command/exec: timed out"));
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "unavailable", reason: "Error: command/exec: timed out" });
+  });
+});
+
+describe("listFiles", () => {
+  it("lists what git tracks or would track, else every file outside the build folders", async () => {
+    await listFiles("/work/app");
+    expect(request.mock.calls[0][0]).toBe("command/exec");
+    expect(params().cwd).toBe("/work/app");
+    expect(params().command).toEqual(shCommand(script()));
+    expect(script()).toContain("git ls-files -co --exclude-standard");
+    expect(script()).toContain("find . -type f");
+    for (const skipped of ["*/.git/*", "*/node_modules/*", "*/target/*"]) expect(script()).toContain(`-not -path '${skipped}'`);
+    expect(params().env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });
+    expect(params().outputBytesCap).toBe(4_000_000);
+  });
+
+  it("returns one path per line, without the empty ones", async () => {
+    request.mockResolvedValue(exec("src/a.ts\n\ndocs/ghi chú.md\nREADME.md\n"));
+    expect(await listFiles("/work/app")).toEqual(["src/a.ts", "docs/ghi chú.md", "README.md"]);
+  });
+
+  it("is an empty list for an empty folder", async () => {
+    expect(await listFiles("/work/empty")).toEqual([]);
+  });
+
+  it("lets a failed request reach the caller", async () => {
+    request.mockRejectedValue(new Error("command/exec: timed out"));
+    await expect(listFiles("/work/app")).rejects.toThrow("timed out");
+  });
+});

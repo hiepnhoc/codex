@@ -696,6 +696,60 @@ Chặn lỗi CRLF ở ba tầng: hàm chuẩn hoá về LF trước khi tìm đo
 phát hành. Thêm cho model yếu: tham số của `apply_patch` đặt tên khác `input` (`patch`,
 `content`) vẫn được nhận khi nó là trường chuỗi duy nhất.
 
+## Unit test cho cả giao diện app, phần Rust của app, plugin và skill (19/12/2026)
+
+Trước đợt này test của app chỉ phủ `src/lib` và hàm thuần; component, store, transport, phần
+Rust của Tauri, plugin và phần lớn hành vi của skill chưa có test nào. Giờ mỗi phần có một lớp:
+
+| Phần | Test ở đâu | Số test | Chạy bằng |
+|---|---|---|---|
+| Component của app (19 file, mỗi component một file) | `hcodex-app/tests/<Component>.ui.test.tsx`, jsdom + Testing Library | 1428 | `scripts/harness-unit.sh app` |
+| Thư viện của app: client JSON-RPC, hai transport, git, store nhận notification | `tests/rpc.test.ts`, `transport.test.ts`, `git.test.ts`, `store-wiring.test.tsx` | 125 | như trên |
+| Phần Rust của app (Tauri) | `hcodex-app/src-tauri/src/tests.rs` | 34 | `scripts/harness-unit.sh desktop` |
+| Plugin: marketplace, cài, skill và MCP của plugin, duyệt hook | `scripts/harness-tests/test_plugins.py`, mã `PL01`–`PL20` | 20 | `scripts/harness-test.sh -k PL-` |
+| Skill: front matter, trùng tên, lồng thư mục, tắt trong config, `skills/list` | `test_skills.py`, thêm `SK10`–`SK18` | 9 | `-k SK` |
+| Kiểm tra nguồn: URL kiểm bản mới, mọi file test harness đều được một nhóm chạy | `test_scripts.py`, `SC12`, `SC13` | 2 | `-k SC` |
+| TUI: `/model` gộp provider khác (danh sách, hàng, lọc, Enter đổi provider) | `tui/src/chatwidget/tests/provider_models_hcodex_tests.rs` | 27 | `scripts/harness-unit.sh rust` |
+| Config: provider và model mặc định, `[tui] model_picker_*`, khoá plugin cache | `core/src/config/config_hcodex_tests.rs` | +7 | như trên |
+
+Cả app: 391 → 1944 test (38 file), chạy dưới một phút. Lớp `desktop` không nằm trong lượt mặc
+định của `harness-unit.sh` vì nó biên dịch Tauri (trên Linux cần gói WebKitGTK).
+
+Test component chỉ có giá trị nếu nó bắt được lỗi, nên đã thử: cấy 12 lỗi hành vi vào 12
+component (đổi điều kiện, bỏ một lệnh gọi, đảo thứ tự), chạy lại, cả 12 đều làm test đỏ; sau đó
+trả nguồn về nguyên trạng.
+
+Thay đổi hành vi duy nhất của đợt này nằm ở `hcodex-app/src-tauri/src/lib.rs`: các quyết định
+(chọn binary, chọn home, thư mục làm việc, chuyển từng dòng của app-server) tách thành hàm nhận
+tham số để test được, và vòng đọc stdout/stderr đọc theo byte. Trước đó một dòng không phải
+UTF-8 trong output của app-server làm vòng đọc dừng hẳn: app im lặng cho tới khi mở lại.
+
+Một lỗi suite tìm ra từ 18/12 đã sửa trong đợt này: trên Windows, bộ nạp skill (và danh sách
+skill tin cậy của guardian) lấy home từ `dirs::home_dir()`, hàm này hỏi hệ thống và bỏ qua
+`USERPROFILE`. Hậu quả: skill thật trong `~/.agents/skills` của máy lọt vào mọi request mà
+suite gửi mock provider, và một script đặt `USERPROFILE` không đổi được home. Giờ cả hai đi
+qua `codex_utils_home_dir::user_home_dir()` (`utils/home-dir/src/hcodex_user_home.rs`):
+`USERPROFILE` thắng khi nó được đặt. `SK08`, `SK09` hết là known gap.
+
+Những chỗ test chỉ ra mà **chưa sửa** (sửa là đổi hành vi, để quyết từng cái):
+
+| Ở đâu | Chuyện gì |
+|---|---|
+| `hcodex --help`, `hcodex plugin --help` | Vẫn in "Codex CLI" và `Usage: codex` |
+| Hook của plugin trên Windows | Lệnh hook chạy trong PowerShell, nên `"đường dẫn" "script"` kiểu sh thoát mã 1; phải viết `& "…" "…"` |
+| `App.tsx:197-202` | Mở thư mục thất bại vẫn đổi workspace và đóng các file đang mở |
+| `App.tsx:209` | Lỗi ở chân cửa sổ không bao giờ tự xoá |
+| `App.tsx:136` | Phím tắt đổi pane đòi ⌘, không bấm được trên Windows |
+| `ChatPane.tsx:92` | Gửi thất bại thì mất luôn chữ vừa gõ |
+| `ChatPane.tsx:71-73`, `App.tsx:263` | Lỗi và bản nháp của ô chat lọt sang session khác |
+| `store.ts:389-403` | Yêu cầu duyệt từ một thread app chưa thấy thì không hiện ở đâu |
+| `Markdown.tsx:117` | Chữ tiếng Việt có dấu nối với nhau bằng `_` bị in nghiêng |
+| `Pages.tsx:95-96,126-127` | Lỗi tải danh sách bị nuốt, trang trống không lời giải thích |
+| `Editor.tsx:70`, `Editor.tsx:62` | Ctrl+S không ăn khi bật Caps Lock; "Save failed" bị timer cũ xoá |
+| `FuseboxAccounts.tsx:263`, `:256` | Xoá ô Priority gửi `0`; priority bị server từ chối vẫn hiện như đã lưu |
+| `RightPane.tsx:123,125` | Đường dẫn tuyệt đối kiểu Windows trong patch của một turn |
+| `scripts/harness-unit-groups.txt` | `app-server/src/config_manager_hcodex_tests.rs` không nhóm nào chạy (đã thêm nhóm; `SC13` giữ cho chuyện này không lặp lại) |
+
 ## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
 
 Đo lại 7 model trên bản có system prompt đầy đủ (chi tiết:
