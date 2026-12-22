@@ -1860,6 +1860,8 @@ impl App {
             .requested_permission_profiles
             .remove(&thread_id);
         let key = self.bind_task_root(thread_id);
+        // hcodex: a session left without quitting is marked in the resume picker.
+        crate::hcodex_open_sessions::showing(&self.config.codex_home, thread_id);
         if self.local_settings.workspace_enabled(&self.config)
             && matches!(
                 presentation,

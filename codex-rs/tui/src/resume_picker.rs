@@ -1269,6 +1269,23 @@ async fn load_app_server_page(
             Some((row, (thread_id, history_mode)))
         })
         .unzip();
+    // hcodex: a row shows what the user said last in the session, not first.
+    let mut rows: Vec<Row> = rows;
+    let last_messages = crate::hcodex_resume_last_message::last_user_messages(
+        rows.iter().map(|row| row.path.clone()).collect(),
+    )
+    .await;
+    for (row, last_message) in rows.iter_mut().zip(last_messages) {
+        if let (Some(thread_id), Some(last_message)) = (row.thread_id, last_message) {
+            crate::hcodex_resume_last_message::remember_first_message(thread_id, &row.preview);
+            row.preview = last_message;
+        }
+    }
+    // hcodex: a session cut off by a crash, or open in another terminal, says so.
+    crate::hcodex_open_sessions::mark_rows(
+        rows.iter_mut()
+            .map(|row| (row.thread_id, &mut row.preview, &mut row.thread_name)),
+    );
 
     Ok(PickerPage {
         rows,
@@ -1328,6 +1345,10 @@ impl Row {
 
     fn matches_query(&self, query: &str) -> bool {
         if self.preview.to_lowercase().contains(query) {
+            return true;
+        }
+        // hcodex: the preview is the last message; the first one is still searchable.
+        if crate::hcodex_resume_last_message::first_message_matches(self.thread_id, query) {
             return true;
         }
         if let Some(thread_name) = self.thread_name.as_ref()

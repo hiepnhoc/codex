@@ -2216,6 +2216,56 @@ hcodex resume 01a15cb5-da89-7b31-823c-98a86cb5726a
 In ra ngày, thư mục, thread id, câu hỏi đầu tiên, mới nhất trước. Đặt tên thread
 (`/rename`-tương đương: `hcodex resume` nhận cả tên) giúp tìm bằng picker về sau.
 
+### `/resume` hiện câu chat cuối, không phải câu đầu (22/12/2026)
+
+Codex gốc hiện trên mỗi dòng của picker tên phiên, không có tên thì câu chat **đầu tiên**. Phiên
+dài thì câu đầu không còn nói phiên đang làm gì; sau một lần IDE crash đóng nhiều terminal cùng
+lúc, các phiên có giờ cập nhật gần trùng nhau nên cũng không phân biệt được theo thời gian.
+
+| Việc | Ở đâu |
+|---|---|
+| Mỗi dòng hiện câu **cuối cùng** user gõ, đọc từ đuôi file rollout (256 KB, không thấy thì 2 MB, rồi 8 MB). Bỏ qua message user-role do harness viết (`<environment_context>`, `<turn_aborted>`, `# AGENTS.md`, `[hcodex] …`). Câu cuối ngắn hơn 24 ký tự ("tiếp tục") thì ghép câu trước: `tiếp tục ← <câu trước>`. Cắt ở 240 ký tự | `tui/src/hcodex_resume_last_message.rs` |
+| Móc vào picker ở hai chỗ: `load_app_server_page` thay `row.preview`, `Row::matches_query` vẫn tìm theo câu đầu (giữ trong một map theo thread id) | `tui/src/resume_picker.rs`, hai khối có ghi chú `hcodex:` |
+
+Phiên đã đặt tên vẫn hiện tên. Phiên không có file rollout cục bộ, hoặc đuôi 8 MB không có câu user
+nào, giữ câu đầu như cũ. Đo trên 25 phiên mới nhất của máy (lớn nhất 42 MB): 87 ms cho cả trang.
+Test `hcodex_resume_last_message` (9 test), có trong `scripts/harness-unit-groups.txt`.
+
+### `/resume` đánh dấu phiên bị ngắt và phiên đang mở ở terminal khác (22/12/2026)
+
+IDE crash đóng hết terminal; mở lại `/resume` thì không biết phiên nào lúc đó đang mở. File rollout
+không trả lời được: `ShutdownComplete` không được lưu, nên phiên đang chờ ở prompt lúc crash trông
+y hệt phiên đóng bình thường (chỉ phiên chết **giữa một lượt** mới lộ ra, 3 trên 109 phiên khi khảo
+sát).
+
+Nên mỗi hcodex đang chạy giữ một file `~/.hcodex/open-sessions/<pid>.json` ghi thread id nó đang
+hiện, và **giữ khoá** file đó suốt đời tiến trình.
+
+| Kết thúc kiểu gì | File | Picker hiện |
+|---|---|---|
+| `/quit`, Ctrl+C thoát bình thường | bị xoá | không dấu |
+| Crash, `kill`, đóng terminal / IDE không thoát hcodex | còn, khoá đã nhả | `[bị ngắt] ` trước dòng |
+| Tiến trình còn sống ở terminal khác | còn, khoá đang giữ | `[đang mở] ` trước dòng |
+
+Sống hay chết xét bằng **khoá**, không bằng pid, nên pid bị hệ thống dùng lại sau khi khởi động
+lại máy không làm phiên chết trông như đang mở. Resume một phiên bị ngắt thì dấu của nó mất. Dấu
+không ai resume tự hết sau 7 ngày. Thoát với lỗi fatal vẫn để lại dấu.
+
+| Việc | Ở đâu |
+|---|---|
+| Sổ phiên đang mở: ghi, khoá, đọc trạng thái, dọn | `tui/src/hcodex_open_sessions.rs` |
+| Ghi khi phiên được gắn làm phiên chính | `tui/src/app/thread_routing.rs`, sau `self.primary_thread_id = Some(thread_id)` |
+| Xoá khi thoát không phải fatal | `tui/src/lib.rs`, cuối `run_main` |
+| Gắn dấu vào `preview` và tên phiên của từng dòng | `tui/src/resume_picker.rs`, `load_app_server_page` |
+
+Giới hạn: đóng tab terminal bằng nút X mà không `/quit` cũng tính là bị ngắt (hệ điều hành không
+phân biệt được với IDE crash). Picker không xếp lại thứ tự; phiên bị ngắt nằm gần đầu vì xếp theo
+giờ cập nhật. Chỉ áp dụng cho TUI; `hcodex exec` và app không ghi sổ.
+
+Đã thử bằng tiến trình thật trong pty (home riêng): đóng pty và `kill -9` để lại file, `/quit` xoá
+file, picker hiện `[bị ngắt]` trên các phiên có file không khoá. Test `hcodex_open_sessions`
+(8 test), có trong `scripts/harness-unit-groups.txt`.
+
 ## Sự cố thường gặp
 
 **`401 Unauthorized: invalid or missing API key` từ `http://127.0.0.1:8317/v1/responses`**
