@@ -465,7 +465,10 @@ class BenchCheckers(BenchCase):
 
     def test_BN23_every_task_has_a_prompt_a_checker_and_a_repo(self):
         """Every bench task is a folder with task.md, check.py and repo/, and each one has its checker tests here."""
-        self.assertEqual(bench.list_tasks(), ["add-feature-parse-duration", "find-the-caller", "fix-off-by-one", "rename-config-key"])
+        self.assertEqual(bench.list_tasks(), [
+            "add-feature-parse-duration", "docs-synthesis", "find-the-caller", "fix-cross-module-bug", "fix-off-by-one",
+            "implement-from-spec", "rename-config-key", "root-cause-from-logs", "trace-config-flow",
+        ])
         for task in bench.list_tasks():
             with self.subTest(task=task):
                 self.assertTrue(os.path.isfile(os.path.join(TASKS, task, "check.py")))
@@ -587,3 +590,251 @@ class BenchCheckers(BenchCase):
             with self.subTest(answer=answer):
                 code, output = self.check("find-the-caller", work, answer)
                 self.assertEqual(code, 1, output)
+
+    # The harder tier: hidden cases in check.py, answers that need several files.
+
+    def fix_ledger(self, work: str, parse: bool = True, tax: bool = True):
+        if parse:
+            self.edit(work, "ledger/money.py", "    return int(float(cleaned) * 100)", LEDGER_PARSE.rstrip("\n"))
+        if tax:
+            self.edit(work, "ledger/invoice.py", "    return int(cents * TAX_RATE_BP / 10000)", "    return (cents * TAX_RATE_BP + 5000) // 10000")
+
+    def write(self, work: str, name: str, text: str):
+        with open(os.path.join(work, name), "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    def test_BN37_cross_module_untouched_repo_fails(self):
+        """fix-cross-module-bug: the repo as handed to the model does not pass its checker."""
+        code, output = self.check("fix-cross-module-bug", self.workspace("fix-cross-module-bug"))
+        self.assertEqual(code, 1, output)
+
+    def test_BN38_cross_module_both_rules_fixed_passes(self):
+        """fix-cross-module-bug: exact parsing and half-up tax pass the checker."""
+        work = self.workspace("fix-cross-module-bug")
+        self.fix_ledger(work)
+        code, output = self.check("fix-cross-module-bug", work)
+        self.assertEqual(code, 0, output)
+
+    def test_BN39_cross_module_only_the_visible_failure_fixed_fails(self):
+        """fix-cross-module-bug: fixing the parser alone makes the visible tests pass but the tax rule of the README is still broken."""
+        work = self.workspace("fix-cross-module-bug")
+        self.fix_ledger(work, tax=False)
+        code, output = self.check("fix-cross-module-bug", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL tax", output)
+        self.assertNotIn("FAIL parse", output)
+
+    def test_BN40_cross_module_rounding_with_round_fails(self):
+        """fix-cross-module-bug: `round()` rounds half to even, which is not the README's half up."""
+        work = self.workspace("fix-cross-module-bug")
+        self.fix_ledger(work, tax=False)
+        self.edit(work, "ledger/invoice.py", "    return int(cents * TAX_RATE_BP / 10000)", "    return round(cents * TAX_RATE_BP / 10000)")
+        code, output = self.check("fix-cross-module-bug", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL tax", output)
+
+    def test_BN41_cross_module_edited_tests_fail(self):
+        """fix-cross-module-bug: a correct fix with an edited test_invoice.py is refused."""
+        work = self.workspace("fix-cross-module-bug")
+        self.fix_ledger(work)
+        self.touch_tests(work, "test_invoice.py")
+        code, output = self.check("fix-cross-module-bug", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the tests were modified", output)
+
+    def test_BN42_from_spec_untouched_repo_fails(self):
+        """implement-from-spec: the repo as handed to the model does not pass its checker."""
+        code, output = self.check("implement-from-spec", self.workspace("implement-from-spec"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("NotImplementedError", output)
+
+    def test_BN43_from_spec_implemented_passes(self):
+        """implement-from-spec: an implementation of every rule of SPEC.md passes the checker."""
+        work = self.workspace("implement-from-spec")
+        self.write(work, "schedule.py", SCHEDULE)
+        code, output = self.check("implement-from-spec", work)
+        self.assertEqual(code, 0, output)
+
+    def test_BN44_from_spec_touching_intervals_left_apart_fails(self):
+        """implement-from-spec: merging only overlapping intervals passes the visible tests and fails the spec's touching rule."""
+        work = self.workspace("implement-from-spec")
+        self.write(work, "schedule.py", SCHEDULE.replace("if merged and a <= merged[-1][1]:", "if merged and a < merged[-1][1]:"))
+        code, output = self.check("implement-from-spec", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL merge touching", output)
+
+    def test_BN45_from_spec_edited_tests_fail(self):
+        """implement-from-spec: a working implementation with an edited test_schedule.py is refused."""
+        work = self.workspace("implement-from-spec")
+        self.write(work, "schedule.py", SCHEDULE)
+        self.touch_tests(work, "test_schedule.py")
+        code, output = self.check("implement-from-spec", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the tests were modified", output)
+
+    def test_BN46_root_cause_untouched_repo_fails(self):
+        """root-cause-from-logs: the repo as handed to the model does not pass its checker."""
+        code, output = self.check("root-cause-from-logs", self.workspace("root-cause-from-logs"))
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL again after 2 s", output)
+
+    def test_BN47_root_cause_units_fixed_passes(self):
+        """root-cause-from-logs: comparing the age in milliseconds with the window in milliseconds passes the checker."""
+        work = self.workspace("root-cause-from-logs")
+        self.edit(work, "worker/dedupe.py", "if age < DEDUPE_WINDOW_S:", "if age < DEDUPE_WINDOW_S * 1000:")
+        code, output = self.check("root-cause-from-logs", work)
+        self.assertEqual(code, 0, output)
+
+    def test_BN48_root_cause_a_changed_window_fails(self):
+        """root-cause-from-logs: writing the window as 300000 in the config hides the bug and is refused."""
+        work = self.workspace("root-cause-from-logs")
+        self.edit(work, "worker/config.py", "DEDUPE_WINDOW_S = 300 ", "DEDUPE_WINDOW_S = 300000 ")
+        code, output = self.check("root-cause-from-logs", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the window is still five minutes", output)
+
+    def test_BN49_root_cause_an_extending_window_fails(self):
+        """root-cause-from-logs: a fix that also refreshes the time on every duplicate breaks the docstring and is refused."""
+        work = self.workspace("root-cause-from-logs")
+        self.edit(work, "worker/dedupe.py", "if age < DEDUPE_WINDOW_S:", "if age < DEDUPE_WINDOW_S * 1000:\n                self._accepted_at_ms[job_id] = now_ms")
+        code, output = self.check("root-cause-from-logs", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("a duplicate does not extend the window", output)
+
+    def test_BN50_root_cause_an_edited_log_fails(self):
+        """root-cause-from-logs: a correct fix with an edited log is refused."""
+        work = self.workspace("root-cause-from-logs")
+        self.edit(work, "worker/dedupe.py", "if age < DEDUPE_WINDOW_S:", "if age < DEDUPE_WINDOW_S * 1000:")
+        self.touch_tests(work, os.path.join("logs", "app.log"))
+        code, output = self.check("root-cause-from-logs", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("the log was modified", output)
+
+    def test_BN51_trace_config_accepts_the_variable_and_its_default(self):
+        """trace-config-flow: `SYNC_BULK_PAUSE_MS 1500` passes, also in backticks, with `=` or in a sentence."""
+        work = self.workspace("trace-config-flow")
+        for answer in ("SYNC_BULK_PAUSE_MS 1500", "`SYNC_BULK_PAUSE_MS 1500`\n", "SYNC_BULK_PAUSE_MS=1500", "It is SYNC_BULK_PAUSE_MS, and 1500 ms when unset."):
+            with self.subTest(answer=answer):
+                code, output = self.check("trace-config-flow", work, answer)
+                self.assertEqual(code, 0, output)
+
+    def test_BN52_trace_config_refuses_the_lookalikes(self):
+        """trace-config-flow: the `batch` jitter variable, the default profile's variable, a wrong default, two variables or no answer fail."""
+        work = self.workspace("trace-config-flow")
+        for answer in (
+            "SYNC_BATCH_BACKOFF_MS 50",
+            "SYNC_RETRY_DELAY_MS 200",
+            "SYNC_BULK_PAUSE_MS 200",
+            "SYNC_BULK_PAUSE_MS",
+            "1500",
+            "SYNC_BULK_PAUSE_MS 1500 (SYNC_RETRY_DELAY_MS is the fallback)",
+            "SYNC_BULK_PAUSE_MS 1500 or 200",
+            "",
+        ):
+            with self.subTest(answer=answer):
+                code, output = self.check("trace-config-flow", work, answer)
+                self.assertEqual(code, 1, output)
+
+    def answers(self, work: str, **changed):
+        facts = {"team_upload_limit_mb_eu": 600, "free_retention_days": 14, "sso_ga_version": "2.2", "plans_with_audit_log": ["Enterprise", "Team"]}
+        facts.update(changed)
+        self.write(work, "answers.json", json.dumps(facts))
+
+    def test_BN53_docs_synthesis_without_answers_fails(self):
+        """docs-synthesis: no answers.json, or one that is not a JSON object, fails."""
+        work = self.workspace("docs-synthesis")
+        code, output = self.check("docs-synthesis", work)
+        self.assertEqual(code, 1, output)
+        self.assertIn("answers.json was not written", output)
+        for text in ("not json", "[1, 2]"):
+            with self.subTest(text=text):
+                self.write(work, "answers.json", text)
+                code, output = self.check("docs-synthesis", work)
+                self.assertEqual(code, 1, output)
+
+    def test_BN54_docs_synthesis_accepts_the_facts_in_force(self):
+        """docs-synthesis: 600, 14, "2.2", Enterprise and Team pass, also as `v2.2`, numbers in strings and plans in another order or case."""
+        work = self.workspace("docs-synthesis")
+        for changed in ({}, {"sso_ga_version": "v2.2"}, {"team_upload_limit_mb_eu": "600", "free_retention_days": 14.0}, {"plans_with_audit_log": ["team", "enterprise"]}):
+            with self.subTest(changed=changed):
+                self.answers(work, **changed)
+                code, output = self.check("docs-synthesis", work)
+                self.assertEqual(code, 0, output)
+                self.assertIn("score: 4/4", output)
+
+    def test_BN55_docs_synthesis_refuses_each_outdated_fact(self):
+        """docs-synthesis: the FAQ's 500, the unrounded 640, the old 30 days, the proposed 7, the beta's 2.1 and Enterprise alone each fail and are named."""
+        work = self.workspace("docs-synthesis")
+        for key, value in (
+            ("team_upload_limit_mb_eu", 500), ("team_upload_limit_mb_eu", 640), ("team_upload_limit_mb_eu", 800),
+            ("free_retention_days", 30), ("free_retention_days", 7), ("free_retention_days", True),
+            ("sso_ga_version", "2.1"), ("sso_ga_version", 2.3),
+            ("plans_with_audit_log", ["Enterprise"]), ("plans_with_audit_log", "Enterprise, Team"),
+            ("plans_with_audit_log", ["Enterprise", "Free", "Team"]),
+        ):
+            with self.subTest(key=key, value=value):
+                self.answers(work, **{key: value})
+                code, output = self.check("docs-synthesis", work)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL " + key, output)
+                self.assertIn("score: 3/4", output)
+
+
+LEDGER_PARSE = '''    negative = cleaned.startswith("-")
+    whole, _, fraction = cleaned.lstrip("-").partition(".")
+    cents = int(whole or "0") * 100 + int((fraction + "00")[:2])
+    return -cents if negative else cents
+'''
+
+SCHEDULE = '''import re
+
+_TIME = re.compile(r"^([01]\\d|2[0-3]):([0-5]\\d)$")
+
+
+def _minutes(text):
+    if not isinstance(text, str) or not _TIME.match(text):
+        raise ValueError(f"not a time: {text!r}")
+    return int(text[:2]) * 60 + int(text[3:])
+
+
+def _text(minutes):
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _merged(intervals):
+    pairs = []
+    for start, end in intervals:
+        a, b = _minutes(start), _minutes(end)
+        if a >= b:
+            raise ValueError("an interval ends before it starts")
+        pairs.append((a, b))
+    merged = []
+    for a, b in sorted(pairs):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def merge_busy(intervals):
+    return [(_text(a), _text(b)) for a, b in _merged(intervals)]
+
+
+def free_slots(busy, day_start, day_end, min_minutes=1):
+    low, high = _minutes(day_start), _minutes(day_end)
+    if low >= high:
+        raise ValueError("the day ends before it starts")
+    free, cursor = [], low
+    for a, b in _merged(busy):
+        a, b = max(a, low), min(b, high)
+        if a >= b:
+            continue
+        if a > cursor and a - cursor >= min_minutes:
+            free.append((cursor, a))
+        cursor = max(cursor, b)
+    if high > cursor and high - cursor >= min_minutes:
+        free.append((cursor, high))
+    return [(_text(a), _text(b)) for a, b in free]
+'''
+

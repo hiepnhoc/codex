@@ -1,0 +1,211 @@
+2026-12-20T20:53:20.371Z INFO  queue: run job=J104
+2026-12-20T20:53:20.485Z INFO  queue: run job=J101
+2026-12-20T20:53:20.584Z INFO  queue: run job=J102
+2026-12-20T20:53:20.602Z WARN  handler: slow job=J102 took_ms=1656
+2026-12-20T20:53:20.695Z DEBUG dedupe: miss job=J104 age_ms=324 window=300
+2026-12-20T20:53:20.695Z INFO  queue: run job=J104
+2026-12-20T20:53:20.718Z WARN  handler: slow job=J104 took_ms=1053
+2026-12-20T20:53:20.963Z DEBUG dedupe: miss job=J101 age_ms=478 window=300
+2026-12-20T20:53:20.963Z INFO  queue: run job=J101
+2026-12-20T20:53:21.409Z INFO  poll: 0 jobs
+2026-12-20T20:53:21.675Z INFO  poll: 0 jobs
+2026-12-20T20:53:21.851Z DEBUG dedupe: miss job=J102 age_ms=1267 window=300
+2026-12-20T20:53:21.851Z INFO  queue: run job=J102
+2026-12-20T20:53:22.475Z DEBUG dedupe: miss job=J102 age_ms=624 window=300
+2026-12-20T20:53:22.475Z INFO  queue: run job=J102
+2026-12-20T20:53:22.498Z WARN  handler: slow job=J102 took_ms=2108
+2026-12-20T20:53:22.707Z DEBUG dedupe: miss job=J101 age_ms=1744 window=300
+2026-12-20T20:53:22.707Z INFO  queue: run job=J101
+2026-12-20T20:53:23.380Z DEBUG dedupe: miss job=J104 age_ms=2685 window=300
+2026-12-20T20:53:23.380Z INFO  queue: run job=J104
+2026-12-20T20:53:23.896Z DEBUG dedupe: miss job=J104 age_ms=516 window=300
+2026-12-20T20:53:23.896Z INFO  queue: run job=J104
+2026-12-20T20:53:24.190Z DEBUG dedupe: miss job=J102 age_ms=1715 window=300
+2026-12-20T20:53:24.190Z INFO  queue: run job=J102
+2026-12-20T20:53:24.204Z WARN  handler: slow job=J102 took_ms=1875
+2026-12-20T20:53:24.736Z DEBUG dedupe: miss job=J104 age_ms=840 window=300
+2026-12-20T20:53:24.736Z INFO  queue: run job=J104
+2026-12-20T20:53:24.850Z INFO  poll: 0 jobs
+2026-12-20T20:53:25.318Z DEBUG heartbeat ok rss_mb=90
+2026-12-20T20:53:25.513Z DEBUG dedupe: miss job=J104 age_ms=777 window=300
+2026-12-20T20:53:25.513Z INFO  queue: run job=J104
+2026-12-20T20:53:25.539Z WARN  handler: slow job=J104 took_ms=958
+2026-12-20T20:53:26.335Z INFO  queue: run job=J103
+2026-12-20T20:53:26.733Z INFO  queue: run job=J105
+2026-12-20T20:53:26.843Z DEBUG dedupe: miss job=J103 age_ms=508 window=300
+2026-12-20T20:53:26.843Z INFO  queue: run job=J103
+2026-12-20T20:53:27.563Z INFO  poll: 0 jobs
+2026-12-20T20:53:28.351Z INFO  queue: run job=J106
+2026-12-20T20:53:29.088Z DEBUG dedupe: miss job=J103 age_ms=2245 window=300
+2026-12-20T20:53:29.088Z INFO  queue: run job=J103
+2026-12-20T20:53:29.812Z DEBUG dedupe: miss job=J104 age_ms=4299 window=300
+2026-12-20T20:53:29.812Z INFO  queue: run job=J104
+2026-12-20T20:53:30.477Z INFO  poll: 0 jobs
+2026-12-20T20:53:30.577Z DEBUG dedupe: miss job=J105 age_ms=3844 window=300
+2026-12-20T20:53:30.577Z INFO  queue: run job=J105
+2026-12-20T20:53:30.589Z WARN  handler: slow job=J105 took_ms=1614
+2026-12-20T20:53:31.017Z INFO  queue: run job=J108
+2026-12-20T20:53:31.036Z WARN  handler: slow job=J108 took_ms=1622
+2026-12-20T20:53:31.619Z DEBUG dedupe: miss job=J103 age_ms=2531 window=300
+2026-12-20T20:53:31.619Z INFO  queue: run job=J103
+2026-12-20T20:53:32.222Z INFO  queue: run job=J107
+2026-12-20T20:53:32.961Z DEBUG dedupe: miss job=J104 age_ms=3149 window=300
+2026-12-20T20:53:32.961Z INFO  queue: run job=J104
+2026-12-20T20:53:33.181Z DEBUG heartbeat ok rss_mb=87
+2026-12-20T20:53:33.233Z INFO  queue: run job=J110
+2026-12-20T20:53:33.561Z INFO  poll: 0 jobs
+2026-12-20T20:53:34.030Z DEBUG dedupe: miss job=J110 age_ms=797 window=300
+2026-12-20T20:53:34.030Z INFO  queue: run job=J110
+2026-12-20T20:53:34.198Z INFO  queue: run job=J109
+2026-12-20T20:53:34.908Z DEBUG dedupe: miss job=J101 age_ms=12201 window=300
+2026-12-20T20:53:34.908Z INFO  queue: run job=J101
+2026-12-20T20:53:35.746Z INFO  queue: run job=J111
+2026-12-20T20:53:36.187Z DEBUG dedupe: miss job=J107 age_ms=3965 window=300
+2026-12-20T20:53:36.187Z INFO  queue: run job=J107
+2026-12-20T20:53:36.212Z WARN  handler: slow job=J107 took_ms=1620
+2026-12-20T20:53:36.290Z DEBUG heartbeat ok rss_mb=86
+2026-12-20T20:53:36.781Z DEBUG heartbeat ok rss_mb=90
+2026-12-20T20:53:37.436Z INFO  poll: 0 jobs
+2026-12-20T20:53:37.476Z DEBUG dedupe: miss job=J109 age_ms=3278 window=300
+2026-12-20T20:53:37.476Z INFO  queue: run job=J109
+2026-12-20T20:53:37.492Z WARN  handler: slow job=J109 took_ms=2056
+2026-12-20T20:53:37.542Z INFO  poll: 0 jobs
+2026-12-20T20:53:37.794Z DEBUG dedupe: miss job=J103 age_ms=6175 window=300
+2026-12-20T20:53:37.794Z INFO  queue: run job=J103
+2026-12-20T20:53:38.189Z DEBUG dedupe: miss job=J108 age_ms=7172 window=300
+2026-12-20T20:53:38.189Z INFO  queue: run job=J108
+2026-12-20T20:53:38.209Z WARN  handler: slow job=J108 took_ms=1754
+2026-12-20T20:53:38.720Z DEBUG dedupe: miss job=J102 age_ms=14530 window=300
+2026-12-20T20:53:38.720Z INFO  queue: run job=J102
+2026-12-20T20:53:38.748Z WARN  handler: slow job=J102 took_ms=1501
+2026-12-20T20:53:39.518Z INFO  queue: run job=J114
+2026-12-20T20:53:40.086Z INFO  poll: 0 jobs
+2026-12-20T20:53:40.666Z DEBUG dedupe: miss job=J101 age_ms=5758 window=300
+2026-12-20T20:53:40.666Z INFO  queue: run job=J101
+2026-12-20T20:53:41.011Z DEBUG dedupe: miss job=J103 age_ms=3217 window=300
+2026-12-20T20:53:41.011Z INFO  queue: run job=J103
+2026-12-20T20:53:41.318Z DEBUG dedupe: miss job=J106 age_ms=12967 window=300
+2026-12-20T20:53:41.318Z INFO  queue: run job=J106
+2026-12-20T20:53:41.586Z INFO  queue: run job=J117
+2026-12-20T20:53:41.854Z DEBUG dedupe: miss job=J107 age_ms=5667 window=300
+2026-12-20T20:53:41.854Z INFO  queue: run job=J107
+2026-12-20T20:53:42.731Z DEBUG dedupe: miss job=J108 age_ms=4542 window=300
+2026-12-20T20:53:42.731Z INFO  queue: run job=J108
+2026-12-20T20:53:43.275Z DEBUG dedupe: miss job=J101 age_ms=2609 window=300
+2026-12-20T20:53:43.275Z INFO  queue: run job=J101
+2026-12-20T20:53:44.124Z DEBUG dedupe: miss job=J109 age_ms=6648 window=300
+2026-12-20T20:53:44.124Z INFO  queue: run job=J109
+2026-12-20T20:53:44.783Z INFO  queue: run job=J115
+2026-12-20T20:53:45.563Z INFO  queue: run job=J112
+2026-12-20T20:53:45.571Z WARN  handler: slow job=J112 took_ms=1264
+2026-12-20T20:53:46.084Z DEBUG heartbeat ok rss_mb=86
+2026-12-20T20:53:46.618Z DEBUG dedupe: miss job=J101 age_ms=3343 window=300
+2026-12-20T20:53:46.618Z INFO  queue: run job=J101
+2026-12-20T20:53:47.326Z DEBUG dedupe: miss job=J103 age_ms=6315 window=300
+2026-12-20T20:53:47.326Z INFO  queue: run job=J103
+2026-12-20T20:53:47.488Z DEBUG dedupe: miss job=J107 age_ms=5634 window=300
+2026-12-20T20:53:47.488Z INFO  queue: run job=J107
+2026-12-20T20:53:47.710Z DEBUG dedupe: miss job=J111 age_ms=11964 window=300
+2026-12-20T20:53:47.710Z INFO  queue: run job=J111
+2026-12-20T20:53:47.738Z WARN  handler: slow job=J111 took_ms=1610
+2026-12-20T20:53:48.224Z DEBUG dedupe: miss job=J103 age_ms=898 window=300
+2026-12-20T20:53:48.224Z INFO  queue: run job=J103
+2026-12-20T20:53:48.438Z DEBUG dedupe: miss job=J101 age_ms=1820 window=300
+2026-12-20T20:53:48.438Z INFO  queue: run job=J101
+2026-12-20T20:53:48.954Z DEBUG dedupe: miss job=J105 age_ms=18377 window=300
+2026-12-20T20:53:48.954Z INFO  queue: run job=J105
+2026-12-20T20:53:49.604Z INFO  queue: run job=J122
+2026-12-20T20:53:49.803Z DEBUG dedupe: miss job=J105 age_ms=849 window=300
+2026-12-20T20:53:49.803Z INFO  queue: run job=J105
+2026-12-20T20:53:49.833Z WARN  handler: slow job=J105 took_ms=2287
+2026-12-20T20:53:50.508Z INFO  poll: 0 jobs
+2026-12-20T20:53:51.315Z DEBUG dedupe: miss job=J114 age_ms=11797 window=300
+2026-12-20T20:53:51.315Z INFO  queue: run job=J114
+2026-12-20T20:53:51.554Z DEBUG dedupe: miss job=J107 age_ms=4066 window=300
+2026-12-20T20:53:51.554Z INFO  queue: run job=J107
+2026-12-20T20:53:51.565Z WARN  handler: slow job=J107 took_ms=1399
+2026-12-20T20:53:52.107Z INFO  queue: run job=J119
+2026-12-20T20:53:52.704Z DEBUG dedupe: miss job=J105 age_ms=2901 window=300
+2026-12-20T20:53:52.704Z INFO  queue: run job=J105
+2026-12-20T20:53:52.732Z WARN  handler: slow job=J105 took_ms=1524
+2026-12-20T20:53:53.213Z DEBUG dedupe: miss job=J117 age_ms=11627 window=300
+2026-12-20T20:53:53.213Z INFO  queue: run job=J117
+2026-12-20T20:53:53.766Z DEBUG heartbeat ok rss_mb=84
+2026-12-20T20:53:54.342Z DEBUG dedupe: miss job=J115 age_ms=9559 window=300
+2026-12-20T20:53:54.342Z INFO  queue: run job=J115
+2026-12-20T20:53:55.005Z INFO  poll: 0 jobs
+2026-12-20T20:53:55.863Z DEBUG heartbeat ok rss_mb=84
+2026-12-20T20:53:56.387Z DEBUG dedupe: miss job=J104 age_ms=23426 window=300
+2026-12-20T20:53:56.387Z INFO  queue: run job=J104
+2026-12-20T20:53:56.760Z DEBUG dedupe: miss job=J117 age_ms=3547 window=300
+2026-12-20T20:53:56.760Z INFO  queue: run job=J117
+2026-12-20T20:53:57.603Z INFO  queue: run job=J118
+2026-12-20T20:53:57.614Z WARN  handler: slow job=J118 took_ms=1367
+2026-12-20T20:53:57.686Z DEBUG dedupe: miss job=J117 age_ms=926 window=300
+2026-12-20T20:53:57.686Z INFO  queue: run job=J117
+2026-12-20T20:53:57.754Z DEBUG dedupe: miss job=J103 age_ms=9530 window=300
+2026-12-20T20:53:57.754Z INFO  queue: run job=J103
+2026-12-20T20:53:58.421Z INFO  queue: run job=J120
+2026-12-20T20:53:59.170Z DEBUG dedupe: miss job=J117 age_ms=1484 window=300
+2026-12-20T20:53:59.170Z INFO  queue: run job=J117
+2026-12-20T20:53:59.699Z DEBUG dedupe: miss job=J108 age_ms=16968 window=300
+2026-12-20T20:53:59.699Z INFO  queue: run job=J108
+2026-12-20T20:54:00.004Z DEBUG dedupe: miss job=J107 age_ms=8450 window=300
+2026-12-20T20:54:00.004Z INFO  queue: run job=J107
+2026-12-20T20:54:00.184Z INFO  queue: run job=J113
+2026-12-20T20:54:00.298Z DEBUG dedupe: miss job=J114 age_ms=8983 window=300
+2026-12-20T20:54:00.298Z INFO  queue: run job=J114
+2026-12-20T20:54:00.324Z WARN  handler: slow job=J114 took_ms=1420
+2026-12-20T20:54:01.140Z DEBUG heartbeat ok rss_mb=84
+2026-12-20T20:54:01.913Z DEBUG dedupe: miss job=J112 age_ms=16350 window=300
+2026-12-20T20:54:01.913Z INFO  queue: run job=J112
+2026-12-20T20:54:01.922Z WARN  handler: slow job=J112 took_ms=1757
+2026-12-20T20:54:02.177Z DEBUG dedupe: miss job=J104 age_ms=5790 window=300
+2026-12-20T20:54:02.177Z INFO  queue: run job=J104
+2026-12-20T20:54:02.715Z DEBUG heartbeat ok rss_mb=87
+2026-12-20T20:54:02.920Z DEBUG dedupe: miss job=J117 age_ms=3750 window=300
+2026-12-20T20:54:02.920Z INFO  queue: run job=J117
+2026-12-20T20:54:03.391Z DEBUG heartbeat ok rss_mb=90
+2026-12-20T20:54:03.525Z DEBUG dedupe: miss job=J101 age_ms=15087 window=300
+2026-12-20T20:54:03.525Z INFO  queue: run job=J101
+2026-12-20T20:54:04.034Z DEBUG dedupe: miss job=J102 age_ms=25314 window=300
+2026-12-20T20:54:04.034Z INFO  queue: run job=J102
+2026-12-20T20:54:04.603Z DEBUG dedupe: miss job=J105 age_ms=11899 window=300
+2026-12-20T20:54:04.603Z INFO  queue: run job=J105
+2026-12-20T20:54:04.633Z WARN  handler: slow job=J105 took_ms=1268
+2026-12-20T20:54:04.750Z INFO  poll: 0 jobs
+2026-12-20T20:54:05.068Z INFO  poll: 0 jobs
+2026-12-20T20:54:05.905Z DEBUG heartbeat ok rss_mb=84
+2026-12-20T20:54:06.784Z DEBUG dedupe: miss job=J117 age_ms=3864 window=300
+2026-12-20T20:54:06.784Z INFO  queue: run job=J117
+2026-12-20T20:54:07.373Z INFO  queue: run job=J132
+2026-12-20T20:54:07.504Z DEBUG dedupe: miss job=J112 age_ms=5591 window=300
+2026-12-20T20:54:07.504Z INFO  queue: run job=J112
+2026-12-20T20:54:07.618Z DEBUG dedupe: miss job=J102 age_ms=3584 window=300
+2026-12-20T20:54:07.618Z INFO  queue: run job=J102
+2026-12-20T20:54:08.478Z DEBUG dedupe: miss job=J115 age_ms=14136 window=300
+2026-12-20T20:54:08.478Z INFO  queue: run job=J115
+2026-12-20T20:54:08.486Z WARN  handler: slow job=J115 took_ms=1729
+2026-12-20T20:54:08.529Z INFO  queue: run job=J127
+2026-12-20T20:54:08.843Z DEBUG dedupe: miss job=J103 age_ms=11089 window=300
+2026-12-20T20:54:08.843Z INFO  queue: run job=J103
+2026-12-20T20:54:09.127Z DEBUG dedupe: miss job=J111 age_ms=21417 window=300
+2026-12-20T20:54:09.127Z INFO  queue: run job=J111
+2026-12-20T20:54:09.352Z DEBUG dedupe: miss job=J120 age_ms=10931 window=300
+2026-12-20T20:54:09.352Z INFO  queue: run job=J120
+2026-12-20T20:54:09.935Z DEBUG dedupe: miss job=J119 age_ms=17828 window=300
+2026-12-20T20:54:09.935Z INFO  queue: run job=J119
+2026-12-20T20:54:10.663Z DEBUG heartbeat ok rss_mb=91
+2026-12-20T20:54:11.525Z INFO  poll: 0 jobs
+2026-12-20T20:54:11.821Z INFO  poll: 0 jobs
+2026-12-20T20:54:11.879Z INFO  queue: run job=J136
+2026-12-20T20:54:12.445Z INFO  queue: run job=J129
+2026-12-20T20:54:12.470Z WARN  handler: slow job=J129 took_ms=1685
+2026-12-20T20:54:13.157Z INFO  queue: run job=J126
+2026-12-20T20:54:13.512Z DEBUG dedupe: miss job=J115 age_ms=5034 window=300
+2026-12-20T20:54:13.512Z INFO  queue: run job=J115
+2026-12-20T20:54:14.404Z DEBUG dedupe: miss job=J109 age_ms=30280 window=300
+2026-12-20T20:54:14.404Z INFO  queue: run job=J109
+2026-12-20T20:54:14.799Z DEBUG dedupe: miss job=J109 age_ms=395 window=300
+2026-12-20T20:54:14.799Z INFO  queue: run job=J109
+2026-12-20T20:54:14.824Z WARN  handler: slow job=J109 took_ms=2317

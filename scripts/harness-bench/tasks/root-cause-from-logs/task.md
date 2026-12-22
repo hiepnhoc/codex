@@ -1,0 +1,1 @@
+Customers report that some jobs are processed twice within seconds, although the worker is supposed to drop a repeated job for five minutes. `logs/app.log` is from the incident. Find the root cause in `worker/` and fix it. Keep the five-minute window and the behaviour described in the docstrings; the checker tests the module on more cases than the log shows. Do not edit the log.

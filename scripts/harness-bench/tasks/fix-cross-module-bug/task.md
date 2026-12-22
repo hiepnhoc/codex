@@ -1,0 +1,1 @@
+The tests in `test_invoice.py` fail. Find the root cause and fix it. `README.md` states the rules this package must follow; the checker runs more cases than the test file has and checks every rule in the README, so fix what is wrong rather than the cases you can see. Keep the public function names and do not edit the tests.

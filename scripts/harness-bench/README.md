@@ -28,6 +28,20 @@ works, a newer feature such as `features.hcodex_turn_meter` is refused). For tho
 `CODEX_HOME` at a second home whose `config.toml` has the setting; sessions are then read
 from that home too.
 
+## A provider you have not used yet
+
+```bash
+scripts/harness-bench/probe.py --base-url https://proxy.example --key-file ~/keys/proxy.token --provider nexus \
+  --match '/models/' --out /tmp/work/models.txt --home /tmp/work/bench-home
+CODEX_HOME=/tmp/work/bench-home scripts/harness-bench/run.py --models @/tmp/work/models.txt --jobs 2 --pause 3
+```
+
+`probe.py` lists the endpoint's models, sends each one a small request that asks for a tool
+call, and writes the ones that answered to `--out`. `--home` builds a separate hcodex home
+with a provider entry for the endpoint and the key in its own `provider-credentials/`; your
+real `~/.hcodex` is only read. The whole procedure, with rounds and the report, is the
+`model-bench` skill (`docs/hcodex-skills/model-bench`).
+
 ## What a run does
 
 For every (model, task, repetition): copy `tasks/<task>/repo` to a scratch workspace, run
@@ -49,9 +63,20 @@ in git only if you want history; it is git-ignored by default.
 | `rename-config-key` | a consistent change across three files | tests + grep for leftovers |
 | `find-the-caller` | code search; answer `file:function` | exact answer in the final message |
 
+The harder tier (one to three minutes of model time; the checkers hold cases the model never sees):
+
+| Task | Tier | Measures | Scored by |
+|---|---|---|---|
+| `fix-cross-module-bug` | coding | a failing test whose cause is in another module, plus a second rule of the README the tests do not show | visible tests + hidden cases per README rule |
+| `implement-from-spec` | coding | two functions from a written spec with listed edge cases | visible tests + hidden cases per spec rule |
+| `root-cause-from-logs` | coding | read an incident log, find the unit mix-up, fix it without changing the documented behaviour | hidden cases on the module |
+| `trace-config-flow` | research | follow a value through an alias, defaults and environment overrides, past look-alike names | exact answer in the final message |
+| `docs-synthesis` | research | documents that disagree (baseline, changelog, accepted and proposed decisions, a stale FAQ) | four facts in `answers.json` |
+
 Add a task: a folder with `task.md` (the prompt), `repo/` (starting state), `check.py`
-(exit 0 = pass; may read `LAST_MESSAGE` env for answer tasks). Keep tasks under a minute of
-model time; the bench is for comparing models and harness versions, not for stress.
+(exit 0 = pass; may read `LAST_MESSAGE` env for answer tasks), and its checker tests in
+`scripts/harness-tests/test_bench_unit.py`. Keep tasks to a few minutes of model time; the
+bench is for comparing models and harness versions, not for stress.
 
 ## Reading the numbers
 

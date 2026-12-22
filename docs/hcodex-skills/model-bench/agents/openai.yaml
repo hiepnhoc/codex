@@ -1,0 +1,6 @@
+interface:
+  display_name: "Model Bench"
+  short_description: "Measure how well each model of a provider works with hcodex"
+  default_prompt: "Use $model-bench to benchmark the models of a provider with hcodex."
+policy:
+  allow_implicit_invocation: false

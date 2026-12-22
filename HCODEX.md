@@ -561,6 +561,22 @@ gpt-6.2-astra (20–30 k token/attempt, 4/4). Việc còn lại cho lộ trình:
 tool (deepseek), message cuối rỗng (minimax), sai kết luận khi tìm kiếm (glm-5) → bước 2 (gate kiểm
 chứng) và bước 3 (leo thang model).
 
+Bậc khó và provider mới (21/12/2026). Bốn task cũ không còn xếp hạng được: 20 trên 21 model của
+provider `nexus` qua 4/4. Thêm 5 task có ca ẩn trong bộ chấm: `fix-cross-module-bug`,
+`implement-from-spec`, `root-cause-from-logs` (lập trình), `trace-config-flow`, `docs-synthesis`
+(nghiên cứu). `scripts/harness-bench/probe.py` liệt kê model của một endpoint, thử tool call từng
+model và dựng một `CODEX_HOME` riêng cho bench (bản sao cấu hình thật + block provider), nên không
+phải sửa `~/.hcodex/config.toml`; key đọc từ file, không in ra. Skill `$model-bench`
+(`docs/hcodex-skills/model-bench/`, cài bằng `cp -R docs/hcodex-skills/model-bench ~/.hcodex/skills/`)
+chạy cả quy trình: dò, vòng cơ bản, vòng khó, đo lặp, viết báo cáo. Test `BN37`–`BN55`.
+Kết quả trên nexus: `scripts/harness-bench/REPORT-2026-12-21-nexus.md`. 21 model gọi được tool;
+ở bậc khó (210 attempt) 13 model đạt 10/10, nhanh nhất là `muse-spark-open`, `ember-1`,
+`deepseek-v4p1-flash`, `qwen4-max` (19–29 giây mỗi task). Không nên dùng cho agent:
+`minimax-m3p1-flash`, `glm-5p3-flash` (7/10), `nemotron-lightning-3p5-30b-a3b` (6/10). `kimi-k3`
+lập trình 6/6 nhưng `docs-synthesis` 0/2. Bậc khó vẫn chưa tách được nhóm 10/10.
+Cột "tool errors" của bench đếm lệnh shell trả mã khác 0 (ví dụ `git diff` ngoài repo git), không
+phải lỗi giao thức.
+
 Phát hành: 0.1.4 chưa bao giờ publish (job Publish chết SIGPIPE ở `git log | head -60` với pipefail,
 sửa thành `-n 60`); 0.1.5 dispatch 06/12 với toàn bộ vá trên. CI Linux: sau khi restore cache cargo
 phải xóa output build-script của `v8` để nó giải nén lại `librusty_v8.a`.

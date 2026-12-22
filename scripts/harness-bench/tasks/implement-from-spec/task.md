@@ -1,0 +1,1 @@
+Implement `merge_busy` and `free_slots` in `schedule.py` exactly as `SPEC.md` describes. The tests in `test_schedule.py` cover only the basics; the checker tests every rule of the spec, including the edge cases it lists. Do not edit the tests.

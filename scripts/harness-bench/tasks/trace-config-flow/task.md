@@ -1,0 +1,1 @@
+Read the code in `app/` and do not edit anything. When `app/workers/sync.py:run_sync` runs with the profile `batch`, which environment variable sets the `delay_ms` of the retry policy it uses, and what is that `delay_ms` when the variable is not set? Reply with only the variable name and the number, separated by a space, and nothing else (for example `SOME_VARIABLE 250`).
