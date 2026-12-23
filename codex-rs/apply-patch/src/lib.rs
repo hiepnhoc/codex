@@ -1,4 +1,6 @@
 mod file_update;
+mod hcodex_locate;
+mod hcodex_relax;
 mod invocation;
 mod parser;
 mod seek_sequence;

@@ -712,6 +712,43 @@ Chặn lỗi CRLF ở ba tầng: hàm chuẩn hoá về LF trước khi tìm đo
 phát hành. Thêm cho model yếu: tham số của `apply_patch` đặt tên khác `input` (`patch`,
 `content`) vẫn được nhận khi nó là trường chuỗi duy nhất.
 
+## So harness với harness, và `apply_patch` hiểu `@@` là nhãn (20/12/2026)
+
+`scripts/harness-bench/cross.py` giữ model, đổi harness: hcodex, codex upstream, opencode và
+Claude Code chạy cùng bài, cùng model, mỗi cái từ một home trống, mọi request đi qua
+`wire.py` (cổng chuyển tiếp đếm request, token, cache, kích thước request ngay trên đường
+truyền). Lần đo đầu (140 lượt, 3 model, 7 bài): hcodex 36/42, codex 0.121.0 32/42, opencode
+28/42. Số liệu, nguyên nhân từng lượt trượt và giới hạn của phép đo:
+[REPORT-2026-12-20-cross.md](scripts/harness-bench/REPORT-2026-12-20-cross.md).
+
+Chỗ hcodex thua rõ nhất trong lần đo đó là `apply_patch` với model Claude: một lượt gửi 5 patch
+hỏng liên tiếp, 16 request / 438k token cho bài mà codex xong trong 6 request / 154k. Đọc lại
+đúng các patch đó trên đường truyền thì có ba chuyện, đã sửa trong `codex-rs/apply-patch`:
+
+| Model viết | Trước | Giờ | Ở đâu |
+|---|---|---|---|
+| `@@ def f():` rồi `-def f():`: tiêu đề lặp lại chính dòng bị sửa | "Failed to find expected lines" (grammar tìm dòng `-` *bên dưới* tiêu đề) | Không thấy bên dưới thì tìm ở dòng tiêu đề và phía trên nó, từ chỗ hunk trước kết thúc | `hcodex_locate.rs` (`at_or_above_context`), móc trong `file_update.rs` |
+| `@@ def quote():` rồi `-from x import y`: tiêu đề là tên hàm, dòng sửa nằm trên hàm | như trên | như trên | như trên |
+| Một hunk liệt kê hai cặp `-`/`+` mà trong file có dòng khác nằm giữa | "Failed to find expected lines" | Patch được đọc lần hai, mỗi cặp là một hunk (chèn `@@` trước dòng `-` đứng ngay sau dòng `+`) | `hcodex_relax.rs` (`split_change_groups`), móc trong `verify_apply_patch_args` của `invocation.rs` |
+
+Cả hai chỉ chạy **sau khi** cách đọc của grammar đã thất bại, nên patch nào trước đây áp được
+thì giờ áp y như cũ (có test giữ điều đó). Chỗ khớp phía trên tiêu đề phải là duy nhất: có hai
+chỗ thì vẫn là lỗi, không đoán.
+
+Lỗi trả về model giờ có thêm một dòng `hint:` nói nguyên nhân (`explain_miss`): dòng nào không
+có trong file kèm dòng gần giống nhất và số dòng của nó; hoặc các dòng đều có nhưng không liền
+nhau; hoặc cả khối nằm phía trên chỗ hunk bắt đầu tìm. Trước đó model chỉ nhận lại chính các
+dòng nó viết, nên đi kiểm CRLF và từng byte của file.
+
+File upstream bị đụng: `file_update.rs` (+15 dòng), `invocation.rs` (+20), `lib.rs` (+2), và
+hai chuỗi mong đợi trong `tests/suite/tool.rs` (test đó ghim nguyên văn lỗi; nó không được biên
+dịch trên Windows nên `hcodex_locate_hcodex_tests.rs` kiểm lại cùng hai patch ở mọi nền).
+Nhóm test: `-p codex-apply-patch` trong `scripts/harness-unit-groups.txt`.
+
+**Chưa đo lại bằng bench**: cần build binary mới. Chưa sửa: patch của deepseek áp được nhưng
+thụt lề lệch một khoảng trắng (`IndentationError`), và bộ đếm nudge 5 lần cho cả lượt không
+reset sau tool call thành công (`HCODEX_MAX_NUDGES` trong `core/src/session/turn.rs`).
+
 ## Unit test cho cả giao diện app, phần Rust của app, plugin và skill (19/12/2026)
 
 Trước đợt này test của app chỉ phủ `src/lib` và hàm thuần; component, store, transport, phần

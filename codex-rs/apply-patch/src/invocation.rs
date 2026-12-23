@@ -175,6 +175,33 @@ pub async fn verify_apply_patch_args(
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
 ) -> Result<ApplyPatchAction, ApplyPatchError> {
+    // hcodex: kept for the second reading below; `args` is consumed by the first.
+    let hcodex_written = (args.patch.clone(), args.environment_id.clone());
+    match hcodex_verify_as_written(args, cwd, fs, sandbox).await {
+        Err(err @ ApplyPatchError::ComputeReplacements(_)) => {
+            // hcodex: a hunk that lists changes which are apart in the file (see the helper).
+            let (patch, environment_id) = hcodex_written;
+            let relaxed = crate::hcodex_relax::split_change_groups(&patch)
+                .and_then(|text| crate::parse_patch(&text).ok());
+            if let Some(mut relaxed) = relaxed {
+                relaxed.environment_id = environment_id;
+                if let Ok(action) = hcodex_verify_as_written(relaxed, cwd, fs, sandbox).await {
+                    return Ok(action);
+                }
+            }
+            Err(err)
+        }
+        result => result,
+    }
+}
+
+/// hcodex: the patch exactly as written; this is upstream's `verify_apply_patch_args`.
+async fn hcodex_verify_as_written(
+    args: ApplyPatchArgs,
+    cwd: &PathUri,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> Result<ApplyPatchAction, ApplyPatchError> {
     let ApplyPatchArgs { patch, hunks, .. } = args;
     let mut changes = HashMap::new();
     for hunk in hunks {

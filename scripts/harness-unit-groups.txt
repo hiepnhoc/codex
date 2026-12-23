@@ -26,3 +26,8 @@
 
 # app-server: a thread recorded on another configured provider stays writable and resumable.
 -p codex-app-server --lib -- hcodex_tests
+
+# apply_patch: a `@@` line written as a label, replacements that are apart in the file, the
+# hint after "Failed to find expected lines". The whole crate, because two upstream tests pin
+# the text of that error.
+-p codex-apply-patch

@@ -66,6 +66,8 @@ fn compute_replacements(
     let mut line_index: usize = 0;
 
     for chunk in chunks {
+        // hcodex: where this chunk's search begins, for a `@@` line written as a label.
+        let hcodex_chunk_start = line_index;
         // If a chunk has a `change_context`, we use seek_sequence to find it, then
         // adjust our `line_index` to continue from there.
         if let Some(ctx_line) = &chunk.change_context {
@@ -121,6 +123,16 @@ fn compute_replacements(
             );
         }
 
+        // hcodex: the lines are at or above the `@@` line instead of below it (see the helper).
+        if found.is_none() && chunk.change_context.is_some() && !chunk.is_end_of_file {
+            found = crate::hcodex_locate::at_or_above_context(
+                original_lines,
+                pattern,
+                hcodex_chunk_start,
+                line_index,
+            );
+        }
+
         if let Some(start_idx) = found {
             // Context lines occur in both sides of a patch chunk. Keep those
             // original lines in place so their exact contents and terminators
@@ -152,10 +164,12 @@ fn compute_replacements(
             }
             line_index = start_idx + pattern.len();
         } else {
+            // hcodex: the last argument names the cause for the model (see the helper).
             return Err(ApplyPatchError::ComputeReplacements(format!(
-                "Failed to find expected lines in {}:\n{}",
+                "Failed to find expected lines in {}:\n{}{}",
                 path,
                 chunk.old_lines.join("\n"),
+                crate::hcodex_locate::explain_miss(original_lines, &chunk.old_lines, line_index),
             )));
         }
     }
