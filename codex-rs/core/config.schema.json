@@ -1186,6 +1186,12 @@
             "guardianv3": {
               "$ref": "#/definitions/FeatureToml_for_GuardianV3ConfigToml"
             },
+            "hcodex_turn_meter": {
+              "type": "boolean"
+            },
+            "hcodex_unfinished_turn_nudge": {
+              "type": "boolean"
+            },
             "hide_model_catalog_in_context": {
               "type": "boolean"
             },
@@ -9127,6 +9133,12 @@
         },
         "guardianv3": {
           "$ref": "#/definitions/FeatureToml_for_GuardianV3ConfigToml"
+        },
+        "hcodex_turn_meter": {
+          "type": "boolean"
+        },
+        "hcodex_unfinished_turn_nudge": {
+          "type": "boolean"
         },
         "hide_model_catalog_in_context": {
           "type": "boolean"
