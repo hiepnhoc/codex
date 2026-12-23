@@ -1354,18 +1354,21 @@ pub const FEATURES: &[FeatureSpec] = &[
     },
     FeatureSpec {
         id: Feature::AgentRoleProvider,
+        audience: Audience::General,
         key: "agent_role_provider",
         stage: Stage::Stable,
         default_enabled: false,
     },
     FeatureSpec {
         id: Feature::PluginMarketplaceAutoUpgrade,
+        audience: Audience::General,
         key: "plugin_marketplace_auto_upgrade",
         stage: Stage::Stable,
         default_enabled: true,
     },
     FeatureSpec {
         id: Feature::ThreadKeepsProvider,
+        audience: Audience::General,
         key: "thread_keeps_provider",
         stage: Stage::Stable,
         default_enabled: false,
@@ -2021,12 +2024,14 @@ pub const FEATURES: &[FeatureSpec] = &[
     },
     FeatureSpec {
         id: Feature::HcodexUnfinishedTurnNudge,
+        audience: Audience::General,
         key: "hcodex_unfinished_turn_nudge",
         stage: Stage::Stable,
         default_enabled: true,
     },
     FeatureSpec {
         id: Feature::HcodexTurnMeter,
+        audience: Audience::General,
         key: "hcodex_turn_meter",
         stage: Stage::UnderDevelopment,
         default_enabled: false,

@@ -502,7 +502,7 @@ pub(crate) async fn run_turn(
     // hcodex: see `hcodex_turn_looks_unfinished`.
     let mut hcodex_nudges: u8 = 0;
     let mut hcodex_saw_tool_calls = false;
-    let mut hcodex_pending_nudge: Vec<InputQueueEntry> = Vec::new();
+    let mut hcodex_pending_nudge: Vec<crate::session::InputQueueEntry> = Vec::new();
     // hcodex: see `hcodex_meter.rs`.
     let mut hcodex_meter = hcodex_meter::HcodexTurnMeter::new();
     let mut can_drain_pending_input = input.is_empty();
@@ -3044,7 +3044,10 @@ pub(super) fn hcodex_line_announces_an_action(line: &str) -> bool {
 /// The nudge as the next request's first input item. It is kept in the turn loop itself,
 /// not in the session's pending-input queue: after a final answer the turn no longer admits
 /// queued input (it is deferred to the next turn), which is exactly the case here.
-fn hcodex_nudge_entry(turn_context: &TurnContext, text: String) -> InputQueueEntry {
+fn hcodex_nudge_entry(
+    turn_context: &TurnContext,
+    text: String,
+) -> crate::session::InputQueueEntry {
     tracing::warn!(
         provider = %turn_context.provider.info().name,
         "turn ended mid-work after tool use; asking the model to continue"
@@ -3058,7 +3061,7 @@ fn hcodex_nudge_entry(turn_context: &TurnContext, text: String) -> InputQueueEnt
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     };
-    InputQueueEntry::from(TurnInput::ResponseItem(item.into()))
+    crate::session::InputQueueEntry::from(TurnInput::ResponseItem(item.into()))
 }
 
 #[derive(Debug, PartialEq)]

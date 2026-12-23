@@ -267,9 +267,7 @@ impl App {
             .fork_thread_at(
                 &self.local_settings,
                 fork_config.clone(),
-                app_server
-                    .uses_remote_workspace()
-                    .then(|| self.chat_widget.session_workspace_roots()),
+                self.chat_widget.fork_parent_permissions().as_ref(),
                 thread_id,
                 /*last_turn_id*/ None,
                 /*before_turn_id*/ None,
@@ -279,11 +277,9 @@ impl App {
             .await
         {
             Ok(forked) => {
-                self.detach_current_thread_for_navigation(
-                    app_server,
-                    Some(forked.session.thread_id),
-                )
-                .await;
+                let destination = app_server.backend_id().thread(forked.session.thread_id);
+                self.detach_current_thread_for_navigation(app_server, Some(destination))
+                    .await;
                 self.config = fork_config;
                 // The replacement widget takes its `/model` catalog from
                 // `self.model_catalog`, which bootstrap loaded for the startup
@@ -305,8 +301,8 @@ impl App {
                             self.adopt_inherited_server_selection();
                         }
                         // Belt and braces: the widget must carry the reloaded catalog.
-                        self.chat_widget
-                            .set_model_catalog(std::sync::Arc::clone(&self.model_catalog));
+                        let catalog = std::sync::Arc::clone(&self.model_catalog);
+                        self.chat_widget.set_model_catalog(catalog);
                         self.chat_widget.add_info_message(
                             format!("Now using `{model}` via `{provider_id}`; the conversation continues with its full history."),
                             /*hint*/ None,
@@ -333,8 +329,8 @@ impl App {
                 .await;
                 self.refresh_model_catalog_for_provider(&provider_id, &provider_info)
                     .await;
-                self.chat_widget
-                    .set_model_catalog(std::sync::Arc::clone(&self.model_catalog));
+                let catalog = std::sync::Arc::clone(&self.model_catalog);
+                self.chat_widget.set_model_catalog(catalog);
                 self.chat_widget.add_info_message(
                     format!("Now using `{model}` via `{provider_id}` (new chat: the previous one had no messages to carry over)."),
                     /*hint*/ None,

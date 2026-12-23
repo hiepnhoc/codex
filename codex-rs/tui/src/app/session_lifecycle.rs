@@ -216,7 +216,7 @@ impl App {
         // first, then running agents, then finished ones, closed last; the right-hand column
         // shows status/model/activity instead of the thread uuid.
         threads.sort_by_key(|(thread_id, entry)| {
-            let rank = if self.primary_thread_id == Some(*thread_id) {
+            let rank = if self.root_thread_id() == Some(*thread_id) {
                 0
             } else if entry.is_running {
                 1
@@ -241,7 +241,7 @@ impl App {
                 {
                     initial_selected_idx = Some(idx);
                 }
-                let is_primary = self.primary_thread_id == Some(thread_id);
+                let is_primary = self.root_thread_id() == Some(thread_id);
                 let (status, status_detail) =
                     self.agent_picker_status(thread_id, entry, is_primary);
                 let name = self.thread_label(thread_id);

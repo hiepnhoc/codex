@@ -412,7 +412,8 @@ async fn run_compact_task_inner_impl(
             // is compacting, so a second refusal goes to the bounded retries below instead
             // of marking and resending the whole history without end.
             Err(e)
-                if crate::hcodex_blocked_turn::compaction_hit_blocked_turn(
+                if !hcodex_marked_blocked_turns
+                    && crate::hcodex_blocked_turn::compaction_hit_blocked_turn(
                     &e,
                     history.annotated_items(),
                     turn_context.provider.info().requires_openai_auth,

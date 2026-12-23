@@ -136,10 +136,9 @@ impl App {
     /// Recompute the block and hand it to the displayed chat widget. Cheap enough to
     /// run on every sub-agent item/turn notification.
     pub(super) fn refresh_agents_live_block(&mut self) {
-        let primary = self.primary_thread_id;
+        let primary = self.root_thread_id();
         let threads = self
-            .threads
-            .agent_navigation
+            .agents()
             .ordered_path_backed_subagent_threads(primary);
         let mut started_guard = STARTED_AT.lock().unwrap_or_else(|e| e.into_inner());
         let started = started_guard.get_or_insert_with(HashMap::new);

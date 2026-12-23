@@ -29,7 +29,7 @@ fn picker(is_searchable: bool) -> ListSelectionView {
             ..SelectionViewParams::picker()
         },
         AppEventSender::new(tx),
-        crate::keymap::RuntimeKeymap::defaults().list,
+        crate::keymap::RuntimeKeymap::defaults().list.clone(),
     )
 }
 

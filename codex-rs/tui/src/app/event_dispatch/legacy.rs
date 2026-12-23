@@ -2434,6 +2434,20 @@ impl App {
                     self.chat_widget.retire_year_recap();
                 }
             }
+            // hcodex: provider switch and save, moved here because they await.
+            AppEvent::ProviderSwitch { provider_id, model } => {
+                self.handle_provider_switch(tui, app_server, provider_id, model)
+                    .await;
+            }
+            AppEvent::ProviderSave {
+                draft,
+                model,
+                make_default,
+                use_now,
+            } => {
+                self.save_provider(tui, app_server, draft, model, make_default, use_now)
+                    .await;
+            }
             _ => unreachable!("synchronous events are handled by dispatch_event"),
         }
         if let Some(model) = sparkle_model {

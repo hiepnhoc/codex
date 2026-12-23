@@ -194,6 +194,7 @@ fn hcodex_only_filter_blocks_and_unanswered_messages_are_set_aside() {
     for policy in [
         CodexErrorDetails::CyberPolicy {
             message: "flagged".to_string(),
+            context: Box::default(),
         },
         CodexErrorDetails::BioPolicy {
             message: "flagged".to_string(),

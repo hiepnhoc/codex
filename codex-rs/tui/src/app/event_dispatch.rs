@@ -1723,10 +1723,6 @@ impl App {
             AppEvent::ProviderModelChosen { draft, model } => {
                 self.chat_widget.open_provider_default_prompt(draft, model);
             }
-            AppEvent::ProviderSwitch { provider_id, model } => {
-                self.handle_provider_switch(tui, app_server, provider_id, model)
-                    .await;
-            }
             AppEvent::OtherProviderModelsFetched {
                 request_id,
                 entries,
@@ -1739,15 +1735,6 @@ impl App {
                 result,
             } => {
                 self.handle_provider_switch_models_fetched(provider_id, result);
-            }
-            AppEvent::ProviderSave {
-                draft,
-                model,
-                make_default,
-                use_now,
-            } => {
-                self.save_provider(tui, app_server, draft, model, make_default, use_now)
-                    .await;
             }
             AppEvent::SubmitFeedback {
                 category,
@@ -2542,7 +2529,10 @@ impl App {
             | AppEvent::SyntaxThemeSelected { .. }
             | AppEvent::KeymapCaptured { .. }
             | AppEvent::KeymapCleared { .. }
-            | AppEvent::YearRecap(..) => {
+            | AppEvent::YearRecap(..)
+            // hcodex: switching or saving a provider forks the thread, so both wait.
+            | AppEvent::ProviderSwitch { .. }
+            | AppEvent::ProviderSave { .. } => {
                 return Ok(Dispatch::Legacy(Box::new(LegacyEvent {
                     event,
                     from_agents_overview,

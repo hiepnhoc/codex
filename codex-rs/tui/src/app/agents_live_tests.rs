@@ -14,6 +14,7 @@ fn command(id: &str, command: &str, status: CommandExecutionStatus) -> ThreadIte
     ThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: id.to_string(),
         command: command.to_string(),
         cwd: AbsolutePathBuf::try_from("/workspace")
@@ -40,6 +41,8 @@ fn message(id: &str, text: &str) -> ThreadItemPayload {
         memory_citation: None,
         delivery: None,
         questions: None,
+        file_environment: None,
+        intelligent_ui: None,
     }
 }
 
@@ -198,6 +201,7 @@ fn only_item_turn_and_thread_lifecycle_notifications_refresh_the_block() {
         turn_id: "turn-1".to_string(),
         item_id: "m-1".to_string(),
         delta: "d".to_string(),
+        delta_encoded: None,
     });
     assert!(!App::notification_affects_agents_live_block(&delta));
 }

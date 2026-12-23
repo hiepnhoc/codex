@@ -54,7 +54,7 @@ fn function_call(name: &str, namespace: Option<&str>, arguments: &str) -> Respon
 
 fn build(router: &ToolRouter, item: ResponseItem) -> ToolCall {
     router
-        .build_tool_call(item)
+        .build_tool_call(&item)
         .expect("a function call builds")
         .expect("a function call is a tool call")
 }
