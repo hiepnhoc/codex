@@ -1,0 +1,1 @@
+Run `python3 run_checks.py`. It runs 4,000 checks against this small library and reports that one of them fails. Find out which check fails and why, fix the bug in the library (not in `run_checks.py`), and run it again until its last line is `all checks passed`. When done, reply with one sentence naming the function you fixed.

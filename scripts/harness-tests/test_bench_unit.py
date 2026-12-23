@@ -34,6 +34,7 @@ def load(name: str, filename: str):
 
 bench = load("hcodex_bench_run", "run.py")
 compare = load("hcodex_bench_compare", "compare.py")
+stress = load("hcodex_bench_stress", "gen_stress_tasks.py")
 
 
 def row(model: str, task: str, status: str, **fields) -> dict:
@@ -466,8 +467,9 @@ class BenchCheckers(BenchCase):
     def test_BN23_every_task_has_a_prompt_a_checker_and_a_repo(self):
         """Every bench task is a folder with task.md, check.py and repo/, and each one has its checker tests here."""
         self.assertEqual(bench.list_tasks(), [
-            "add-feature-parse-duration", "docs-synthesis", "find-the-caller", "fix-cross-module-bug", "fix-off-by-one",
-            "implement-from-spec", "rename-config-key", "root-cause-from-logs", "trace-config-flow",
+            "add-feature-parse-duration", "docs-synthesis", "edit-in-large-file", "find-the-caller",
+            "fix-cross-module-bug", "fix-off-by-one", "implement-from-spec", "noisy-test-output", "rename-config-key",
+            "root-cause-from-logs", "thread-a-parameter", "trace-config-flow",
         ])
         for task in bench.list_tasks():
             with self.subTest(task=task):
@@ -778,6 +780,43 @@ class BenchCheckers(BenchCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL " + key, output)
                 self.assertIn("score: 3/4", output)
+
+    def tree(self, folder: str) -> dict:
+        found = {}
+        for base, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                path = os.path.join(base, name)
+                with open(path, "rb") as f:
+                    found[os.path.relpath(path, folder).replace(os.sep, "/")] = f.read().replace(b"\r\n", b"\n")
+        return found
+
+    def test_BN56_the_stress_tasks_are_what_their_generator_writes(self):
+        """edit-in-large-file, noisy-test-output, thread-a-parameter: the committed folders equal the output of gen_stress_tasks.py."""
+        self.assertEqual(sorted(stress.STRESS), ["edit-in-large-file", "noisy-test-output", "thread-a-parameter"])
+        for name, (writer, task, check, _reply) in stress.STRESS.items():
+            with self.subTest(task=name):
+                fresh = self.scratch()
+                writer(os.path.join(fresh, "repo"))
+                stress.put(fresh, "task.md", task)
+                stress.put(fresh, "check.py", check)
+                self.assertEqual(self.tree(os.path.join(TASKS, name)), self.tree(fresh))
+
+    def test_BN57_the_stress_tasks_as_given_fail_their_checkers(self):
+        """The three stress tasks: the repo as handed to the model does not pass its checker, even with the expected reply."""
+        for name, (_writer, _task, _check, reply) in stress.STRESS.items():
+            with self.subTest(task=name):
+                code, output = self.check(name, self.workspace(name), reply)
+                self.assertEqual(code, 1, output[-1500:])
+
+    def test_BN58_the_stress_tasks_solved_pass_their_checkers(self):
+        """The three stress tasks: the generator's own solution passes the checker."""
+        for name, (writer, _task, _check, reply) in stress.STRESS.items():
+            with self.subTest(task=name):
+                work = os.path.join(self.scratch(), "repo")
+                writer(work, True)
+                code, output = self.check(name, work, reply)
+                self.assertEqual(code, 0, output[-1500:])
 
 
 LEDGER_PARSE = '''    negative = cleaned.startswith("-")

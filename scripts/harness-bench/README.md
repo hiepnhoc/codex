@@ -91,6 +91,22 @@ bench is for comparing models and harness versions, not for stress.
   model with many `argument` errors needs the harness, not a bigger model.
 - Tokens and seconds give cost; combine with your provider's price yourself.
 
+## Comparing harnesses instead of models
+
+`cross.py` holds the model still and varies the harness: hcodex, upstream codex, opencode and
+Claude Code run the same tasks with the same model, each from an empty home, and every request
+goes through `wire.py`, a local pass-through that counts requests, tokens, cache hits and the
+size of the first request itself.
+
+    python cross.py --models gpt-6.1-terra,claude-haiku-5-5 --repeat 2 --jobs 4
+    python cross.py --report bench-results/cross-<run>
+
+`--dump` keeps each attempt's first request, `--dump-all` every request and response (to read
+why one attempt went the way it did). `gen_stress_tasks.py --verify` rewrites the three tasks
+that lean on the harness (`edit-in-large-file`, `noisy-test-output`, `thread-a-parameter`) and
+proves each check red on the task and green on a solution. Results of the first run:
+[REPORT-2026-12-20-cross.md](REPORT-2026-12-20-cross.md).
+
 ## Caveats
 
 - On Windows without the sandbox service the bench runs `hcodex` with
