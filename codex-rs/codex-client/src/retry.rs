@@ -104,7 +104,11 @@ where
                     .should_retry(&err, attempt, policy.max_attempts) =>
             {
                 let retry_attempt = attempt + 1;
-                let retry_after = err.retry_after();
+                // hcodex: a third-party provider's Retry-After is capped (see the helper).
+                let retry_after = hcodex_rate_limit::cap_retry_after(
+                    err.retry_after(),
+                    policy.retry_on.retry_429,
+                );
                 let delay = retry_after
                     .map(RetryAfter::remaining_delay)
                     .or_else(|| hcodex_rate_limit::rate_limit_delay(&err, retry_attempt))

@@ -1,6 +1,7 @@
 //! hcodex: delay for a retried HTTP 429 from a third-party provider.
 //!
 //! Lives in its own file so `retry.rs` stays close to upstream.
+use codex_http_client::RetryAfter;
 use codex_http_client::TransportError;
 use std::time::Duration;
 
@@ -32,6 +33,25 @@ pub(super) fn rate_limit_delay(err: &TransportError, attempt: u64) -> Option<Dur
             .saturating_mul(1u32 << attempt.saturating_sub(1).min(4) as u32)
             .min(MAX_BACKOFF)
     }))
+}
+
+/// hcodex: the longest one HTTP retry waits on a third-party provider's `Retry-After`.
+const MAX_PROVIDER_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// hcodex: `run_with_retry` sleeps until the server's `Retry-After` deadline before
+/// anything above it sees the error, so the cap of `core::responses_retry` never applied
+/// here: a proxy answering 503 with `Retry-After: 12353` put the request to sleep for
+/// 3h26m. For a third-party provider (the policy retries 429, which only those do) the
+/// deadline is at most 60 s away; OpenAI's own advice is kept as it is.
+pub(super) fn cap_retry_after(
+    retry_after: Option<RetryAfter>,
+    third_party_provider: bool,
+) -> Option<RetryAfter> {
+    let advice = retry_after?;
+    if third_party_provider && advice.remaining_delay() > MAX_PROVIDER_RETRY_AFTER {
+        return RetryAfter::from_delay(MAX_PROVIDER_RETRY_AFTER).or(Some(advice));
+    }
+    Some(advice)
 }
 
 #[cfg(test)]
@@ -130,6 +150,31 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn a_long_retry_after_from_a_third_party_provider_is_capped_at_60s() {
+        let long = RetryAfter::from_delay(Duration::from_secs(12_353));
+        let capped = cap_retry_after(long, /*third_party_provider*/ true)
+            .expect("advice is kept")
+            .remaining_delay();
+        assert!(capped <= Duration::from_secs(60), "{capped:?}");
+        assert!(capped > Duration::from_secs(55), "{capped:?}");
+    }
+
+    #[test]
+    fn short_advice_and_openai_advice_are_left_alone() {
+        let short = RetryAfter::from_delay(Duration::from_secs(5));
+        let kept = cap_retry_after(short, /*third_party_provider*/ true)
+            .expect("advice is kept")
+            .remaining_delay();
+        assert!(kept <= Duration::from_secs(5), "{kept:?}");
+        let long = RetryAfter::from_delay(Duration::from_secs(12_353));
+        let openai = cap_retry_after(long, /*third_party_provider*/ false)
+            .expect("advice is kept")
+            .remaining_delay();
+        assert!(openai > Duration::from_secs(12_000), "{openai:?}");
+        assert!(cap_retry_after(None, /*third_party_provider*/ true).is_none());
     }
 
     #[test]

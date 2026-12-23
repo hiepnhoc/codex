@@ -103,6 +103,20 @@ fn a_patch_written_as_text_is_sent_back_to_the_tool() {
 }
 
 #[test]
+fn the_patch_nudge_leaves_a_patch_the_user_only_asked_to_see_unapplied() {
+    let text = "*** Begin Patch\n*** Update File: a.py\n-x\n+y\n*** End Patch\n";
+    let nudge = hcodex_unfinished_turn_nudge(Some(text)).expect("patch as text");
+    // The harness cannot tell "apply this" from "show me a patch": the model decides,
+    // and the reply the nudge asks for when nothing should be applied ends the turn.
+    assert!(nudge.contains("only asked to see a patch"), "{nudge}");
+    assert!(nudge.contains("do not apply it"), "{nudge}");
+    assert_eq!(
+        hcodex_unfinished_turn_nudge(Some("Patch shown above, not applied.")),
+        None
+    );
+}
+
+#[test]
 fn a_leaked_tool_call_opener_is_cut_with_everything_after_it() {
     assert_eq!(
         strip_leaked_tool_markup(

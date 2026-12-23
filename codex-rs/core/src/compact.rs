@@ -312,6 +312,7 @@ async fn run_compact_task_inner_impl(
     }
 
     let mut retry_state = ResponsesStreamRetryState::default();
+    let mut hcodex_marked_blocked_turns = false;
     let mut audio_retries = 0;
     let budget_audio =
         crate::compact_audio::applies(&turn_context, &turn_context.model_info().input_modalities);
@@ -407,6 +408,9 @@ async fn run_compact_task_inner_impl(
                 return Err(e);
             }
             // hcodex: compaction resends the whole history, blocked requests included.
+            // Once per compaction: a marker cannot clear guidance recorded in the turn that
+            // is compacting, so a second refusal goes to the bounded retries below instead
+            // of marking and resending the whole history without end.
             Err(e)
                 if crate::hcodex_blocked_turn::compaction_hit_blocked_turn(
                     &e,
@@ -421,6 +425,7 @@ async fn run_compact_task_inner_impl(
                     &[marker],
                     turn_context.model_info().truncation_policy.into(),
                 );
+                hcodex_marked_blocked_turns = true;
                 retry_state = ResponsesStreamRetryState::default();
             }
             Err(e) => {

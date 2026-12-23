@@ -208,3 +208,61 @@ async fn hcodex_compaction_leaves_out_a_message_that_was_blocked_before() -> Res
     assert!(requests[5].body_contains_text("SUMMARY"));
     Ok(())
 }
+
+/// The filter blocks a request once, the retry works and the turn goes on until it has to
+/// compact, in the same turn. The guidance of that block belongs to the compacting turn, so no
+/// marker removes it: a provider that keeps refusing the compaction used to be asked again
+/// without a pause and without an end. Now the marker is tried once and the rest are the
+/// ordinary bounded retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hcodex_compaction_refused_in_the_blocked_turn_itself_gives_up() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    // More refusals than any bounded retry asks for: the provider never stops refusing.
+    const RUNAWAY: usize = 12;
+    let server = responses::start_mock_server().await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let mock = responses::mount_response_handler(&server, move |_request| {
+        let body = match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => blocked("r1"),
+            // An unknown tool: its error goes back to the model, so the turn needs a
+            // follow-up, and the usage puts that follow-up over the compaction limit.
+            1 => responses::sse(vec![
+                responses::ev_response_created("r2"),
+                responses::ev_function_call("call-1", "no_such_tool", "{}"),
+                responses::ev_completed_with_tokens("r2", /*total_tokens*/ 500_000),
+            ]),
+            _ => responses::sse_failed(
+                "compact",
+                "server_error",
+                "Kiro stream ended without any content",
+            ),
+        };
+        responses::sse_response(body)
+    })
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.requires_openai_auth = false;
+            config.model_provider.stream_max_retries = Some(1);
+            config.model_provider.name = "Local proxy".to_string();
+            config.model_auto_compact_token_limit = Some(100_000);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let (errors, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        turn(&test, "WORK THAT NEEDS A COMPACTION"),
+    )
+    .await
+    .expect("the turn ends by itself")?;
+    assert!(!errors.is_empty(), "the refused compaction is reported");
+
+    let compactions = mock.requests().len() - 2;
+    assert!(compactions >= 2, "the marker is tried once: {compactions}");
+    assert!(
+        compactions < RUNAWAY,
+        "compaction stopped asking by itself: {compactions} requests"
+    );
+    Ok(())
+}

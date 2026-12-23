@@ -2975,7 +2975,7 @@ pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option
     // deepseek-3.2 (bench 2026-12-06): the whole patch written as text, no tool call behind it.
     if text.contains("*** Begin Patch") && text.contains("*** End Patch") {
         return Some(
-            "[hcodex] Your last reply contains a patch as plain text; nothing was applied. Call the `apply_patch` tool with that patch as its `input` argument (the text from `*** Begin Patch` to `*** End Patch`)."
+            "[hcodex] Your last reply contains a patch as plain text; nothing was applied. If the user asked for the files to be changed, call the `apply_patch` tool with that patch as its `input` argument (the text from `*** Begin Patch` to `*** End Patch`). If the user only asked to see a patch, do not apply it: reply with exactly `Patch shown above, not applied.`"
                 .to_string(),
         );
     }
