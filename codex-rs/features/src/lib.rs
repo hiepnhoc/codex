@@ -2700,7 +2700,10 @@ pub const FEATURES: &[FeatureSpec] = &[
         audience: Audience::General,
         key: "omit_skill_descriptions",
         stage: Stage::Stable,
-        default_enabled: true,
+        // hcodex: upstream turned this on (30a9e69edd). The harness keeps descriptions in the
+        // list: they carry the trigger phrases of the user's own skills, and a model that sees
+        // only names has nothing to match a request against.
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::CompressSkillPaths,

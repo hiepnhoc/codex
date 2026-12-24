@@ -102,6 +102,7 @@ function thread(id: string, over: Partial<Thread> = {}): Thread {
 
 const turn = (id: string, over: Partial<Turn> = {}): Turn => ({
   id,
+  clientTurnId: null,
   rootTurnId: null,
   items: [],
   itemsView: "full",
@@ -127,7 +128,7 @@ const userMessage = (id: string, ...content: Array<string | UserInput>): ThreadI
   content: content.map((c) => (typeof c === "string" ? textInput(c) : c)),
 });
 
-const agentMessage = (id: string, text = ""): ThreadItem => ({ type: "agentMessage", id, text, moderation: null, phase: null, memoryCitation: null, delivery: null, questions: null });
+const agentMessage = (id: string, text = ""): ThreadItem => ({ type: "agentMessage", id, text, moderation: null, phase: null, memoryCitation: null, delivery: null, questions: null, fileEnvironment: null });
 
 const reasoning = (id: string, ...summary: string[]): ThreadItem => ({ type: "reasoning", id, summary, content: [] });
 

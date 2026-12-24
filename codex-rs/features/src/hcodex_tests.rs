@@ -86,3 +86,14 @@ fn every_harness_feature_appears_exactly_once_in_the_feature_table() {
         assert_eq!(count, 1, "{key}");
     }
 }
+
+/// Upstream lists skills by name only by default; the harness does not. A skill's
+/// description is what tells the model when to open it.
+#[test]
+fn skill_descriptions_stay_in_the_list_sent_to_the_model() {
+    assert!(!Features::with_defaults().enabled(Feature::OmitSkillDescriptions));
+    assert_eq!(
+        feature_for_key("omit_skill_descriptions"),
+        Some(Feature::OmitSkillDescriptions)
+    );
+}
