@@ -2366,6 +2366,29 @@ giờ cập nhật. Chỉ áp dụng cho TUI; `hcodex exec` và app không ghi s
 file, picker hiện `[bị ngắt]` trên các phiên có file không khoá. Test `hcodex_open_sessions`
 (8 test), có trong `scripts/harness-unit-groups.txt`.
 
+### Skill `$review-code`: chấm một thay đổi theo từng tiêu chí (24/12/2026)
+
+Dựa trên phương pháp của [LLM-as-a-Verifier](https://github.com/llm-as-a-verifier/llm-as-a-verifier)
+(MIT): tách tiêu chí hẹp, chấm từng tiêu chí riêng trên thang 1-20, lặp lại nhiều lượt chấm độc
+lập, chỉ tin bằng chứng quan sát được (diff, output lệnh đã chạy), không tin lời tác giả.
+
+| Việc | Ở đâu |
+|---|---|
+| Quy trình: gom bằng chứng, chấm từng tiêu chí k lượt bằng subagent, gộp điểm, báo cáo, best-of-N | `docs/hcodex-skills/review-code/SKILL.md` |
+| Bốn tiêu chí mặc định: đúng nguyên nhân, đúng logic, không vỡ hợp đồng cũ, đã kiểm chứng | `criteria/default.md`; mẫu tự viết ở `criteria/TEMPLATE.md` |
+| Cộng điểm, khoảng lệch, kết luận, xếp hạng (không để model tự tính) | `scripts/score.py` |
+
+Khác bản gốc: hcodex không đọc được logprob của token điểm, nên thay bằng k lượt chấm độc lập rồi
+lấy trung bình và khoảng lệch (thô hơn). Ngưỡng kết luận (dưới 10 là `not ready`, từ 15 là
+`ready`, lệch từ 6 điểm là `DISPUTED`) là lựa chọn của skill này, không phải của bản gốc.
+
+```bash
+cp -R docs/hcodex-skills/review-code ~/.hcodex/skills/
+```
+
+Dùng: `$review-code` (working tree), `$review-code <sha>`, `$review-code main...HEAD k=3`,
+`$review-code criteria=docs/review-criteria.md`.
+
 ## Sự cố thường gặp
 
 **`401 Unauthorized: invalid or missing API key` từ `http://127.0.0.1:8317/v1/responses`**

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Review Code"
+  short_description: "Score a change per criterion from evidence, with repeated independent evaluations"
+  default_prompt: "Use $review-code to review my current changes."
+policy:
+  allow_implicit_invocation: false
