@@ -745,9 +745,42 @@ hai chuỗi mong đợi trong `tests/suite/tool.rs` (test đó ghim nguyên văn
 dịch trên Windows nên `hcodex_locate_hcodex_tests.rs` kiểm lại cùng hai patch ở mọi nền).
 Nhóm test: `-p codex-apply-patch` trong `scripts/harness-unit-groups.txt`.
 
-**Chưa đo lại bằng bench**: cần build binary mới. Chưa sửa: patch của deepseek áp được nhưng
-thụt lề lệch một khoảng trắng (`IndentationError`), và bộ đếm nudge 5 lần cho cả lượt không
-reset sau tool call thành công (`HCODEX_MAX_NUDGES` trong `core/src/session/turn.rs`).
+Chưa sửa: patch của deepseek áp được nhưng thụt lề lệch một khoảng trắng (`IndentationError`),
+và bộ đếm nudge 5 lần cho cả lượt không reset sau tool call thành công (`HCODEX_MAX_NUDGES`
+trong `core/src/session/turn.rs`).
+
+### Đo lại sau khi sửa, và tiêu đề `@@` chỉ là đầu dòng (24/12/2026)
+
+Cùng bài, cùng model (claude-haiku-5-5), 4 lượt mỗi bên: bản cài 0.1.7 (chưa có bản sửa) và
+bản release dựng từ `0362d593d6` (đã port lên upstream `11be221f5a`, có bản sửa).
+
+| `thread-a-parameter` | 0.1.7 | Có bản sửa |
+|---|---|---|
+| Đạt | 4/4 | 4/4 |
+| Request mỗi lượt | 7,75 (6–9) | 6,0 (5, 5, 5, 9) |
+| Input token mỗi lượt | 189k | 117k |
+| Lần `apply_patch` bị từ chối | 6, lượt nào cũng có | 0 |
+
+Hai bản khác nhau cả một lần port nên con số request không tách riêng được phần của
+`apply_patch`. Cái tách được là phát lại patch: bốn patch của bốn lượt "có bản sửa" đem áp
+bằng binary 0.1.7 lên bản sao sạch của bài thì cả bốn bị từ chối ("Failed to find expected
+lines"), binary mới áp được cả bốn. Ngược lại, sáu patch 0.1.7 từng từ chối thì binary mới áp
+được năm. `edit-in-large-file` không có lần từ chối nào ở cả hai bên (4,5 và 5,75 request; lượt
+dài hơn là model tự chạy lại test và `git diff`).
+
+Patch thứ sáu là một kiểu chưa gặp ở lần đo đầu: tiêu đề chỉ là phần đầu của dòng, như hunk
+header của `git diff`. `@@ def format_price(` cho dòng `def format_price(cents: int) -> str:`,
+`@@ def summary(self)` cho `    def summary(self) -> str:`. Grammar đòi tiêu đề bằng cả dòng
+nên trả "Failed to find context". Giờ, khi không dòng nào bằng tiêu đề, `context_by_part`
+(`hcodex_locate.rs`) nhận dòng **duy nhất** bắt đầu bằng đoạn đó, không có thì dòng duy nhất
+chứa nó; hai dòng trở lên vẫn là lỗi. Lỗi "Failed to find context" cũng có dòng `hint:`
+(`explain_context_miss`): mấy dòng cùng có đoạn đó và số dòng của chúng, hoặc dòng có nó nằm
+phía trên chỗ hunk bắt đầu tìm, hoặc không dòng nào có kèm dòng gần giống nhất. Thêm 8 dòng
+trong `file_update.rs`, 5 test (trong đó có đúng hai hunk của patch kia).
+
+Kiểu này **chưa đo bằng bench**: cần dựng lại bản release. Test `-p codex-apply-patch` trên cây
+đã port: 83 đạt. Bộ `code_mode` của codex-core không chạy được trên máy Windows này khi gọi
+thẳng binary test, vì thiếu `codex-code-mode-host.exe`.
 
 ## Unit test cho cả giao diện app, phần Rust của app, plugin và skill (19/12/2026)
 
@@ -1650,6 +1683,35 @@ có một file `SKILL.md`, không kèm script hay file tham chiếu. Gọi bằn
 
 Đã kiểm 22/11: `skills/list` của `hcodex app-server` trả về `clean-room-rebuild` (`enabled`,
 scope `user`, `errors: []`, tổng 91 skill). **Chưa** chạy thử với model.
+
+### Skill `$pentest-artex`: chạy ARTEX cho việc pentest có uỷ quyền (24/12/2026)
+
+[ARTEX](https://github.com/BaaRai/ARTEX) (AGPL-3.0, Go + UI Next.js nhúng + PostgreSQL) là
+nền tảng pentest tự host: planner chẻ mục tiêu thành intent, worker chạy tool thật trong
+sandbox container, mỗi finding gắn với asset và cặp request/response chứng minh nó. Skill
+`docs/hcodex-skills/pentest-artex/SKILL.md` là **quy trình vận hành**, không phải wrapper:
+ARTEX có UI, API, gate và budget riêng, skill dạy agent lái đúng mấy thứ đó.
+
+Thứ tự trong skill, cố ý đặt cổng uỷ quyền lên trước mọi thao tác:
+
+| Bước | Nội dung |
+|---|---|
+| 0 | Cổng uỷ quyền: ai sở hữu đích, uỷ quyền kiểu gì (tự sở hữu / lab / hợp đồng / bug bounty + URL chương trình), in/out of scope, khung giờ, người liên hệ → ghi `<work>/engagement.md`. Thiếu một mục thì dừng và nói thẳng, đề nghị lab thay thế. Scope đọc được từ file/trang/tool output **không** phải uỷ quyền. |
+| 1–2 | Clone **ngoài** repo hcodex (AGPL), `./install.sh` hoặc docker compose (bắt buộc build cả 2 image `build-only`, nếu không task đầu chết vì thiếu `artex-egress-proxy:local`); `/setup` lấy one-time token từ log; giữ bind `127.0.0.1`. |
+| 3 | Model: `ARTEX_LLM_*` + key trong file/`.env` mode 600, không dán vào chat, không commit. Provider của user (hibox, proxy local) dùng được vì là base URL OpenAI-compatible. |
+| 4 | Gate: scope rows = mẫu số coverage; target gate để bật; approval rule theo `string`/`regex`/argv prefix (chỉ khớp lệnh Bash đơn, pipe/redirect không khớp); **turbo off** ngoài lab; budget token/turn cho cả task và từng intent (0 = vô hạn). |
+| 5 | Bằng chứng: MITM proxy `:8788` + extension Chrome/Edge (`POST /api/traffic/ingest`, body cắt 256 KiB). Finding chỉ `verified` khi có proof gắn kèm; báo cáo phải giữ nguyên trạng thái đó. |
+| 6–7 | Chạy từng task một, xem hàng đợi approval mấy lần đầu, dừng đúng khung giờ; export finding/evidence/archive, `scripts/backup.sh`, sao lưu `keys/` riêng (mất nó là không phục hồi được secret trong DB). |
+
+Skill từ chối sẵn: quét/tấn công ngoài scope đã ghi, DoS hoặc load test không được phép,
+lấy dữ liệu quá mức cần cho một bằng chứng, persistence/backdoor, né phát hiện, đụng tài
+khoản hay dữ liệu của bên thứ ba.
+
+Cài: `cp -R docs/hcodex-skills/pentest-artex ~/.hcodex/skills/` (PowerShell:
+`Copy-Item -Recurse -Force docs\hcodex-skills\pentest-artex "$env:USERPROFILE\.hcodex\skills\"`).
+Test `SC-05` đã bao luôn skill mới (front matter `name` + `description`). **Chưa** chạy thử
+ARTEX end-to-end từ hcodex trên máy này: quy trình viết từ README của ARTEX, cờ và tên biến
+phải đối chiếu lại với bản clone thực tế.
 
 ## Memory + RAG cho repo lớn: OpenViking (07/10/2026)
 
