@@ -242,3 +242,152 @@ async fn the_two_errors_whose_text_upstream_pins() {
         "{error}"
     );
 }
+
+const CART_PY: &str = r#"from shop.money import format_price
+
+
+class Cart:
+    def __init__(self, currency: str):
+        self.currency = currency
+        self.lines: list[tuple[str, int, int]] = []
+
+    def total(self) -> int:
+        return sum(unit * quantity for _, unit, quantity in self.lines)
+
+    def summary(self) -> str:
+        return f"{len(self.lines)} item(s), {format_price(self.total())}"
+"#;
+
+/// The first two files of the patch that was still refused on 24/12/2026 (see the module
+/// docs): each header is the start of its line.
+#[tokio::test]
+async fn a_header_that_is_the_start_of_its_line_is_that_line() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("money.py"), MONEY_PY).unwrap();
+    fs::write(dir.path().join("cart.py"), CART_PY).unwrap();
+    let patch = r#"*** Begin Patch
+*** Update File: money.py
+@@ def format_price(
+-def format_price(cents: int) -> str:
+-    """Render an amount of cents, e.g. 1234 -> "$12.34"."""
++def format_price(cents: int, *, currency: str) -> str:
++    """Render an amount of cents in a currency, e.g. 1234 EUR -> "12.34 EUR"."""
+     sign = "-" if cents < 0 else ""
+     cents = abs(cents)
+-    return f"{sign}${cents // 100}.{cents % 100:02d}"
++    return f"{sign}{cents // 100}.{cents % 100:02d} {currency}"
+*** Update File: cart.py
+@@ def summary(self)
+-        return f"{len(self.lines)} item(s), {format_price(self.total())}"
++        return f"{len(self.lines)} item(s), {format_price(self.total(), currency=self.currency)}"
+*** End Patch"#;
+
+    assert_eq!(apply(dir.path(), patch).await, Ok(()));
+    let expected_money = MONEY_PY
+        .replace(
+            "def format_price(cents: int) -> str:",
+            "def format_price(cents: int, *, currency: str) -> str:",
+        )
+        .replace(
+            r#"Render an amount of cents, e.g. 1234 -> "$12.34"."#,
+            r#"Render an amount of cents in a currency, e.g. 1234 EUR -> "12.34 EUR"."#,
+        )
+        .replace(
+            r#"f"{sign}${cents // 100}.{cents % 100:02d}""#,
+            r#"f"{sign}{cents // 100}.{cents % 100:02d} {currency}""#,
+        );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("money.py")).unwrap(),
+        expected_money
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("cart.py")).unwrap(),
+        CART_PY.replace(
+            "format_price(self.total())",
+            "format_price(self.total(), currency=self.currency)"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_header_that_is_the_start_of_two_lines_is_not_guessed_between() {
+    let dir = tempdir().unwrap();
+    let original = "def total(a):\n    return a\ndef total(a, b):\n    return a\n";
+    fs::write(dir.path().join("f.py"), original).unwrap();
+    let patch =
+        "*** Begin Patch\n*** Update File: f.py\n@@ def total(\n-    return a\n+    return a + b\n*** End Patch";
+
+    let error = apply(dir.path(), patch).await.unwrap_err();
+    assert!(
+        error.starts_with("Failed to find context 'def total(' in ")
+            && error.contains("\nhint: 2 lines have this text (lines 1, 3)"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(dir.path().join("f.py")).unwrap(), original);
+}
+
+#[tokio::test]
+async fn a_line_equal_to_the_header_comes_before_a_line_that_starts_with_it() {
+    // The grammar's own reading comes first: the header is the whole of line 3.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("f.txt"), "item one\nx\nitem\nx\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: f.txt\n@@ item\n-x\n+y\n*** End Patch";
+
+    assert_eq!(apply(dir.path(), patch).await, Ok(()));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+        "item one\nx\nitem\ny\n"
+    );
+}
+
+#[test]
+fn the_line_a_partial_header_means() {
+    let file = lines(
+        "class Cart:\n    def total(self) -> int:\n    def summary(self) -> str:\nprint(cart.summary())  # class Cart\n",
+    );
+    // The start of one line, whatever its indentation.
+    assert_eq!(context_by_part(&file, "def summary(self)", 0), Some(2));
+    // Not the start of any line, and in one line only.
+    assert_eq!(context_by_part(&file, "total(self)", 0), Some(1));
+    // The start of one line wins over being somewhere in another.
+    assert_eq!(context_by_part(&file, "class", 0), Some(0));
+    // The start of two lines.
+    assert_eq!(context_by_part(&file, "def ", 0), None);
+    // In two lines, the start of none.
+    assert_eq!(context_by_part(&file, "summary(", 0), None);
+    // Only lines from where the hunk may start count.
+    assert_eq!(context_by_part(&file, "def ", 2), Some(2));
+    assert_eq!(context_by_part(&file, "class Cart:", 1), None);
+    assert_eq!(context_by_part(&file, "   ", 0), None);
+    assert_eq!(context_by_part(&file, "def refund(", 0), None);
+}
+
+#[test]
+fn the_hint_for_a_header_names_one_cause() {
+    let file = lines("def total(a):\n    return a\ndef total(a, b):\n    return a\ndef summary(self) -> str:\n");
+    assert_eq!(
+        explain_context_miss(&file, "def total(", 0),
+        "\nhint: 2 lines have this text (lines 1, 3), and a `@@` header has to single out one. Write that line in full, or drop the header and give the lines around the change as context."
+    );
+    assert_eq!(
+        explain_context_miss(&file, "def summary(", 5),
+        "\nhint: line 5 has this text, above line 6 where this hunk starts looking. Hunks apply from the top of the file down; put the hunks in file order."
+    );
+    assert_eq!(
+        explain_context_miss(&file, "def summary(self) -> int:", 0),
+        "\nhint: no line of the file has this text; the closest is line 5: `def summary(self) -> str:`. A `@@` header is optional: copy a line of the file into it, or drop it."
+    );
+    assert_eq!(
+        explain_context_miss(&file, "class Cart:", 0),
+        "\nhint: no line of the file has this text. A `@@` header is optional: copy a line of the file into it, or drop it."
+    );
+    assert_eq!(explain_context_miss(&file, "  ", 0), "");
+
+    let many = lines("x = 1\nx = 2\nx = 3\nx = 4\nx = 5\nx = 6\nx = 7\n");
+    assert!(
+        explain_context_miss(&many, "x = ", 0)
+            .starts_with("\nhint: 7 lines have this text (lines 1, 2, 3, 4, 5, …), and"),
+        "{}",
+        explain_context_miss(&many, "x = ", 0)
+    );
+}

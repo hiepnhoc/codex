@@ -19,13 +19,106 @@
 //! neither which line was at fault nor where the search had started, so it went looking for
 //! CRLF and stray bytes: 16 requests for a task upstream codex finished in 6.
 //!
-//! Both helpers only run after the search the grammar describes has failed, so a patch that
+//! A third form showed up when the fix for those two was measured (24/12/2026, same model and
+//! task): the header is the start of its line, the way `git diff` heads a hunk.
+//!
+//! ```text
+//! @@ def format_price(                             the line is `def format_price(cents: int) -> str:`
+//! @@ def summary(self)                             the line is `    def summary(self) -> str:`
+//! ```
+//!
+//! The helpers only run after the search the grammar describes has failed, so a patch that
 //! applied before applies the same way now.
 
 use crate::seek_sequence::seek_sequence;
 
 /// Longest line quoted back to the model in a hint.
 const QUOTE_LIMIT: usize = 160;
+
+/// Most line numbers listed in a hint.
+const NUMBER_LIMIT: usize = 5;
+
+/// The line a `@@` header means when no line from `start` on is equal to it: the only line
+/// that starts with the header's text, or failing any such line, the only one that has it.
+///
+/// Two lines that start with it are not guessed between, and neither are two that have it.
+pub(crate) fn context_by_part(lines: &[String], header: &str, start: usize) -> Option<usize> {
+    let header = header.trim();
+    if header.is_empty() {
+        return None;
+    }
+    let only = |fits: fn(&str, &str) -> bool| {
+        let mut places = lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter(|(_, line)| fits(line.trim(), header))
+            .map(|(index, _)| index);
+        (places.next(), places.next())
+    };
+    match only(|line, header| line.starts_with(header)) {
+        (Some(index), None) => Some(index),
+        (Some(_), Some(_)) => None,
+        (None, _) => match only(|line, header| line.contains(header)) {
+            (Some(index), None) => Some(index),
+            _ => None,
+        },
+    }
+}
+
+/// What to tell the model after "Failed to find context": one line naming the cause.
+/// `search_from` is where the failed search began.
+pub(crate) fn explain_context_miss(lines: &[String], header: &str, search_from: usize) -> String {
+    let header = header.trim();
+    if header.is_empty() {
+        return String::new();
+    }
+    let having: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains(header))
+        .map(|(index, _)| index + 1)
+        .collect();
+    let below: Vec<usize> = having
+        .iter()
+        .copied()
+        .filter(|number| *number > search_from)
+        .collect();
+
+    if below.len() > 1 {
+        let mut numbers: Vec<String> = below
+            .iter()
+            .take(NUMBER_LIMIT)
+            .map(usize::to_string)
+            .collect();
+        if below.len() > NUMBER_LIMIT {
+            numbers.push("…".to_string());
+        }
+        return format!(
+            "\nhint: {} lines have this text (lines {}), and a `@@` header has to single out one. Write that line in full, or drop the header and give the lines around the change as context.",
+            below.len(),
+            numbers.join(", "),
+        );
+    }
+    if below.is_empty()
+        && let Some(above) = having.first()
+    {
+        return format!(
+            "\nhint: line {above} has this text, above line {} where this hunk starts looking. Hunks apply from the top of the file down; put the hunks in file order.",
+            search_from + 1,
+        );
+    }
+    if !having.is_empty() {
+        return String::new();
+    }
+    match closest_line(lines, header) {
+        Some((number, closest)) => format!(
+            "\nhint: no line of the file has this text; the closest is line {number}: `{}`. A `@@` header is optional: copy a line of the file into it, or drop it.",
+            quote(closest)
+        ),
+        None => "\nhint: no line of the file has this text. A `@@` header is optional: copy a line of the file into it, or drop it.".to_string(),
+    }
+}
 
 /// The place of `pattern` at or above the `@@` line, for a hunk whose lines were not found
 /// below it.

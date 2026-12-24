@@ -76,11 +76,21 @@ fn compute_replacements(
                 std::slice::from_ref(ctx_line),
                 line_index,
                 /*eof*/ false,
-            ) {
+            )
+            // hcodex: a header that is only a part of its line (see the helper).
+            .or_else(|| {
+                crate::hcodex_locate::context_by_part(original_lines, ctx_line, line_index)
+            }) {
                 line_index = idx + 1;
             } else {
+                // hcodex: the last argument names the cause for the model (see the helper).
                 return Err(ApplyPatchError::ComputeReplacements(format!(
-                    "Failed to find context '{ctx_line}' in {path}"
+                    "Failed to find context '{ctx_line}' in {path}{}",
+                    crate::hcodex_locate::explain_context_miss(
+                        original_lines,
+                        ctx_line,
+                        line_index
+                    ),
                 )));
             }
         }
