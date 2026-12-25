@@ -4,8 +4,8 @@ What hcodex adds on top of upstream codex, checked from the outside: the suite r
 built `hcodex` binary against a scripted OpenAI-compatible provider (`MockProvider` in
 `harness_lib.py`) and asserts both what hcodex sends and what it does with the answer. No
 network, no real provider, no build step, never touches `~/.hcodex` or `~/.codex`.
-Three areas need no binary at all and test the Python and shell around it: BN (the bench),
-HL (this suite's own library) and IN (the installers).
+Four areas need no binary at all and test the Python and shell around it: BN (the bench),
+HL (this suite's own library), IN (the installers) and SS (scripts shipped inside skills).
 
 ```bash
 scripts/harness-test.sh                   # every offline test against hcodex on PATH
@@ -47,6 +47,7 @@ one of these red.
 | BN | the bench (`scripts/harness-bench`) without a model: importing `run.py` and `compare.py` has no side effects; token count, `--models` parsing, the rows a resumed run keeps, tool-call counts from a rollout; the summary scores only attempts the provider served and ranks a never-served model last; a provider refusal is read as `quota` (429, usage limit, 5xx) or `incompatible` (unknown model, rejected request, other 4xx), the same in both scripts; the `compare.py` report; each task's `check.py` fails the untouched repo, passes a correct fix and refuses edited tests; the three generated stress tasks equal what `gen_stress_tasks.py` writes, fail as given and pass the generator's solution | BN01–BN58 |
 | HL | the test library does what the other areas assume: throwaway homes go to `HCODEX_TEST_ROOT` or the cache dir, never the system temp dir; `say`, `call`, `stream_failed`, `http_error` and the request readers; `Sandbox.env` drops inherited keys and proxy settings and keeps `USERPROFILE` in step with `HOME`; `MockProvider` over real HTTP (replies in order, default, callable replies, 404, unparsable bodies, headers, `/models`); importing it needs no binary | HL01–HL32 |
 | IN | the installers against a fake release on 127.0.0.1 (`HCODEX_BASE_URL`) in a throwaway home: both parse and document their settings; fresh install; a wrong checksum, an incomplete archive, a program that does not run or a missing release installs nothing; the old binaries are backed up unless `HCODEX_NO_BACKUP=1`; `HCODEX_RELEASE` maps to the right GitHub URL (`HCODEX_DRY_RUN=1`); default locations; the `.sh` refuses other platforms; the `.ps1` leaves the user PATH alone with `HCODEX_NO_PATH_UPDATE=1`; after every test the real `~/.hcodex/bin` and PATH are as they were | IN01–IN26 |
+| SS | scripts shipped inside skills (`docs/hcodex-skills/*/scripts`), run as programs: `reverse-api/scripts/har_outline.py` lists the endpoints of a browser capture with ids as placeholders, names how the site authenticates and pages, turns bodies into field names and types, tells GraphQL operations apart, leaves pages and other origins out, and prints **no value** of the capture (tokens, cookies, a password, a name, a search); refuses a file that is no capture; stops with nothing written when a credential would come through; every shipped script is explained in its `SKILL.md` | SS01–SS11, SS20 |
 | LV | this machine's `~/.hcodex` is coherent (`--live` only) | LV01–LV22 |
 
 ## Writing a test

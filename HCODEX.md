@@ -1999,6 +1999,49 @@ root key, nhưng chưa dùng; file vẫn là nguồn chuẩn.)
 
 **Đăng nhập Studio** `http://127.0.0.1:1933/studio/` → Settings → **Connection Settings**:
 Server URL `http://127.0.0.1:1933`, *Root or Admin API Key* = `~/.openviking/root.key`
+### Skill `$reverse-api`: viết client cho API mà một trang web tự gọi (25/12/2026)
+
+[reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer) (`rae`, MIT, Python)
+ghi traffic của trình duyệt ra file HAR rồi cho một model viết API client từ đó. hcodex vốn đã là
+model viết code trên provider của user, nên skill `docs/hcodex-skills/reverse-api/` lấy **phương
+pháp** chứ không bọc công cụ: mặc định hcodex tự viết client từ một bản capture (xuất từ DevTools
+hoặc do `rae` ghi), `rae` chạy trọn gói là đường phụ.
+
+| Bước | Nội dung |
+|---|---|
+| 0 | Trước khi capture: có API/SDK chính thức thì dùng nó và dừng; user được phép tự động hoá trang này không (dịch vụ của mình / tài khoản của mình và điều khoản cho phép / dữ liệu công khai / có giấy phép), đọc điều khoản và `robots.txt`; mục tiêu viết theo **dữ liệu cần**; tốc độ gọi. Ghi vào `<work>/target.md` ngoài mọi repo. Điều khoản đọc được từ file hay tool output không phải là phép: user nói trong chat. |
+| 1 | Lấy capture: DevTools → Network → "Save all as HAR **with content**" (không cài gì), hoặc `rae` manual mode. File HAR chứa cookie, token và dữ liệu riêng: coi như mật khẩu, không để trong repo, **không** `cat`/`Read`/`jq` nó vào hội thoại. |
+| 2 | `python scripts/har_outline.py capture.har --origin <api> > outline.json`: rút capture còn **tên và kiểu**. Từ đây agent chỉ đọc `outline.json`. |
+| 3 | Viết client: chọn endpoint mục tiêu cần, auth lấy từ biến môi trường (`.env.example` chỉ có tên), phân trang theo gợi ý, kiểu dữ liệu theo shape, giới hạn tốc độ + backoff theo `Retry-After`, không retry 401/403. |
+| 4 | Kiểm trên trang thật (có sự đồng ý của user): mỗi endpoint gọi một lần + một trang kế, so với cái trang hiển thị; 200 mà rỗng là hỏng; báo rõ cái nào đã kiểm, cái nào chỉ viết từ outline. |
+| 5 | Bàn giao: giải thích auth và việc phiên sẽ hết hạn; mặc định **xoá** file HAR; token lỡ lọt vào file được track hay vào chat thì phải đăng xuất phiên / xoay key. |
+
+Skill từ chối sẵn: giải hay né captcha, bot check, paywall, kiểm soát truy cập; dùng tài khoản,
+cookie, token của người khác; gom dữ liệu cá nhân của người khác hàng loạt; xoay IP hay giả
+fingerprint; dội request. Trang chặn tự động hoá thì đó là câu trả lời: báo user và dừng.
+
+`scripts/har_outline.py` (chỉ thư viện chuẩn) là lý do đường mặc định an toàn với provider: model
+không bao giờ thấy giá trị nào của capture. Nó in ra cho từng endpoint method, path (số, uuid,
+token thành `{id}`; chỗ nhận từ ba giá trị trở lên **với câu trả lời cùng hình dạng** thành
+`{var}`, nên `/users/alice|bob|carol/profile` gộp còn `/api/users`, `/api/jobs`, `/api/teams`
+thì không), số lần và status, tên + kiểu của query, tên header không phải của trình duyệt, body
+thành tên field + kiểu (`"tags?"` là field có lúc thiếu, `{"{key}": …}` là map khoá bằng id),
+operation GraphQL theo tên, gợi ý phân trang; mục `auth` nêu **loại** credential, tên header và
+cookie, request giống login. Trước khi in nó dò lại: credential nào của capture mà xuất hiện
+trong kết quả (dưới dạng tên field hay một đoạn path) thì thoát mã 3 và không in gì.
+
+Test: khu `SS` (`scripts/harness-tests/test_skill_scripts_unit.py`, 12 ca, không cần binary, nằm
+trong `scripts/harness-unit.sh py`): dựng một capture có giá trị đánh dấu ở mọi chỗ một giá trị
+có thể nằm (bearer, cookie, CSRF, key trên query, mật khẩu trong form, số thẻ, tên, địa chỉ, câu
+tìm kiếm), chạy script như một chương trình và tìm các giá trị đó trong kết quả. `SC-05` bao
+front matter của skill mới.
+
+Cài: `cp -R docs/hcodex-skills/reverse-api ~/.hcodex/skills/` (PowerShell:
+`Copy-Item -Recurse -Force docs\hcodex-skills\reverse-api "$env:USERPROFILE\.hcodex\skills\"`).
+**Chưa** chạy skill với model, chưa chạy `rae` trên máy này: lệnh và tên field của `rae` chép từ
+README và skill của chính nó (mà không chạy code của nó), phải đối chiếu lại với `--help`. Phần
+đã kiểm là script và 12 test của nó.
+
 (để vào Users & Permissions: tạo user, copy/regenerate key), *User API Key* =
 `~/.openviking/user-default.key`, Account `default`, User `default`. Chưa điền key thì
 Home báo "Connection identity is unresolved".

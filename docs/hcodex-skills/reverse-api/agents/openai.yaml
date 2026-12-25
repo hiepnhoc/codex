@@ -1,0 +1,6 @@
+interface:
+  display_name: "Reverse API"
+  short_description: "Write a client for the API a website already calls, from a capture reduced to names and types"
+  default_prompt: "Use $reverse-api to make a client for the data this page shows."
+policy:
+  allow_implicit_invocation: false

@@ -52,10 +52,10 @@ python_cmd() {
 }
 
 run_py() {
-  note "py: bench scoring (BN), the test library (HL), installers (IN)"
+  note "py: bench scoring (BN), the test library (HL), installers (IN), skill scripts (SS)"
   local py; py="$(python_cmd)"
   # These areas need no hcodex binary, but the runner prints which one it found.
-  "$py" "$HERE/harness-tests/run.py" -k BN- -k HL- -k IN- --jobs 4
+  "$py" "$HERE/harness-tests/run.py" -k BN- -k HL- -k IN- -k SS- --jobs 4
 }
 
 run_app() {
