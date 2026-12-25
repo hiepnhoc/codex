@@ -3,7 +3,8 @@ import { rpc } from "./lib/rpc";
 import { transport } from "./lib/transport";
 import { join, readFile } from "./lib/fs";
 import { loadCatalog, type Catalog } from "./lib/models";
-import { PANE_KINDS, closeFilePanes, closePane, loadPanes, openFilePane, openPane, savePanes, type PaneKind } from "./lib/panes";
+import { closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, savePanes, type PaneKind } from "./lib/panes";
+import { isWindows } from "./lib/platform";
 import { resumeThread, useAgentRows, useDiff, useThread, wireStore, type ModelChoice, type SessionKind } from "./lib/store";
 import type { Thread } from "./protocol/v2/Thread";
 import type { OpenFile } from "./components/Editor";
@@ -30,6 +31,8 @@ const rightDefault = () => Math.round(window.innerWidth * 0.42);
 export default function App() {
   const [boot, setBoot] = useState<Boot>("booting");
   const [bootMsg, setBootMsg] = useState("starting app-server…");
+  /** Why the last thing asked of the sidebar failed. Shown at its foot until the next thing is asked. */
+  const [notice, setNotice] = useState("");
   const [kind, setKind] = useState<SessionKind>("code");
   /** Workspace of Code sessions. */
   const [cwd, setCwd] = useState("");
@@ -128,13 +131,12 @@ export default function App() {
     setPanes((p) => closePane(p, id));
   }, []);
 
-  // ⇧⌘D / ⇧⌘B / ⇧⌘F / ⌘J bring a pane forward; a shortcut reuses the terminal or page already open.
+  // ⇧⌘D / ⇧⌘B / ⇧⌘F / ⌘J (Ctrl in place of ⌘ on Windows) bring a pane forward; a shortcut
+  // reuses the terminal or page already open.
   useEffect(() => {
     if (kind !== "code") return;
     const onKey = (e: KeyboardEvent) => {
-      // ⌘ only: Ctrl+J and Ctrl+D mean something to the shell.
-      if (!e.metaKey || e.ctrlKey || e.altKey) return;
-      const hit = PANE_KINDS.find((p) => p.key === e.key.toLowerCase() && p.shift === e.shiftKey);
+      const hit = paneForKey(e, isWindows);
       if (!hit) return;
       e.preventDefault();
       showPane(hit.kind, false);
@@ -172,6 +174,7 @@ export default function App() {
   }, []);
 
   const switchKind = useCallback((k: SessionKind) => {
+    setNotice("");
     setKind(k);
     setViewId(null);
     setPage(null);
@@ -180,6 +183,7 @@ export default function App() {
   /** Make `dir` the workspace; a different folder starts with no open session or files. */
   const switchWorkspace = useCallback(
     (dir: string) => {
+      setNotice("");
       setPage(null);
       if (!dir || dir === cwd) return;
       setCwd(dir);
@@ -193,26 +197,29 @@ export default function App() {
   const openSession = useCallback(
     async (t: Thread) => {
       const k: SessionKind = t.cwd === chatDir ? "chat" : "code";
+      setNotice("");
       try {
+        const id = await resumeThread(t.id, k);
+        // Only now: a session that did not open leaves the workspace and its open files alone.
         if (k === "code" && t.cwd !== cwd) {
           setCwd(t.cwd);
           setFiles([]);
           setPanes(closeFilePanes);
         }
-        const id = await resumeThread(t.id, k);
         setKind(k);
         setPage(null);
         setRoot(k, id);
         // Keep the thread on the provider and model it was recorded with.
         if (t.modelProvider) setChoice({ provider: t.modelProvider, model: t.model ?? "" });
       } catch (e) {
-        setBootMsg(`open session failed: ${e}`);
+        setNotice(`open session failed: ${e}`);
       }
     },
     [chatDir, cwd, setRoot],
   );
 
   const newSession = useCallback(() => {
+    setNotice("");
     setPage(null);
     setRoot(kind, null);
     setChoice((c) => (c.model ? c : catalog.defaultChoice));
@@ -253,7 +260,7 @@ export default function App() {
         onOpen={openSession}
         onNew={newSession}
         onWorkspace={switchWorkspace}
-        footer={bootMsg}
+        footer={notice || bootMsg}
         resizer={<Resizer edge="right" onDrag={(x) => setSideWidth(clamp(x, SIDE_MIN, SIDE_MAX))} onReset={() => setSideWidth(SIDE_DEFAULT)} />}
       />
 

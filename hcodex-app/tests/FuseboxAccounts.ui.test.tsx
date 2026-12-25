@@ -973,6 +973,31 @@ describe("FuseboxAccounts: priority", () => {
     expect(server[0].priority).toBe(1);
   });
 
+  it("puts the field back to the proxy's priority when the proxy refuses the new one", async () => {
+    await setup([account({ priority: 1 })]);
+    expand();
+    override = (call) => (call.method === "POST" ? answer({ error: "priority must be between -100 and 100" }, 400) : undefined);
+    await commit("5000");
+    expect(priority().value).toBe("1");
+    expect(note()!.classList.contains("bad")).toBe(true);
+  });
+
+  it("does not turn an emptied field into priority 0: it sends nothing and shows the priority again", async () => {
+    await setup([account({ priority: 7 })]);
+    expand();
+    await commit("");
+    expect(actions()).toEqual([]);
+    expect(note()).toBeNull();
+    expect(priority().value).toBe("7");
+  });
+
+  it("still saves a zero that was typed", async () => {
+    await setup([account({ priority: 7 })]);
+    expand();
+    await commit("0");
+    expect(actions()).toEqual([{ method: "POST", path: "accounts/acc-1/priority", body: { priority: 0 } }]);
+  });
+
   it("shows a priority that was changed elsewhere", async () => {
     await setup([account({ priority: 1 })]);
     expand();

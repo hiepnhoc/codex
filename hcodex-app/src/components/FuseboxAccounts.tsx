@@ -260,8 +260,24 @@ export function FuseboxAccounts({ def, showNames }: { def: ProxyDef; showNames: 
                           title="Accounts with a higher priority take new sessions first"
                           onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
                           onBlur={(e) => {
-                            const next = Math.trunc(Number(e.currentTarget.value));
-                            if (Number.isFinite(next) && next !== a.priority) act(a.id, "Saving…", () => setAccountPriority(def, a.id, next).then(() => `Priority set to ${next}.`));
+                            const field = e.currentTarget;
+                            // An emptied field is not a zero: it goes back to what the account has.
+                            const next = field.value.trim() === "" ? NaN : Math.trunc(Number(field.value));
+                            const back = () => {
+                              field.value = String(a.priority);
+                            };
+                            if (!Number.isFinite(next)) return back();
+                            if (next === a.priority) return;
+                            act(a.id, "Saving…", () =>
+                              setAccountPriority(def, a.id, next).then(
+                                () => `Priority set to ${next}.`,
+                                (err) => {
+                                  // Refused: the field must not go on showing a number the proxy does not have.
+                                  back();
+                                  throw err;
+                                },
+                              ),
+                            );
                           }}
                         />
                         <span className="muted"> higher takes new sessions first</span>

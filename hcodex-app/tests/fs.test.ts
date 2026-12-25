@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn() } }));
 
-import { b64ToBytes, b64ToText, basename, join, languageFor, readDir, readFile, textToB64, writeFile } from "../src/lib/fs";
+import { b64ToBytes, b64ToText, basename, dirname, isAbsolute, join, languageFor, readDir, readFile, resolveIn, textToB64, writeFile } from "../src/lib/fs";
 import { rpc } from "../src/lib/rpc";
 
 const request = vi.mocked(rpc.request);
@@ -188,5 +188,60 @@ describe("readFile", () => {
     request.mockResolvedValue({ dataBase64: "eGluIGNow6Bv" });
     await expect(readFile("/work/hello.txt")).resolves.toBe("xin chào");
     expect(request).toHaveBeenCalledWith("fs/readFile", { path: "/work/hello.txt" });
+  });
+});
+
+describe("isAbsolute", () => {
+  it.each(["/work/a.ts", "C:\\work\\a.ts", "c:/work/a.ts", "\\\\host\\share\\a.ts"])("says %s names its own root", (path) => {
+    expect(isAbsolute(path)).toBe(true);
+  });
+
+  it.each(["src/a.ts", "a.ts", "./a.ts", "..\\a.ts", "C:a.ts", ""])("says %s does not", (path) => {
+    expect(isAbsolute(path)).toBe(false);
+  });
+});
+
+describe("resolveIn", () => {
+  it("takes a relative path from the folder", () => {
+    expect(resolveIn("/work/app", "src/a.ts")).toBe("/work/app/src/a.ts");
+    expect(resolveIn("C:\\work\\app", "src/a.ts")).toBe("C:\\work\\app/src/a.ts");
+  });
+
+  it("returns a POSIX absolute path as it came", () => {
+    expect(resolveIn("/work/app", "/work/app/src/a.ts")).toBe("/work/app/src/a.ts");
+    expect(resolveIn("/work/app", "/etc/hosts")).toBe("/etc/hosts");
+  });
+
+  it("writes a Windows path below the folder the way the file tree does", () => {
+    expect(resolveIn("C:\\work\\app", "C:\\work\\app\\src\\a.ts")).toBe("C:\\work\\app/src/a.ts");
+    expect(resolveIn("C:\\work\\app", "C:/work/app/src/a.ts")).toBe("C:\\work\\app/src/a.ts");
+    expect(resolveIn("C:/work/app/", "C:\\work\\app\\a.ts")).toBe("C:/work/app/a.ts");
+  });
+
+  it("compares a drive letter without case, and keeps the folder's own spelling", () => {
+    expect(resolveIn("C:\\Work\\App", "c:\\work\\app\\src\\a.ts")).toBe("C:\\Work\\App/src/a.ts");
+  });
+
+  it("leaves a Windows path outside the folder alone, a sibling with the same start included", () => {
+    expect(resolveIn("C:\\work\\app", "D:\\other\\a.ts")).toBe("D:\\other\\a.ts");
+    expect(resolveIn("C:\\work\\app", "C:\\work\\app2\\a.ts")).toBe("C:\\work\\app2\\a.ts");
+  });
+
+  it("never glues a drive path onto the folder", () => {
+    expect(resolveIn("C:\\work\\app", "C:\\work\\app\\a.ts")).not.toContain("app/C:");
+  });
+});
+
+describe("dirname", () => {
+  it("is the folder a path is in, whichever separator it uses", () => {
+    expect(dirname("/work/app/a.ts")).toBe("/work/app");
+    expect(dirname("C:\\work\\app\\a.ts")).toBe("C:\\work\\app");
+    expect(dirname("C:\\work\\app/src/a.ts")).toBe("C:\\work\\app/src");
+  });
+
+  it("is empty for a name with no folder, and for a file in the root", () => {
+    expect(dirname("a.ts")).toBe("");
+    expect(dirname("/a.ts")).toBe("");
+    expect(dirname("")).toBe("");
   });
 });

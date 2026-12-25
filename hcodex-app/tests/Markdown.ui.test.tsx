@@ -183,6 +183,29 @@ describe("inline formatting", () => {
     expect(el.textContent).toBe("call read_file_text and max_output_tokens");
   });
 
+  it("leaves the underscores of a name written with accented letters alone", () => {
+    // The letter before the first underscore and the one after the second are both accented:
+    // with ASCII-only word characters each pair read as italic.
+    for (const text of ["giá_trị_ô", "biến số_một_đếm và hàm_đếm_số", "tệ_tên_đầu_vào", "café_naïve_étude", "số_1_ở_2"]) {
+      const el = md(text);
+      expect(el.querySelector("em")).toBeNull();
+      expect(el.textContent).toBe(text);
+    }
+  });
+
+  it("still renders italic between underscores next to accented words", () => {
+    expect(texts(md("đây là _nhấn mạnh_ đấy"), "em")).toEqual(["nhấn mạnh"]);
+    expect(texts(md("_một_, _hai_."), "em")).toEqual(["một", "hai"]);
+  });
+
+  it("keeps a letter written as a base and a combining mark inside its word", () => {
+    // "ố" as o + U+0302 + U+0301: the marks are not letters, and are still part of the word.
+    const text = "so\u0302\u0301_một_o\u0302 và gia\u0301_trị_đây";
+    const el = md(text);
+    expect(el.querySelector("em")).toBeNull();
+    expect(el.textContent).toBe(text);
+  });
+
   it("leaves stars that stand alone, as in arithmetic", () => {
     const el = md("2 * 3 * 4 = 24");
     expect(el.querySelector("em")).toBeNull();

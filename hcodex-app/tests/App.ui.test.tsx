@@ -1251,6 +1251,55 @@ describe("App: opening a saved session", () => {
     expect(bootScreen()).toBeNull();
   });
 
+  it("stays in its workspace, with the files open there, when a session of another one could not be opened", async () => {
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("text") });
+    vi.mocked(resumeThread).mockRejectedValue(new Error("no rollout found for thread t-2"));
+    await ready();
+    await act(async () => chatProps().onOpenFile("/work/app/src/main.ts"));
+    await openSession("Site work");
+    expect(footer()).toBe("open session failed: Error: no rollout found for thread t-2");
+    expect(chatProps().cwd).toBe(CWD);
+    expect(rightProps().cwd).toBe(CWD);
+    expect(rightProps().files.map((f) => f.path)).toEqual(["/work/app/src/main.ts"]);
+    expect(rightProps().panes.active).toBe("file:/work/app/src/main.ts");
+  });
+
+  it("takes the failure off the footer when the next session opens", async () => {
+    sessions = [thread("t-1", { name: "Broken" }), thread("t-3", { name: "Good" })];
+    vi.mocked(resumeThread).mockImplementation(async (id) => {
+      if (id === "t-1") throw new Error("no rollout found for thread t-1");
+      return id;
+    });
+    await ready();
+    await openSession("Broken");
+    expect(footer()).toBe("open session failed: Error: no rollout found for thread t-1");
+    await openSession("Good");
+    expect(footer()).toBe(STARTED);
+    expect(chatProps().rootId).toBe("t-3");
+  });
+
+  it("shows the newer failure when a second session cannot be opened either", async () => {
+    sessions = [thread("t-1", { name: "Broken" }), thread("t-3", { name: "Also broken" })];
+    vi.mocked(resumeThread).mockImplementation(async (id) => {
+      throw new Error(`no rollout found for thread ${id}`);
+    });
+    await ready();
+    await openSession("Broken");
+    await openSession("Also broken");
+    expect(footer()).toBe("open session failed: Error: no rollout found for thread t-3");
+  });
+
+  it("takes the failure off the footer when Chat or Code is clicked", async () => {
+    sessions = [thread("t-1", { name: "Broken" })];
+    vi.mocked(resumeThread).mockRejectedValue(new Error("boom"));
+    await ready();
+    await openSession("Broken");
+    expect(footer()).toBe("open session failed: Error: boom");
+    await clickTab("Chat");
+    expect(footer()).toBe(STARTED);
+  });
+
   it("keeps an open page when the session could not be opened", async () => {
     routes["skills/list"] = () => ({ data: [] });
     sessions = [thread("t-1", { name: "Fix login" })];

@@ -62,6 +62,32 @@ export function join(dir: string, name: string) {
   return /[\\/]$/.test(dir) ? dir + name : `${dir}/${name}`;
 }
 
+/** Whether a path names its own root: `/x`, `C:\x`, `C:/x` or `\\host\share`. */
+export function isAbsolute(p: string) {
+  return /^(?:[\\/]|[A-Za-z]:[\\/])/.test(p);
+}
+
+/**
+ * `path` as the file tree writes it. A relative path is taken from `dir`. An absolute one below
+ * `dir` is written again the way `join` builds it (`C:\work\src\a.ts` becomes `C:\work/src/a.ts`),
+ * so a path out of a patch and the same file in the tree compare equal; drive letters compare
+ * without case. Any other absolute path is returned as it came.
+ */
+export function resolveIn(dir: string, path: string) {
+  if (!isAbsolute(path)) return join(dir, path);
+  const slashed = (s: string) => s.replace(/\\/g, "/");
+  const base = slashed(dir).replace(/\/$/, "");
+  const full = slashed(path);
+  const drive = /^[A-Za-z]:/.test(full);
+  const below = drive ? full.toLowerCase().startsWith(`${base.toLowerCase()}/`) : full.startsWith(`${base}/`);
+  return below ? join(dir, full.slice(base.length + 1)) : path;
+}
+
+/** The folder a path is in, whichever separator the host uses; `""` when it has none. */
+export function dirname(p: string) {
+  return p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"), 0));
+}
+
 /** The last part of a path, whichever separator the host uses. */
 export function basename(p: string) {
   return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);

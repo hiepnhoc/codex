@@ -68,8 +68,14 @@ export function ChatPane(props: Props) {
   // A plan belongs to one turn: show it for the running or last turn only.
   const plan = planRaw && shown?.turnId && planRaw.turnId === shown.turnId ? planRaw : null;
   const agents = useAgentRows(rootId).filter((r) => r.depth > 0);
-  const [input, setInput] = useState("");
-  const [localError, setLocalError] = useState("");
+  // What is typed and why a send failed belong to one session; this component outlives them all.
+  // A session that has no thread yet is keyed by its mode alone.
+  const sessionKey = `${kind}:${rootId ?? ""}`;
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [sendErrors, setSendErrors] = useState<Record<string, string>>({});
+  const input = drafts[sessionKey] ?? "";
+  const localError = sendErrors[sessionKey] ?? "";
+  const setInput = (text: string) => setDrafts((d) => ({ ...d, [sessionKey]: text }));
   const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -89,28 +95,52 @@ export function ChatPane(props: Props) {
   const send = useCallback(async () => {
     const text = input.trim();
     if (!text || running || watchingSub) return;
-    setInput("");
-    setLocalError("");
+    // The session the message ends up in: the thread it creates or forks gets a key of its own.
+    // (State updaters run later, so each one is given the key as it is now.)
+    let key = sessionKey;
+    const without = (all: Record<string, string>, k: string) => {
+      const { [k]: _gone, ...rest } = all;
+      return rest;
+    };
+    const started = key;
+    // The message did not go: put it back, unless something else was typed meanwhile.
+    const giveBack = () => {
+      const at = key;
+      setDrafts((d) => (d[at] ? d : { ...d, [at]: text }));
+    };
+    setDrafts((d) => without(d, started));
+    setSendErrors((e) => without(e, started));
     setBusy(true);
     try {
       const opts = { kind, defaultProvider: props.catalog.providers[0]?.id ?? "" };
       let id = rootId;
+      const moveTo = (next: string) => {
+        const from = key;
+        const to = `${kind}:${next}`;
+        key = to;
+        // Whatever was typed while the thread was being made goes with the conversation.
+        setDrafts((d) => (d[from] ? { ...without(d, from), [to]: d[from] } : d));
+        onRootChange(next);
+      };
       if (!id) {
         id = await startThread(cwd, choice, opts);
-        onRootChange(id);
+        moveTo(id);
       } else if (switching) {
         // Same conversation, different provider: fork it there and continue.
         id = await switchProvider(id, cwd, choice, opts);
-        onRootChange(id);
+        moveTo(id);
       }
       onViewChange(null);
-      await sendTurn(id, text, choice.model);
+      // A turn the server refused is the thread's own error; the message still has to come back.
+      if (!(await sendTurn(id, text, choice.model))) giveBack();
     } catch (e) {
-      setLocalError(String(e));
+      const at = key;
+      setSendErrors((all) => ({ ...all, [at]: String(e) }));
+      giveBack();
     } finally {
       setBusy(false);
     }
-  }, [input, running, watchingSub, rootId, switching, cwd, choice, kind, props.catalog, onRootChange, onViewChange]);
+  }, [input, sessionKey, running, watchingSub, rootId, switching, cwd, choice, kind, props.catalog, onRootChange, onViewChange]);
 
   const error = localError || shownError || (watchingSub ? "" : rootError);
   // A thread gets its server-side title after the first turn; until then use the first message.

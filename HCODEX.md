@@ -823,18 +823,31 @@ Những chỗ test chỉ ra mà **chưa sửa** (sửa là đổi hành vi, đ�
 |---|---|
 | `hcodex --help`, `hcodex plugin --help` | Vẫn in "Codex CLI" và `Usage: codex` |
 | Hook của plugin trên Windows | Lệnh hook chạy trong PowerShell, nên `"đường dẫn" "script"` kiểu sh thoát mã 1; phải viết `& "…" "…"` |
-| `App.tsx:197-202` | Mở thư mục thất bại vẫn đổi workspace và đóng các file đang mở |
-| `App.tsx:209` | Lỗi ở chân cửa sổ không bao giờ tự xoá |
-| `App.tsx:136` | Phím tắt đổi pane đòi ⌘, không bấm được trên Windows |
-| `ChatPane.tsx:92` | Gửi thất bại thì mất luôn chữ vừa gõ |
-| `ChatPane.tsx:71-73`, `App.tsx:263` | Lỗi và bản nháp của ô chat lọt sang session khác |
-| `store.ts:389-403` | Yêu cầu duyệt từ một thread app chưa thấy thì không hiện ở đâu |
-| `Markdown.tsx:117` | Chữ tiếng Việt có dấu nối với nhau bằng `_` bị in nghiêng |
-| `Pages.tsx:95-96,126-127` | Lỗi tải danh sách bị nuốt, trang trống không lời giải thích |
-| `Editor.tsx:70`, `Editor.tsx:62` | Ctrl+S không ăn khi bật Caps Lock; "Save failed" bị timer cũ xoá |
-| `FuseboxAccounts.tsx:263`, `:256` | Xoá ô Priority gửi `0`; priority bị server từ chối vẫn hiện như đã lưu |
-| `RightPane.tsx:123,125` | Đường dẫn tuyệt đối kiểu Windows trong patch của một turn |
 | `scripts/harness-unit-groups.txt` | `app-server/src/config_manager_hcodex_tests.rs` không nhóm nào chạy (đã thêm nhóm; `SC13` giữ cho chuyện này không lặp lại) |
+
+Mười một dòng về app từng nằm trong bảng này đã sửa ngày 25/12/2026, xem mục ngay dưới.
+
+### Sửa các lỗi của app mà test đã chỉ ra (25/12/2026)
+
+Toàn lỗi hành vi, không đổi bố cục hay thêm thành phần giao diện nào.
+
+| Chuyện gì | Giờ thế nào | Ở đâu |
+|---|---|---|
+| Mở một session thất bại vẫn đổi workspace và đóng các file đang mở | Chỉ đổi workspace sau khi `thread/resume` trả về; thất bại thì workspace, file và session đang mở giữ nguyên | `App.tsx` (`openSession`) |
+| Lỗi ở chân sidebar đè lên dòng `pid …` và không bao giờ mất | Lỗi nằm ở state riêng (`notice`), hiện thay dòng `pid` cho tới việc kế tiếp: mở session khác, New session, đổi Chat/Code, đổi workspace | `App.tsx` |
+| Phím tắt đổi pane đòi ⌘, bàn phím Windows không có | Trên Windows phím bổ trợ là Ctrl (`Ctrl+Shift+D/B/F/T`, `Ctrl+J`); trên Mac vẫn chỉ ⌘ để Ctrl+J, Ctrl+D về tay shell. Menu "+" ghi phím theo nền đang chạy | `lib/panes.ts` (`paneForKey`, `paneKeys`), `App.tsx`, `RightPane.tsx` |
+| Gửi thất bại thì mất chữ vừa gõ | Chữ quay lại ô chat ở cả ba đường thất bại (`thread/start`, `thread/fork`, `turn/start`), trừ khi đã gõ thứ khác trong lúc chờ. `sendTurn` giờ trả `false` khi server không nhận turn | `ChatPane.tsx`, `lib/store.ts` |
+| Bản nháp và lỗi gửi lọt sang session khác | Mỗi session một bản nháp và một lỗi gửi, khoá theo `chế độ:thread`; session chưa có thread khoá theo chế độ. Thread do tin đầu tiên tạo ra mang theo phần gõ thêm trong lúc nó được tạo | `ChatPane.tsx` |
+| Yêu cầu duyệt từ thread app chưa được báo thì không hiện ở đâu, turn treo | Hiện trong session đang mở; khi thread đó được báo là của session khác thì thôi hiện ở đây | `lib/store.ts` (`useApprovals`) |
+| `giá_trị_ô` in nghiêng chữ `trị` | Ký tự "thuộc về từ" quanh `_` là mọi chữ cái, chữ số và dấu kết hợp Unicode, không chỉ ASCII | `Markdown.tsx` (regex `INLINE`, cờ `u`) |
+| Skill hỏng và marketplace hỏng biến mất khỏi trang, trang ghi "No skills found" | `errors` của `skills/list` và `marketplaceLoadErrors` của `plugin/list` hiện thành nhóm riêng: đường dẫn và lý do | `Pages.tsx` (`Problems`) |
+| Ctrl+S không ăn khi bật Caps Lock; "Save failed" bị timer của lần lưu trước xoá | So phím không phân biệt hoa thường; mỗi lần lưu huỷ timer cũ. Gợi ý ghi `Ctrl+S` trên Windows | `Editor.tsx` |
+| Xoá trắng ô Priority thì gửi `0`; priority bị proxy từ chối vẫn nằm trong ô | Ô trống không gửi gì và hiện lại số cũ; bị từ chối thì ô về số của proxy | `FuseboxAccounts.tsx` |
+| Patch của turn ghi đường dẫn `C:\…` thì bị nối vào sau workspace | Đường dẫn tuyệt đối kiểu Windows được nhận ra; nằm trong workspace thì viết lại đúng kiểu cây file viết (`C:\work/src/a.ts`) để hai bên so khớp; file ngoài workspace không đánh dấu thư mục nào | `lib/fs.ts` (`isAbsolute`, `resolveIn`, `dirname`), `RightPane.tsx` |
+
+Test: 63 ca mới, cả app 1944 → 2007 (`scripts/harness-unit.sh app`), `tsc` của nguồn và của test đều sạch. Đã thử ngược: rút các bản sửa khỏi `src/` thì 54 ca mới đỏ; 9 ca còn lại là ca giữ hành vi cũ (gõ `0` vẫn lưu `0`, in nghiêng `_nhấn mạnh_` vẫn chạy…). Lần thử ngược đầu cho thấy ba ca Markdown không tái hiện được lỗi (chuỗi mẫu chỉ có dấu ở một phía của cặp `_`); đã đổi chuỗi mẫu rồi mới tính. Thử tay trên app chạy trong trình duyệt (Windows): nháp ở Code không sang Chat và còn nguyên khi quay lại; menu "+" ghi `Ctrl+Shift+D`, `Ctrl+J` và các phím đó đổi pane.
+
+Chưa thử: trong cửa sổ Tauri thật, và các đường thất bại (gửi lỗi, mở session lỗi) trên server thật; chúng chỉ được phủ bằng test với server giả.
 
 ## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
 

@@ -113,8 +113,10 @@ export function parse(source: string): Block[] {
 }
 
 // code span | [text](url) | **bold** | __bold__ | ~~strike~~ | *italic* | _italic_ | bare URL
+// An underscore inside a word is part of the word. "Word" means any letter or digit, not only
+// ASCII ones: `số_một_hai` is one name, as `snake_case_name` is.
 const INLINE =
-  /(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\s](?:[^*]*?[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_]*?[^_\s])?)_(?![\w])|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
+  /(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\s](?:[^*]*?[^*\s])?)\*|(?<![\p{L}\p{N}\p{M}_])_([^_\s](?:[^_]*?[^_\s])?)_(?![\p{L}\p{N}\p{M}_])|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/gu;
 
 function Link({ url, children }: { url: string; children: ReactNode }) {
   return (

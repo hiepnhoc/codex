@@ -394,6 +394,58 @@ describe("Editor: saving", () => {
     expect(files[0].saved).toBe("new");
   });
 
+  it("saves with Caps Lock on, when the key arrives as S", async () => {
+    setup([open(PATH, "new", "old")]);
+    await save({ key: "S", ctrlKey: true });
+    expect(writes).toEqual([{ path: PATH, text: "new" }]);
+    type("newer");
+    await save({ key: "S", metaKey: true });
+    expect(writes).toEqual([
+      { path: PATH, text: "new" },
+      { path: PATH, text: "newer" },
+    ]);
+  });
+
+  it("keeps a failure on screen when the Saved of the save before it runs out", async () => {
+    vi.useFakeTimers();
+    setup([open(PATH, "one", "old")]);
+    await act(async () => {
+      press({ key: "s", ctrlKey: true });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(status()).toBe("Saved");
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    writeFails = "disk full";
+    type("two");
+    await act(async () => {
+      press({ key: "s", ctrlKey: true });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(status()).toBe("Save failed: Error: disk full");
+    // The first save's timer would have fired here.
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(status()).toBe("Save failed: Error: disk full");
+  });
+
+  it("shows the Saved of a second save for its own second and a half", async () => {
+    vi.useFakeTimers();
+    setup([open(PATH, "one", "old")]);
+    await act(async () => {
+      press({ key: "s", ctrlKey: true });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    type("two");
+    await act(async () => {
+      press({ key: "s", ctrlKey: true });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1499));
+    expect(status()).toBe("Saved");
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(status()).toBe("");
+  });
+
   it("stops listening for the shortcut when the file is closed", async () => {
     const view = setup([open(PATH, "new", "old")]);
     view.unmount();

@@ -90,18 +90,39 @@ function Row({ name, badge, tone, children }: { name: string; badge?: string; to
   );
 }
 
+/** What the server could not load, each with where: without it a broken entry is just missing from the list. */
+function Problems({ title, items }: { title: string; items: Array<{ path: string; message: string }> }) {
+  if (!items.length) return null;
+  return (
+    <div className="list-group">
+      <div className="list-title">
+        {title} <span className="muted">({items.length})</span>
+      </div>
+      {items.map((p, i) => (
+        <Row key={`${p.path}#${i}`} name={p.path} badge="not loaded" tone="warn">
+          {p.message}
+        </Row>
+      ))}
+    </div>
+  );
+}
+
 function SkillsPage({ cwd, force }: { cwd: string; force: boolean }) {
-  const { data, error } = useLoad(async () => {
+  const { data: loaded, error } = useLoad(async () => {
     const r = await rpc.request<SkillsListResponse>("skills/list", { cwds: [cwd], forceReload: force });
-    return r.data.flatMap((entry) => entry.skills);
+    return { skills: r.data.flatMap((entry) => entry.skills), problems: r.data.flatMap((entry) => entry.errors ?? []) };
   });
+  const data = loaded?.skills ?? null;
+  const problems = loaded?.problems ?? [];
   const groups: Array<[string, SkillMetadata[]]> = ["repo", "user", "system", "admin"].map((scope) => [
     scope,
     (data ?? []).filter((s) => s.scope === scope).sort((a, b) => a.name.localeCompare(b.name)),
   ]);
   return (
     <>
-      <Status data={data} error={error} empty="No skills found for this workspace." />
+      {/* "No skills found" would be wrong when some were found and could not be read. */}
+      {!(data && !data.length && problems.length > 0) && <Status data={data} error={error} empty="No skills found for this workspace." />}
+      <Problems title="Could not be loaded" items={problems} />
       {groups.map(
         ([scope, skills]) =>
           skills.length > 0 && (
@@ -122,14 +143,20 @@ function SkillsPage({ cwd, force }: { cwd: string; force: boolean }) {
 }
 
 function PluginsPage({ cwd }: { cwd: string }) {
-  const { data, error } = useLoad(async () => {
+  const { data: loaded, error } = useLoad(async () => {
     const r = await rpc.request<PluginListResponse>("plugin/list", { cwds: [cwd] });
-    return r.marketplaces;
+    return {
+      marketplaces: r.marketplaces,
+      problems: (r.marketplaceLoadErrors ?? []).map((e) => ({ path: String(e.marketplacePath), message: e.message })),
+    };
   });
+  const data = loaded?.marketplaces ?? null;
+  const problems = loaded?.problems ?? [];
   const badge = (p: PluginSummary): [string, "ok" | "off"] => (p.installed ? [p.enabled ? "enabled" : "installed, off", p.enabled ? "ok" : "off"] : ["available", "off"]);
   return (
     <>
-      <Status data={data} error={error} empty="No plugin marketplaces configured." />
+      {!(data && !data.length && problems.length > 0) && <Status data={data} error={error} empty="No plugin marketplaces configured." />}
+      <Problems title="Marketplaces that could not be loaded" items={problems} />
       {(data ?? []).map((m) => (
         <div key={m.name} className="list-group">
           <div className="list-title">

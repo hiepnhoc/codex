@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateActio
 import { rpc } from "../lib/rpc";
 import { workspaceDiff, type WorkspaceDiff } from "../lib/git";
 import { diffStats, parseDiff, type DiffStats } from "../lib/diff";
-import { join, watch, unwatch } from "../lib/fs";
-import { PANE_KINDS, paneLabel, setBrowserUrl, type PaneKind, type PaneTab, type Panes } from "../lib/panes";
+import { dirname, resolveIn, watch, unwatch } from "../lib/fs";
+import { PANE_KINDS, paneKeys, paneLabel, setBrowserUrl, type PaneKind, type PaneTab, type Panes } from "../lib/panes";
+import { isWindows } from "../lib/platform";
 import type { SessionKind } from "../lib/store";
 import { useColorScheme } from "../lib/theme";
 import type { FsChangedNotification } from "../protocol/v2/FsChangedNotification";
@@ -90,7 +91,7 @@ function Launcher({ stats, onPick }: { stats: DiffStats | null; onPick: (kind: P
               <span className="minus">−{stats.removed}</span>
             </span>
           )}
-          <kbd>{p.keys}</kbd>
+          <kbd>{paneKeys(p, isWindows)}</kbd>
         </button>
       ))}
     </div>
@@ -120,12 +121,15 @@ export function RightPane(props: Props) {
   const diffText = fromGit ? workspace.text : turnDiff;
   const diffFiles = useMemo(() => (diffText ? parseDiff(diffText) : []), [diffText]);
   const stats = useMemo(() => (diffText ? diffStats(diffFiles) : null), [diffText, diffFiles]);
-  const absolute = (path: string) => (path.startsWith("/") ? path : join(cwd, path));
+  // A turn's patch may name its files by absolute path, and on Windows that is `C:\…`.
+  const absolute = (path: string) => resolveIn(cwd, path);
   const changes = useMemo<TreeChanges>(() => {
-    const byPath = new Map(diffFiles.map((f) => [f.path.startsWith("/") ? f.path : join(cwd, f.path), f.status] as const));
+    const byPath = new Map(diffFiles.map((f) => [resolveIn(cwd, f.path), f.status] as const));
     const dirs = new Set<string>();
     for (const path of byPath.keys()) {
-      for (let dir = path.slice(0, path.lastIndexOf("/")); dir.length >= cwd.length && !dirs.has(dir); dir = dir.slice(0, dir.lastIndexOf("/"))) dirs.add(dir);
+      // Only the workspace's own folders are in the tree.
+      if (!path.startsWith(cwd)) continue;
+      for (let dir = dirname(path); dir.length >= cwd.length && !dirs.has(dir); dir = dirname(dir)) dirs.add(dir);
     }
     return { files: byPath, dirs };
   }, [diffFiles, cwd]);

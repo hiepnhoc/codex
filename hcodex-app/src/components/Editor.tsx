@@ -4,6 +4,7 @@ import "../lib/monaco";
 import { rpc } from "../lib/rpc";
 import { readFile, writeFile, basename, languageFor } from "../lib/fs";
 import type { FsChangedNotification } from "../protocol/v2/FsChangedNotification";
+import { isWindows } from "../lib/platform";
 import { monacoTheme, useColorScheme } from "../lib/theme";
 import { Icon } from "./Icon";
 
@@ -52,22 +53,30 @@ export function Editor({ root, file, setFiles }: Props) {
   const [status, setStatus] = useState("");
   const [copied, setCopied] = useState(false);
 
+  /** Takes "Saved" away after a moment. Stopped by the next save, so it never clears that one's outcome. */
+  const fade = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(fade.current), []);
+
   const save = useCallback(async () => {
     const { path, content, saved } = fileRef.current;
     if (content === saved) return;
+    clearTimeout(fade.current);
     try {
       await writeFile(path, content);
       setFiles((now) => now.map((f) => (f.path === path ? { ...f, saved: content } : f)));
       setStatus("Saved");
-      setTimeout(() => setStatus(""), 1500);
+      clearTimeout(fade.current);
+      fade.current = setTimeout(() => setStatus(""), 1500);
     } catch (e) {
+      clearTimeout(fade.current);
       setStatus(`Save failed: ${e}`);
     }
   }, [setFiles]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === "s") {
+      // Caps Lock makes the key arrive as "S".
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
         save();
       }
@@ -104,7 +113,7 @@ export function Editor({ root, file, setFiles }: Props) {
             ))}
           </bdi>
         </div>
-        <span className="tiny muted">{status || (dirty ? "Unsaved · ⌘S" : "")}</span>
+        <span className="tiny muted">{status || (dirty ? `Unsaved · ${isWindows ? "Ctrl+S" : "⌘S"}` : "")}</span>
         <button className="icon-btn" onClick={copyPath} title="Copy the path" aria-label={`Copy the path of ${basename(file.path)}`}>
           <Icon name={copied ? "check" : "copy"} size={13} />
         </button>

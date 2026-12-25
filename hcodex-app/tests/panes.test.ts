@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneLabel, savePanes, setBrowserUrl, type PaneTab, type Panes } from "../src/lib/panes";
+import { PANE_KINDS, closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, paneKeys, paneLabel, savePanes, setBrowserUrl, type PaneTab, type Panes } from "../src/lib/panes";
 
 const changes: PaneTab = { id: "changes", kind: "changes" };
 const files: PaneTab = { id: "files", kind: "files" };
@@ -281,5 +281,69 @@ describe("savePanes", () => {
       },
     });
     expect(() => savePanes(DEFAULT)).not.toThrow();
+  });
+});
+
+describe("paneForKey", () => {
+  const key = (k: string, held: Partial<Record<"metaKey" | "ctrlKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
+    key: k,
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...held,
+  });
+
+  it("takes ⌘ on a Mac and leaves Ctrl to the shell", () => {
+    expect(paneForKey(key("j", { metaKey: true }), false)?.kind).toBe("terminal");
+    expect(paneForKey(key("D", { metaKey: true, shiftKey: true }), false)?.kind).toBe("changes");
+    expect(paneForKey(key("j", { ctrlKey: true }), false)).toBeUndefined();
+    expect(paneForKey(key("D", { ctrlKey: true, shiftKey: true }), false)).toBeUndefined();
+  });
+
+  it("takes Ctrl on Windows, whose keyboard has no ⌘", () => {
+    expect(paneForKey(key("j", { ctrlKey: true }), true)?.kind).toBe("terminal");
+    expect(paneForKey(key("D", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("changes");
+    expect(paneForKey(key("F", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("files");
+    expect(paneForKey(key("T", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("tasks");
+    expect(paneForKey(key("B", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("browser");
+  });
+
+  it("does not take the ⊞ key on Windows, alone or with Ctrl", () => {
+    expect(paneForKey(key("j", { metaKey: true }), true)).toBeUndefined();
+    expect(paneForKey(key("j", { metaKey: true, ctrlKey: true }), true)).toBeUndefined();
+  });
+
+  it("needs ⇧ where the shortcut has it and its absence where it has not, on both", () => {
+    for (const windows of [false, true]) {
+      const mod = windows ? { ctrlKey: true } : { metaKey: true };
+      expect(paneForKey(key("d", mod), windows)).toBeUndefined();
+      expect(paneForKey(key("J", { ...mod, shiftKey: true }), windows)).toBeUndefined();
+    }
+  });
+
+  it("ignores Alt held with the modifier, a bare key, and a key that is no shortcut", () => {
+    expect(paneForKey(key("j", { ctrlKey: true, altKey: true }), true)).toBeUndefined();
+    expect(paneForKey(key("j", { metaKey: true, altKey: true }), false)).toBeUndefined();
+    expect(paneForKey(key("j"), true)).toBeUndefined();
+    expect(paneForKey(key("k", { ctrlKey: true }), true)).toBeUndefined();
+  });
+});
+
+describe("paneKeys", () => {
+  it("writes a shortcut the way the keyboard at hand does", () => {
+    const of = (kind: string) => PANE_KINDS.find((p) => p.kind === kind)!;
+    expect(paneKeys(of("changes"), false)).toBe("⇧⌘D");
+    expect(paneKeys(of("terminal"), false)).toBe("⌘J");
+    expect(paneKeys(of("changes"), true)).toBe("Ctrl+Shift+D");
+    expect(paneKeys(of("terminal"), true)).toBe("Ctrl+J");
+  });
+
+  it("names a key that paneForKey takes, for every pane", () => {
+    for (const p of PANE_KINDS) {
+      const press = { key: p.shift ? p.key.toUpperCase() : p.key, metaKey: false, ctrlKey: true, altKey: false, shiftKey: p.shift };
+      expect(paneForKey(press, true)).toBe(p);
+      expect(paneKeys(p, true)).toBe(`Ctrl+${p.shift ? "Shift+" : ""}${p.key.toUpperCase()}`);
+    }
   });
 });

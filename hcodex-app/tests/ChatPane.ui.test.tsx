@@ -1044,6 +1044,179 @@ describe("composer: when sending fails", () => {
   });
 });
 
+describe("composer: a message that did not go comes back", () => {
+  it("is back in the composer when the thread could not be started", async () => {
+    server["thread/start"] = () => {
+      throw new Error("app-server is not running");
+    };
+    show();
+    await send("  a long question, typed once  ");
+    expect(composer().value).toBe("a long question, typed once");
+    expect(sendButton()!.disabled).toBe(false);
+  });
+
+  it("is back when the turn could not be started", async () => {
+    openRoot();
+    server["turn/start"] = () => {
+      throw new Error("429 quota exhausted");
+    };
+    showRoot();
+    await send("hello");
+    expect(composer().value).toBe("hello");
+    expect(errorText()).toBe("Error: 429 quota exhausted");
+  });
+
+  it("is back when the conversation could not be moved to the other provider", async () => {
+    openRoot();
+    server["thread/fork"] = () => {
+      throw new Error("provider openrouter is not configured");
+    };
+    showRoot({ choice: OTHER });
+    await send("try the other provider");
+    expect(composer().value).toBe("try the other provider");
+  });
+
+  it("goes through on the next Enter, and then the composer is empty", async () => {
+    const accept = server["thread/start"];
+    server["thread/start"] = () => {
+      throw new Error("app-server is not running");
+    };
+    show();
+    await send("hello");
+    server["thread/start"] = accept;
+    await press({ key: "Enter" });
+    expect(last(requests())).toEqual(turnInput(NEW, "hello"));
+    expect(composer().value).toBe("");
+    expect(errorText()).toBeUndefined();
+  });
+
+  it("does not replace what was typed while the send was failing", async () => {
+    const start = deferred<unknown>();
+    server["thread/start"] = () =>
+      start.promise.then(() => {
+        throw new Error("app-server is not running");
+      });
+    show();
+    type("first");
+    act(() => void fireEvent.keyDown(composer(), { key: "Enter" }));
+    type("second thoughts");
+    await act(async () => {
+      start.resolve(null);
+      await flush();
+    });
+    expect(composer().value).toBe("second thoughts");
+    expect(errorText()).toBe("Error: app-server is not running");
+  });
+
+  it("stays empty after a message that went through", async () => {
+    openRoot();
+    showRoot();
+    await send("hello");
+    expect(composer().value).toBe("");
+  });
+});
+
+describe("composer: each session has its own draft and its own send error", () => {
+  const OTHER_ROOT = "thread-other";
+  let open: (id: string | null) => void;
+  let mode: (kind: SessionKind) => void;
+
+  /** App around the pane, with the sidebar's two moves: open another session, switch Chat/Code. */
+  function Sessions({ first }: { first: string | null }) {
+    const [rootId, setRootId] = useState(first);
+    const [kind, setKind] = useState<SessionKind>("code");
+    open = setRootId;
+    mode = setKind;
+    return (
+      <ChatPane
+        kind={kind}
+        cwd="/work/app"
+        catalog={CATALOG}
+        choice={CHOICE}
+        onChoice={() => {}}
+        rootId={rootId}
+        viewId={null}
+        onRootChange={setRootId}
+        onViewChange={() => {}}
+        onOpenFile={() => {}}
+        rightOpen={false}
+        onToggleRight={() => {}}
+        onShowAgents={() => {}}
+      />
+    );
+  }
+
+  beforeEach(() => {
+    openRoot();
+    threadStarted(thread(OTHER_ROOT));
+  });
+
+  it("does not carry a draft into the session opened next, and has it again on the way back", () => {
+    render(<Sessions first={ROOT} />);
+    type("half a thought about the root session");
+    act(() => open(OTHER_ROOT));
+    expect(composer().value).toBe("");
+    type("for the other one");
+    act(() => open(ROOT));
+    expect(composer().value).toBe("half a thought about the root session");
+    act(() => open(OTHER_ROOT));
+    expect(composer().value).toBe("for the other one");
+  });
+
+  it("keeps the draft of a session not started yet apart from an open one's", () => {
+    render(<Sessions first={null} />);
+    type("a new idea");
+    act(() => open(ROOT));
+    expect(composer().value).toBe("");
+    act(() => open(null));
+    expect(composer().value).toBe("a new idea");
+  });
+
+  it("keeps the new chat's draft apart from the new code session's", () => {
+    render(<Sessions first={null} />);
+    type("refactor the store");
+    act(() => mode("chat"));
+    expect(composer().value).toBe("");
+    type("what is a monad");
+    act(() => mode("code"));
+    expect(composer().value).toBe("refactor the store");
+  });
+
+  it("shows a failure to send only in the session it happened in", async () => {
+    server["turn/start"] = () => ({});
+    server["thread/start"] = () => {
+      throw new Error("app-server is not running");
+    };
+    render(<Sessions first={null} />);
+    await send("hello");
+    expect(errorText()).toBe("Error: app-server is not running");
+    act(() => open(ROOT));
+    expect(errorText()).toBeUndefined();
+    expect(composer().value).toBe("");
+    act(() => open(null));
+    expect(errorText()).toBe("Error: app-server is not running");
+    expect(composer().value).toBe("hello");
+  });
+
+  it("moves into the thread a first message creates, with what was typed while it was being created", async () => {
+    const start = deferred<unknown>();
+    server["thread/start"] = (p) => start.promise.then(() => adopted(thread(NEW, { cwd: String(p.cwd) }), p));
+    render(<Sessions first={null} />);
+    type("first");
+    act(() => void fireEvent.keyDown(composer(), { key: "Enter" }));
+    type("and a follow-up");
+    await act(async () => {
+      start.resolve(null);
+      await flush();
+    });
+    expect(last(requests())).toEqual(turnInput(NEW, "first"));
+    expect(composer().value).toBe("and a follow-up");
+    // The new-session slot is empty again.
+    act(() => open(null));
+    expect(composer().value).toBe("");
+  });
+});
+
 describe("composer: model picker", () => {
   it("passes the model picked in the menu, with its provider, to the app", () => {
     show();
@@ -1974,6 +2147,22 @@ describe("approvals", () => {
   it("does not show the questions of another session", () => {
     threadStarted(thread("thread-other"));
     void askApproval("command", 7, commandApproval({ threadId: "thread-other" }));
+    expect(cards()).toHaveLength(0);
+  });
+
+  it("shows the question of a thread the app was never told about, rather than nowhere", async () => {
+    const answer = askApproval("command", 7, commandApproval({ threadId: "thread-never-announced", command: "git push" }));
+    expect(cards()).toHaveLength(1);
+    expect(one(".approval pre")!.textContent).toBe("git push");
+    await click(within(cards()[0]).getByRole("button", { name: "Allow" }));
+    expect(cards()).toHaveLength(0);
+    await expect(answer).resolves.toEqual({ decision: "accept" });
+  });
+
+  it("stops showing it there once the thread turns out to belong to another session", () => {
+    void askApproval("command", 7, commandApproval({ threadId: "thread-late" }));
+    expect(cards()).toHaveLength(1);
+    threadStarted(thread("thread-late"));
     expect(cards()).toHaveLength(0);
   });
 

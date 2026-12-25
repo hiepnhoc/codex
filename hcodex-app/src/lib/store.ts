@@ -500,7 +500,8 @@ export async function loadHistory(threadId: string): Promise<void> {
   }
 }
 
-export async function sendTurn(threadId: string, text: string, model: string | null): Promise<void> {
+/** Starts a turn. `false` when the server did not take it: the reason is then the thread's error. */
+export async function sendTurn(threadId: string, text: string, model: string | null): Promise<boolean> {
   const params: TurnStartParams = {
     threadId,
     input: [{ type: "text", text, text_elements: [] }],
@@ -510,9 +511,11 @@ export async function sendTurn(threadId: string, text: string, model: string | n
   set({ diffs: { ...state.diffs, [threadId]: null } });
   try {
     await rpc.request("turn/start", params);
+    return true;
   } catch (e) {
     patchThread(threadId, { state: "error", turnStartedAt: null });
     set({ errors: { ...state.errors, [threadId]: String(e) } });
+    return false;
   }
 }
 
@@ -603,12 +606,16 @@ export function useAgentRows(rootId: string | null): AgentRow[] {
   return useMemo(() => agentRows(threads, rootId), [threads, rootId]);
 }
 
-/** Approvals raised by any thread of the tree rooted at `rootId`. */
+/**
+ * Approvals raised by any thread of the tree rooted at `rootId`, and those of a thread the app
+ * has not been told about. Such a request belongs to no session it can name, and the turn that
+ * raised it waits for an answer: it is shown in the open session rather than nowhere.
+ */
 export function useApprovals(rootId: string | null): Approval[] {
   const approvals = useSyncExternalStore(subscribe, () => state.approvals);
   const threads = useThreads();
   return useMemo(
-    () => approvals.filter((a) => rootId != null && rootOf(threads, a.threadId) === rootId),
+    () => approvals.filter((a) => rootId != null && (rootOf(threads, a.threadId) === rootId || !threads[a.threadId])),
     [approvals, threads, rootId],
   );
 }

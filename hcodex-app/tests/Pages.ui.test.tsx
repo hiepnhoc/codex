@@ -391,6 +391,49 @@ const market = (name: string, plugins: PluginSummary[], displayName?: string | n
 });
 const pluginsOf = (...marketplaces: PluginMarketplaceEntry[]): PluginListResponse => ({ marketplaces, marketplaceLoadErrors: [], featuredPluginIds: [] });
 
+describe("Skills page: skills the server could not load", () => {
+  const broken = (path: string, message: string) => ({ path, message });
+  const withErrors = (skills: SkillMetadata[], ...errors: Array<{ path: string; message: string }>): SkillsListResponse => ({
+    data: [{ cwd: "/work/0", skills, errors }],
+  });
+
+  it("lists them with the file and the reason, next to the skills that did load", async () => {
+    routes["skills/list"] = () => withErrors([skill("deploy")], broken("/skills/user/review/SKILL.md", "missing field `description`"));
+    await loaded("skills");
+    expect(body().textContent).toContain("Could not be loaded (1)");
+    expect(body().textContent).toContain("/skills/user/review/SKILL.md");
+    expect(body().textContent).toContain("missing field `description`");
+    expect(rowsOf().map(([name]) => name)).toContain("deploy");
+  });
+
+  it("does not say No skills found when the only skills there are could not be loaded", async () => {
+    routes["skills/list"] = () => withErrors([], broken("/skills/user/review/SKILL.md", "invalid YAML"));
+    await loaded("skills");
+    expect(body().textContent).not.toContain("No skills found");
+    expect(body().textContent).not.toContain("Loading");
+    expect(body().textContent).toContain("invalid YAML");
+  });
+
+  it("collects the failures of every folder asked about", async () => {
+    routes["skills/list"] = (): SkillsListResponse => ({
+      data: [
+        { cwd: "/work/0", skills: [], errors: [broken("/a/SKILL.md", "first")] },
+        { cwd: "/work/1", skills: [], errors: [broken("/b/SKILL.md", "second")] },
+      ],
+    });
+    await loaded("skills");
+    expect(body().textContent).toContain("Could not be loaded (2)");
+    expect(body().textContent).toContain("first");
+    expect(body().textContent).toContain("second");
+  });
+
+  it("shows no such list when everything loaded", async () => {
+    routes["skills/list"] = () => skillsOf([skill("deploy")]);
+    await loaded("skills");
+    expect(body().textContent).not.toContain("Could not be loaded");
+  });
+});
+
 describe("Plugins page", () => {
   it("asks for the plugins of the session's folder", async () => {
     routes["plugin/list"] = () => pluginsOf();
@@ -547,6 +590,42 @@ function server(name: string, over: Partial<McpServerStatus> = {}): McpServerSta
 /** `n` tools; the page only counts them. */
 const tools = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`tool_${i}`, {}])) as McpServerStatus["tools"];
 const serversOf = (data: McpServerStatus[], nextCursor: string | null = null): ListMcpServerStatusResponse => ({ data, nextCursor });
+
+describe("Plugins page: marketplaces the server could not load", () => {
+  const failed = (marketplacePath: string, message: string) => ({ marketplacePath, message });
+
+  it("lists them with the path and the reason, next to the marketplaces that did load", async () => {
+    routes["plugin/list"] = (): PluginListResponse => ({
+      ...pluginsOf(market("team", [])),
+      marketplaceLoadErrors: [failed("/home/me/.hcodex/marketplaces/broken", "marketplace.json: expected value at line 3")],
+    });
+    await loaded("plugins");
+    expect(body().textContent).toContain("Marketplaces that could not be loaded (1)");
+    expect(body().textContent).toContain("/home/me/.hcodex/marketplaces/broken");
+    expect(body().textContent).toContain("marketplace.json: expected value at line 3");
+    expect(body().textContent).toContain("team");
+  });
+
+  it("does not say No plugin marketplaces configured when one is configured and broken", async () => {
+    routes["plugin/list"] = (): PluginListResponse => ({ ...pluginsOf(), marketplaceLoadErrors: [failed("C:\\Users\\Some User\\mk", "not a git repository")] });
+    await loaded("plugins");
+    expect(body().textContent).not.toContain("No plugin marketplaces configured");
+    expect(body().textContent).toContain("not a git repository");
+    expect(body().textContent).toContain("C:\\Users\\Some User\\mk");
+  });
+
+  it("shows no such list when every marketplace loaded", async () => {
+    routes["plugin/list"] = () => pluginsOf(market("team", []));
+    await loaded("plugins");
+    expect(body().textContent).not.toContain("could not be loaded");
+  });
+
+  it("copes with a server that sends no list of failures at all", async () => {
+    routes["plugin/list"] = () => ({ marketplaces: [], featuredPluginIds: [] });
+    await loaded("plugins");
+    expect(body().textContent).toBe("No plugin marketplaces configured.");
+  });
+});
 
 describe("MCP servers page", () => {
   it("asks for the first hundred servers, from the start", async () => {

@@ -23,6 +23,25 @@ export const PANE_KINDS: Array<{ kind: PaneKind; label: string; icon: IconName; 
   { kind: "terminal", label: "Terminal", icon: "terminal", key: "j", shift: false, keys: "⌘J" },
 ];
 
+type PaneKindInfo = (typeof PANE_KINDS)[number];
+type KeyPress = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
+
+/**
+ * The pane a key press asks for, if any. On a Mac the modifier is ⌘ alone, which leaves Ctrl+J
+ * and Ctrl+D to the shell. A Windows keyboard has no ⌘ (its ⊞ key belongs to the system), so
+ * there the modifier is Ctrl alone.
+ */
+export function paneForKey(e: KeyPress, windows: boolean): PaneKindInfo | undefined {
+  const held = windows ? e.ctrlKey && !e.metaKey : e.metaKey && !e.ctrlKey;
+  if (!held || e.altKey) return undefined;
+  return PANE_KINDS.find((p) => p.key === e.key.toLowerCase() && p.shift === e.shiftKey);
+}
+
+/** The shortcut of a pane as its keyboard writes it: `⇧⌘D`, or `Ctrl+Shift+D` on Windows. */
+export function paneKeys(p: PaneKindInfo, windows: boolean): string {
+  return windows ? `Ctrl+${p.shift ? "Shift+" : ""}${p.key.toUpperCase()}` : p.keys;
+}
+
 const DEFAULT: Panes = {
   tabs: [
     { id: "changes", kind: "changes" },

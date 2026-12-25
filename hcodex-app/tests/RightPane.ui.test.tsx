@@ -627,6 +627,23 @@ describe("RightPane: Changes", () => {
     expect(seen.diff?.diff).toBe(GIT_DIFF);
   });
 
+  it("opens a file of the diff by its full path, whether the diff names it from the workspace or in full", async () => {
+    const { onOpenFile } = setup(panesOf("changes", CHANGES));
+    await settle();
+    seen.diff!.onOpen("src/a.ts");
+    seen.diff!.onOpen("/work/app/src/b.ts");
+    expect(onOpenFile.mock.calls.map(([path]) => path)).toEqual(["/work/app/src/a.ts", "/work/app/src/b.ts"]);
+  });
+
+  it("opens a file a Windows diff names in full as that file, not as a name below the workspace", async () => {
+    const { onOpenFile } = setup(panesOf("changes", CHANGES), { cwd: "C:\\work\\app" });
+    await settle();
+    seen.diff!.onOpen("C:\\work\\app\\src\\a.ts");
+    seen.diff!.onOpen("src/b.ts");
+    seen.diff!.onOpen("D:\\other\\c.ts");
+    expect(onOpenFile.mock.calls.map(([path]) => path)).toEqual(["C:\\work\\app/src/a.ts", "C:\\work\\app/src/b.ts", "D:\\other\\c.ts"]);
+  });
+
   it("says so when the workspace has no uncommitted changes", async () => {
     workspace = async () => exec("");
     setup(panesOf("changes", CHANGES), { turnDiff: TURN_DIFF });
@@ -766,6 +783,26 @@ describe("RightPane: Files", () => {
     await settle();
     expect([...seen.fileTree!.changes.files.keys()]).toEqual(["/work/app/src/inside.ts", "/etc/hosts"]);
     expect([...seen.fileTree!.changes.dirs].sort()).toEqual(["/work/app", "/work/app/src"]);
+  });
+
+  it("reads a Windows full path of the patch as the file it names, written the way the tree writes it", async () => {
+    workspace = async () => NOT_A_REPOSITORY;
+    const patch = (path: string) => [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1 +1 @@", "-a", "+b", ""].join("\n");
+    setup(panesOf("files", FILES), {
+      cwd: "C:\\work\\app",
+      turnDiff: patch("C:\\work\\app\\src\\inside.ts") + patch("C:/work/app/top.ts") + patch("D:\\somewhere\\else\\outside.ts"),
+    });
+    await settle();
+    expect([...seen.fileTree!.changes.files.keys()]).toEqual(["C:\\work\\app/src/inside.ts", "C:\\work\\app/top.ts", "D:\\somewhere\\else\\outside.ts"]);
+    expect([...seen.fileTree!.changes.dirs].sort()).toEqual(["C:\\work\\app", "C:\\work\\app/src"]);
+  });
+
+  it("marks no folder for a changed file outside the workspace, however long its path", async () => {
+    workspace = async () => NOT_A_REPOSITORY;
+    const patch = (path: string) => [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, "@@ -1 +1 @@", "-a", "+b", ""].join("\n");
+    setup(panesOf("files", FILES), { turnDiff: patch("/somewhere/else/entirely/deep/outside.ts") });
+    await settle();
+    expect(seen.fileTree!.changes.dirs.size).toBe(0);
   });
 
   it("tells the tree of no changes in a clean workspace", async () => {
