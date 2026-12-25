@@ -590,7 +590,7 @@ không tới — qua Fusebox nó rớt cách bước), minimax-m2.5 trả messag
 
 | Việc | Ở đâu |
 |---|---|
-| Sau ít nhất một tool call trong turn, nếu response không có tool call và text cuối là rỗng / `(empty)` / dòng cuối **báo một hành động** (kết thúc bằng `:` hay `...`, hoặc mở đầu "let me / I'll / I need to…" không có mệnh đề sau) thì hcodex gửi thêm một request với message user `[hcodex] Your last reply ended with "…" and no action followed. Continue: …`. Tối đa 5 lần/turn, chỉ với provider không phải OpenAI, cờ `[features] hcodex_unfinished_turn_nudge = false` để tắt | `core/src/session/turn.rs`: `hcodex_unfinished_turn_nudge`, `hcodex_line_announces_an_action`, `hcodex_nudge_entry`; cờ trong `features/src/lib.rs` |
+| Sau ít nhất một tool call trong turn, nếu response không có tool call và text cuối là rỗng / `(empty)` / dòng cuối **báo một hành động** (kết thúc bằng `:` hay `...`, hoặc mở đầu "let me / I'll / I need to…" không có mệnh đề sau) thì hcodex gửi thêm một request với message user `[hcodex] Your last reply ended with "…" and no action followed. Continue: …`. Tối đa 5 lần **liên tiếp** (không có tool call nào ở giữa) và 30 lần cho cả turn, chỉ với provider không phải OpenAI, cờ `[features] hcodex_unfinished_turn_nudge = false` để tắt | `core/src/session/turn.rs`: `hcodex_unfinished_turn_nudge`, `hcodex_line_announces_an_action`, `hcodex_nudge_entry`; ngân sách trong `core/src/session/hcodex_nudge_budget.rs`; cờ trong `features/src/lib.rs` |
 | Nudge nằm **trong vòng lặp turn** và được ghép vào đầu request kế, không qua hàng đợi pending input của session: sau một final answer turn không nhận input xếp hàng nữa (dồn sang turn sau) — đúng lúc nudge cần chạy | `run_turn`: `hcodex_pending_nudge` |
 | `</think>` gateway để lọt cuối text của DeepSeek bị bỏ, chữ giữ nguyên | `strip_leaked_reasoning_tags` |
 
@@ -602,6 +602,43 @@ sau ("I'll be honest: …"), và turn không dùng tool (một reply "Options:" 
 được nhắc 1–2 lần mỗi task; với cap 2 nó vẫn rớt vì cứ hai bước lại rớt một; cap 5 ở
 `REPORT-2026-12-06.md` phần cuối. Nudge mỗi lần tốn một request; nó là mạng lưới đỡ, không thay
 được một provider dịch tool call đúng.
+
+### Ngân sách nudge: đếm lần liên tiếp, không đếm cả turn (25/12/2026)
+
+Bản đầu cho 5 nudge **cho cả turn** (`HCODEX_MAX_NUDGES`) và không bao giờ trả lại. Một model cứ
+hai bước rớt một bước thì ở task dài hết 5 lần dù lần nhắc nào cũng có tác dụng: sau nudge thứ
+năm, câu báo việc kế tiếp là hết turn. Con số 5 vốn để chặn một model **không chịu đi tiếp**, không
+phải để giới hạn độ dài task.
+
+Giờ ngân sách là `HcodexNudgeBudget` (`core/src/session/hcodex_nudge_budget.rs`):
+
+| Hàm | Khi nào | Làm gì |
+|---|---|---|
+| `went_on()` | response có tool call | đưa bộ đếm "liên tiếp" về 0 |
+| `has_room()` | trước khi nhắc | còn chỗ khi liên tiếp < 5 **và** cả turn < 30 |
+| `spend()` | khi nhắc | tăng cả hai bộ đếm |
+
+Trần 30 cho cả turn giữ một model xen kẽ "một tool call, một câu báo việc" mãi mãi không biến một
+turn thành vô hạn. `run_turn` chỉ còn ba lời gọi vào struct này.
+
+Test: `hcodex_nudge_budget_tests.rs` (4 test, nằm trong nhóm `hcodex_nudge` của
+`scripts/harness-unit-groups.txt`), suite `RQ25` (7 lần [tool call, câu báo việc] rồi câu trả lời
+thật: 15 request, 7 nudge; bản cũ dừng ở nudge thứ 5) và `RQ26` (5 câu báo việc liền nhau không có
+tool call: 7 request, 5 nudge, rồi thôi). Cả hai, cùng `RQ15`–`RQ24`, qua trên binary release build
+từ cây này ngày 26/12/2026.
+
+Bản vá do một phiên Claude khác viết trong worktree riêng và được áp nguyên văn; con số bench trong
+doc comment của file (deepseek-3.2, 14 attempt) là của phiên đó, ở đây chưa chạy lại.
+
+**Hai kiểu rớt nudge chưa bắt**, thấy khi chạy app thật ngày 25/12 (Main là deepseek-3.2 qua hibox,
+binary 24/12, đọc lại từ file rollout):
+
+| Reply cuối của model | Vì sao không được nhắc |
+|---|---|
+| `The sub-agent is still running. Since 40 seconds have likely already passed, let me check if it's completed its task by sending it a follow-up message.` | Câu báo việc nằm **giữa dòng**. `hcodex_line_announces_an_action` chỉ nhận dòng **mở đầu** bằng "let me / I'll…", và loại dòng có `. ` ở giữa |
+| `I'll spawn a third sub-agent as requested.` (reply đầu tiên của turn, hai turn liền) | Turn đó chưa có tool call nào, mà nudge chỉ xét **sau ít nhất một tool call** (để một câu chat "I'll keep that in mind." không bị nhắc) |
+
+Chưa sửa: cả hai đều là nới điều kiện, dễ nhắc nhầm một câu trả lời thật, nên cần bench trước.
 
 ## Thử nghiệm: dòng meter sau mỗi bước tool (08/12/2026, tắt mặc định)
 
@@ -745,9 +782,9 @@ hai chuỗi mong đợi trong `tests/suite/tool.rs` (test đó ghim nguyên văn
 dịch trên Windows nên `hcodex_locate_hcodex_tests.rs` kiểm lại cùng hai patch ở mọi nền).
 Nhóm test: `-p codex-apply-patch` trong `scripts/harness-unit-groups.txt`.
 
-Chưa sửa: patch của deepseek áp được nhưng thụt lề lệch một khoảng trắng (`IndentationError`),
-và bộ đếm nudge 5 lần cho cả lượt không reset sau tool call thành công (`HCODEX_MAX_NUDGES`
-trong `core/src/session/turn.rs`).
+Chưa sửa: patch của deepseek áp được nhưng thụt lề lệch một khoảng trắng (`IndentationError`).
+Bộ đếm nudge 5 lần cho cả lượt không reset sau tool call thành công đã sửa ngày 25/12/2026, xem
+"Ngân sách nudge" ở trên.
 
 ### Đo lại sau khi sửa, và tiêu đề `@@` chỉ là đầu dòng (24/12/2026)
 

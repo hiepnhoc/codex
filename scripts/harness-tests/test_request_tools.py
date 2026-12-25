@@ -156,6 +156,31 @@ class RequestTools(HarnessTest):
         self.assertTrue(any("[hcodex]" in t and "empty" in t for t in user_texts(turns[2])), user_texts(turns[2]))
         self.assertEqual(result.last_message.strip(), "42", result.output[-600:])
 
+    def test_RQ25_a_reminder_that_worked_does_not_count_against_the_next_stall(self):
+        """Seven stalls, each followed by a real tool call once reminded: all seven get their reminder, and the turn ends on the answer."""
+        replies = []
+        for n in range(1, 8):
+            replies += [call("exec_command", {"cmd": f"echo {n}"}, f"c-{n}"), say(f"Now let me check file {n}:")]
+        replies.append(say("all seven files are fine"))
+        provider, sandbox = self.single(replies=replies)
+        result = sandbox.exec("check the files", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 15, f"{len(turns)} requests\n{result.output[-800:]}")
+        nudges = [t for t in user_texts(turns[-1]) if "[hcodex]" in t]
+        self.assertEqual(len(nudges), 7, nudges)
+        self.assertEqual(result.last_message.strip(), "all seven files are fine", result.output[-600:])
+
+    def test_RQ26_five_reminders_in_a_row_with_no_tool_call_between_them_is_the_limit(self):
+        """A model that only ever announces is reminded five times; its sixth announcement ends the turn."""
+        tool = call("exec_command", {"cmd": "echo hi"}, "c-1")
+        provider, sandbox = self.single(replies=[tool] + [say(f"Now let me look at part {n}:") for n in range(1, 10)])
+        result = sandbox.exec("look at it", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 7, f"{len(turns)} requests\n{result.output[-800:]}")
+        nudges = [t for t in user_texts(turns[-1]) if "[hcodex]" in t]
+        self.assertEqual(len(nudges), 5, nudges)
+        self.assertEqual(result.last_message.strip(), "Now let me look at part 6:", result.output[-600:])
+
     def test_RQ17_a_plain_answer_or_a_turn_without_tools_is_not_nudged(self):
         """No nudge for a finished answer after tools, nor for a tool-less reply that happens to end in `:`."""
         tool = call("exec_command", {"cmd": "echo hi"}, "c-1")

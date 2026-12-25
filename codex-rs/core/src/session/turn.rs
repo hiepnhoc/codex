@@ -500,7 +500,7 @@ pub(crate) async fn run_turn(
         world_state = updated;
     }
     // hcodex: see `hcodex_turn_looks_unfinished`.
-    let mut hcodex_nudges: u8 = 0;
+    let mut hcodex_nudges = hcodex_nudge_budget::HcodexNudgeBudget::default();
     let mut hcodex_saw_tool_calls = false;
     let mut hcodex_pending_nudge: Vec<crate::session::InputQueueEntry> = Vec::new();
     // hcodex: see `hcodex_meter.rs`.
@@ -899,10 +899,11 @@ pub(crate) async fn run_turn(
                 };
                 if model_needs_follow_up {
                     hcodex_saw_tool_calls = true;
+                    hcodex_nudges.went_on();
                 } else if hcodex_saw_tool_calls
                     && !worker_self_stop
                     && !mailbox_preempted
-                    && hcodex_nudges < HCODEX_MAX_NUDGES
+                    && hcodex_nudges.has_room()
                     && turn_context
                         .config
                         .features
@@ -911,7 +912,7 @@ pub(crate) async fn run_turn(
                     && let Some(nudge) =
                         hcodex_unfinished_turn_nudge(hcodex_final_answer.as_deref())
                 {
-                    hcodex_nudges += 1;
+                    hcodex_nudges.spend();
                     hcodex_pending_nudge.push(hcodex_nudge_entry(&turn_context, nudge));
                 }
                 if model_needs_follow_up {
@@ -2950,13 +2951,6 @@ pub(super) fn strip_leaked_reasoning_tags(text: &str) -> Option<String> {
     removed.then(|| pieces.join("`").trim_end().to_string())
 }
 
-/// hcodex: how many times one turn may be asked to continue.
-/// deepseek-3.2 through Fusebox drops roughly every other step (the message arrives, the
-/// tool call behind it does not), so a ten-step task needs more than two reminders. Each
-/// nudge costs one request; the announcement rule keeps them to turns the model itself
-/// said were unfinished.
-const HCODEX_MAX_NUDGES: u8 = 5;
-
 /// hcodex: a model that used tools and then ended its response with no tool call and no
 /// answer. Seen in the per-model bench: deepseek-3.2 stops at "Now let me check the client.py
 /// file:" (3 of 4 failed runs), minimax-m2.5 ends with an empty message (3 runs). Both are the
@@ -4567,6 +4561,9 @@ mod tests;
 #[cfg(test)]
 #[path = "hcodex_nudge_tests.rs"]
 mod hcodex_nudge_tests;
+
+#[path = "hcodex_nudge_budget.rs"]
+mod hcodex_nudge_budget;
 
 #[path = "hcodex_meter.rs"]
 mod hcodex_meter;
