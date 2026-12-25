@@ -3,7 +3,7 @@ import { useState, type Dispatch, type SetStateAction } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({
-  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onAnyNotification: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
+  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
 }));
 // An icon is told apart by its name here, not by its path data.
 vi.mock("../src/components/Icon", () => ({
@@ -14,20 +14,20 @@ vi.mock("../src/components/Icon", () => ({
 // What goes inside the pane has tests of its own. Each stand-in shows the props it was given
 // and keeps the last ones, so a test can call the callbacks the pane handed down.
 type Seen = {
-  agentTree: { rootId: string | null; viewId: string | null; onSelect: (id: string) => void } | null;
+  agents: { rootId: string | null; agentId: string | null; onSelect: (id: string) => void; onOpenFile: (path: string) => void } | null;
   tasks: { rootId: string | null; onSelectAgent: (id: string) => void } | null;
   diff: { diff: string; onOpen: (path: string) => void } | null;
-  fileTree: { root: string; selected: string | null; onOpen: (path: string) => void; version: number; changes: { files: Map<string, string>; dirs: Set<string> } } | null;
+  fileTree: { root: string; onOpen: (path: string) => void; version: number; changes: { files: Map<string, string>; dirs: Set<string> } } | null;
   editor: { root: string; file: { path: string; content: string; saved: string }; setFiles: unknown } | null;
   reload: unknown[] | null;
   terminalMounts: number;
 };
-const seen = vi.hoisted(() => ({ agentTree: null, tasks: null, diff: null, fileTree: null, editor: null, reload: null, terminalMounts: 0 }) as Seen);
+const seen = vi.hoisted(() => ({ agents: null, tasks: null, diff: null, fileTree: null, editor: null, reload: null, terminalMounts: 0 }) as Seen);
 
-vi.mock("../src/components/AgentTree", () => ({
-  AgentTree: (props: NonNullable<Seen["agentTree"]>) => {
-    seen.agentTree = props;
-    return <div data-testid="agent-tree" />;
+vi.mock("../src/components/AgentsPane", () => ({
+  AgentsPane: (props: NonNullable<Seen["agents"]>) => {
+    seen.agents = props;
+    return <div data-testid="agents" />;
   },
 }));
 vi.mock("../src/components/TasksPane", () => ({
@@ -155,9 +155,9 @@ type Options = {
   refreshKey: number;
   files: OpenFile[];
   rootId: string | null;
-  viewId: string | null;
+  agentId: string | null;
 };
-const DEFAULTS: Options = { kind: "code", cwd: CWD, turnDiff: null, refreshKey: 0, files: [], rootId: "thread-root", viewId: "thread-root" };
+const DEFAULTS: Options = { kind: "code", cwd: CWD, turnDiff: null, refreshKey: 0, files: [], rootId: "thread-root", agentId: null };
 
 /** The tabs as the app would hold them, and the way to change them from outside the pane. */
 let panes: Panes;
@@ -205,7 +205,7 @@ const hidden = (el: HTMLElement) => el.parentElement!.classList.contains("hidden
 beforeEach(() => {
   vi.useFakeTimers();
   scheme.set(false);
-  Object.assign(seen, { agentTree: null, tasks: null, diff: null, fileTree: null, editor: null, reload: null, terminalMounts: 0 });
+  Object.assign(seen, { agents: null, tasks: null, diff: null, fileTree: null, editor: null, reload: null, terminalMounts: 0 });
   // jsdom has no layout, so it leaves this one out.
   scrollIntoView = vi.fn();
   Element.prototype.scrollIntoView = scrollIntoView as unknown as Element["scrollIntoView"];
@@ -449,6 +449,7 @@ describe("RightPane: the + menu", () => {
       ["Browser", "⇧⌘B"],
       ["Files", "⇧⌘F"],
       ["Tasks", "⇧⌘T"],
+      ["Agents", "⇧⌘A"],
       ["Terminal", "⌘J"],
     ]);
   });
@@ -569,7 +570,7 @@ describe("RightPane: no tab in front", () => {
     setup(panesOf(null));
     await settle();
     expect(tabs()).toHaveLength(0);
-    expect(within(emptyPane()!).getAllByRole("menuitem").map((i) => i.querySelector(".launch-label")!.textContent)).toEqual(["Changes", "Browser", "Files", "Tasks", "Terminal"]);
+    expect(within(emptyPane()!).getAllByRole("menuitem").map((i) => i.querySelector(".launch-label")!.textContent)).toEqual(["Changes", "Browser", "Files", "Tasks", "Agents", "Terminal"]);
   });
 
   it("asks to open the pane that is picked there", async () => {
@@ -610,8 +611,8 @@ describe("RightPane: Changes", () => {
     expect(diffs).toHaveLength(1);
     const command = diffs[0].command as string[];
     expect(command).toEqual(shCommand(command[2]));
-    expect(command[2]).toContain("git diff HEAD --no-color --relative");
-    expect(diffs[0]).toEqual({ command, cwd: CWD, timeoutMs: 15000, outputBytesCap: 2_000_000, env: { GIT_OPTIONAL_LOCKS: "0" } });
+    expect(command[2]).toContain("git -c core.quotepath=off diff HEAD --no-color --relative");
+    expect(diffs[0]).toEqual({ command, cwd: CWD, timeoutMs: 15000, outputBytesCap: 2_000_000, env: { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" } });
   });
 
   it("shows the diff git gave", async () => {
@@ -676,6 +677,33 @@ describe("RightPane: Changes", () => {
     expect(seen.diff?.diff).toBe(TURN_DIFF);
   });
 
+  it("says that git could not be read, and why, where there is no patch to show", async () => {
+    workspace = async () => {
+      throw new Error("spawn failed");
+    };
+    setup(panesOf("changes", CHANGES));
+    await settle();
+    expect(screen.queryByTestId("diff")).toBeNull();
+    const empty = body().querySelector(".empty")!;
+    expect(empty.textContent).toContain("Could not read this workspace's changes.");
+    // On Windows the bash git runs through follows the reason.
+    expect(empty.querySelector(".git-failure")?.textContent).toMatch(/^spawn failed( \(git runs through .+\))?$/);
+  });
+
+  it("says what git itself answered when it refuses the repository", async () => {
+    workspace = async () => exec("", 3, "fatal: detected dubious ownership in repository at '/work/app'\n");
+    setup(panesOf("changes", CHANGES));
+    await settle();
+    expect(body().querySelector(".git-failure")?.textContent).toContain("fatal: detected dubious ownership in repository at '/work/app'");
+  });
+
+  it("gives no reason where the folder simply is not a repository", async () => {
+    workspace = async () => NOT_A_REPOSITORY;
+    setup(panesOf("changes", CHANGES));
+    await settle();
+    expect(body().querySelector(".git-failure")).toBeNull();
+  });
+
   it("opens a file of the diff by its path below the workspace", async () => {
     const { onOpenFile } = setup(panesOf("changes", CHANGES));
     await settle();
@@ -734,7 +762,7 @@ describe("RightPane: Files", () => {
     setup(panesOf("files", FILES));
     await settle();
     expect(screen.queryByTestId("file-tree")).not.toBeNull();
-    expect(seen.fileTree).toMatchObject({ root: CWD, selected: null, version: 0 });
+    expect(seen.fileTree).toMatchObject({ root: CWD, version: 0 });
   });
 
   it("opens the file the tree asks for", async () => {
@@ -1139,12 +1167,12 @@ describe("RightPane: watching the workspace", () => {
 });
 
 describe("RightPane: chat session", () => {
-  it("hides the workspace part and leaves room below the agents", async () => {
+  it("hides the workspace part and gives the whole side to the agents", async () => {
     setup(panesOf("files", CHANGES, FILES), { kind: "chat" });
     await settle();
     expect(document.querySelector(".right > .hidden")).not.toBeNull();
     expect(document.querySelector(".right > .right-code")).toBeNull();
-    expect(document.querySelector(".right > .grow")).not.toBeNull();
+    expect(document.querySelector(".right > .right-body > [data-testid=agents]")).not.toBeNull();
   });
 
   it("shows none of the workspace panes, whichever tab was in front", async () => {
@@ -1177,7 +1205,7 @@ describe("RightPane: chat session", () => {
     expect(calls("fs/watch")).toEqual([{ watchId: "ide-root", path: CWD }]);
     expect(calls("command/exec")).toHaveLength(1);
     expect(document.querySelector(".right > .right-code")).not.toBeNull();
-    expect(document.querySelector(".right > .grow")).toBeNull();
+    expect(screen.queryByTestId("agents")).toBeNull();
     expect(screen.queryByTestId("file-tree")).not.toBeNull();
     show({ kind: "chat" });
     await settle();
@@ -1187,24 +1215,48 @@ describe("RightPane: chat session", () => {
 });
 
 describe("RightPane: agents", () => {
-  it.each(["code", "chat"] as const)("lists the session's agents in a %s session", async (kind) => {
-    setup(panesOf("files", FILES), { kind, rootId: "thread-root", viewId: "thread-sub-2" });
+  const AGENTS: PaneTab = { id: "agents", kind: "agents" };
+
+  it("shows the agents of the session in their tab, with the one that was picked", async () => {
+    setup(panesOf("agents", FILES, AGENTS), { rootId: "thread-root", agentId: "thread-sub-2" });
     await settle();
-    expect(screen.queryByTestId("agent-tree")).not.toBeNull();
-    expect(seen.agentTree).toMatchObject({ rootId: "thread-root", viewId: "thread-sub-2" });
+    expect(body().querySelector("[data-testid=agents]")).not.toBeNull();
+    expect(seen.agents).toMatchObject({ rootId: "thread-root", agentId: "thread-sub-2" });
+  });
+
+  it("keeps them out of the way while another tab is in front", async () => {
+    setup(panesOf("files", FILES, AGENTS));
+    await settle();
+    expect(screen.queryByTestId("agents")).toBeNull();
+    fireEvent.click(tab("Agents"));
+    expect(screen.queryByTestId("agents")).not.toBeNull();
+  });
+
+  it("shows them beside a chat, which has no tabs, whatever the tabs of the workspace are", async () => {
+    setup(panesOf("files", FILES), { kind: "chat", rootId: "thread-root", agentId: "thread-sub-2" });
+    await settle();
+    expect(screen.queryByTestId("agents")).not.toBeNull();
+    expect(seen.agents).toMatchObject({ rootId: "thread-root", agentId: "thread-sub-2" });
   });
 
   it("passes on that there is no session yet", async () => {
-    setup(panesOf("files", FILES), { rootId: null, viewId: null });
+    setup(panesOf("agents", AGENTS), { rootId: null });
     await settle();
-    expect(seen.agentTree).toMatchObject({ rootId: null, viewId: null });
+    expect(seen.agents).toMatchObject({ rootId: null, agentId: null });
   });
 
   it("moves to the agent that is picked", async () => {
-    const { onSelectAgent } = setup(panesOf("files", FILES));
+    const { onSelectAgent } = setup(panesOf("agents", AGENTS));
     await settle();
-    seen.agentTree!.onSelect("thread-sub-2");
+    seen.agents!.onSelect("thread-sub-2");
     expect(onSelectAgent).toHaveBeenCalledTimes(1);
     expect(onSelectAgent).toHaveBeenCalledWith("thread-sub-2");
+  });
+
+  it("opens a file named in an agent's transcript", async () => {
+    const { onOpenFile } = setup(panesOf("agents", AGENTS));
+    await settle();
+    seen.agents!.onOpenFile("/work/app/src/a.ts");
+    expect(onOpenFile).toHaveBeenCalledWith("/work/app/src/a.ts");
   });
 });

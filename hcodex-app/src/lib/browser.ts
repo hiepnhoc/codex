@@ -1,4 +1,5 @@
 /** Helpers of the pane's Browser tab. */
+import { nullDevice } from "./platform";
 import { rpc } from "./rpc";
 import type { CommandExecResponse } from "../protocol/v2/CommandExecResponse";
 
@@ -60,7 +61,7 @@ export function headersRefuseEmbedding(output: string): boolean {
 export async function embeddingRefused(url: string): Promise<boolean> {
   try {
     const r = await rpc.request<CommandExecResponse>("command/exec", {
-      command: ["curl", "-sIL", "-m", "6", "--proto", "=http,https", "--proto-redir", "=http,https", "-o", "/dev/null", "-D", "-", "--", url],
+      command: ["curl", "-sIL", "-m", "6", "--proto", "=http,https", "--proto-redir", "=http,https", "-o", nullDevice(), "-D", "-", "--", url],
       timeoutMs: 9000,
       outputBytesCap: 200_000,
       // The default sandbox of `command/exec` has no network.

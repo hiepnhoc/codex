@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { rpc } from "../lib/rpc";
-import { basename } from "../lib/fs";
+import { basename, pathKey, samePath } from "../lib/fs";
 import { useThreads, type SessionKind } from "../lib/store";
 import { Icon } from "./Icon";
 import type { Thread } from "../protocol/v2/Thread";
@@ -95,16 +95,19 @@ export function Sessions({ kind, cwd, chatDir, activeRootId, refreshKey, onOpen,
   }, [load, refreshKey, search]);
 
   const groups = useMemo(() => {
-    const by = new Map<string, Thread[]>();
-    if (kind === "code" && cwd) by.set(cwd, []);
+    // A folder is one group however it is spelled: the server writes `C:\work`, a person may
+    // have typed `c:/work/`. The group shows the first spelling seen, the open workspace's first.
+    const by = new Map<string, [shown: string, list: Thread[]]>();
+    if (kind === "code" && cwd) by.set(pathKey(cwd), [cwd, []]);
     for (const t of threads) {
-      if (kind === "code" && t.cwd === chatDir) continue;
-      const key = kind === "chat" ? dayBucket(t.updatedAt) : t.cwd;
-      const list = by.get(key) ?? [];
-      list.push(t);
-      by.set(key, list);
+      if (kind === "code" && samePath(t.cwd, chatDir)) continue;
+      const shown = kind === "chat" ? dayBucket(t.updatedAt) : t.cwd;
+      const key = kind === "chat" ? shown : pathKey(shown);
+      const group = by.get(key) ?? [shown, []];
+      group[1].push(t);
+      by.set(key, group);
     }
-    return Array.from(by.entries());
+    return Array.from(by.values());
   }, [threads, kind, cwd, chatDir]);
 
   const addWorkspace = () => {
@@ -184,7 +187,7 @@ export function Sessions({ kind, cwd, chatDir, activeRootId, refreshKey, onOpen,
             </div>
           ) : (
             <div key={key} className="session-group">
-              <div className={`workspace-row ${key === cwd ? "current" : ""}`} title={key} onClick={() => onWorkspace(key)}>
+              <div className={`workspace-row ${samePath(key, cwd) ? "current" : ""}`} title={key} onClick={() => onWorkspace(key)}>
                 <span
                   className={`caret ${collapsed[key] ? "" : "open"}`}
                   onClick={(e) => {

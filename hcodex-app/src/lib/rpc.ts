@@ -25,16 +25,15 @@ export class CodexRpc {
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private notifHandlers = new Map<string, Set<NotificationHandler>>();
-  private anyHandlers = new Set<NotificationHandler>();
   private serverReqHandlers = new Map<string, ServerRequestHandler>();
   private logHandlers = new Set<(line: string) => void>();
   private exitHandlers = new Set<() => void>();
   private starting: Promise<ServerInfo> | null = null;
 
   /** Spawn app-server once; concurrent/repeated calls (React StrictMode) share the same start. */
-  start(opts?: { codexBin?: string; codexHome?: string }) {
+  start() {
     if (!this.starting) {
-      this.starting = this.doStart(opts).catch((e) => {
+      this.starting = this.doStart().catch((e) => {
         this.starting = null;
         throw e;
       });
@@ -42,15 +41,12 @@ export class CodexRpc {
     return this.starting;
   }
 
-  private doStart(opts?: { codexBin?: string; codexHome?: string }) {
-    return transport.start(
-      {
-        onLine: (line) => this.onLine(line),
-        onLog: (line) => this.logHandlers.forEach((h) => h(line)),
-        onExit: () => this.exitHandlers.forEach((h) => h()),
-      },
-      opts,
-    );
+  private doStart() {
+    return transport.start({
+      onLine: (line) => this.onLine(line),
+      onLog: (line) => this.logHandlers.forEach((h) => h(line)),
+      onExit: () => this.exitHandlers.forEach((h) => h()),
+    });
   }
 
   private initialized: Promise<InitializeResponse> | null = null;
@@ -96,11 +92,6 @@ export class CodexRpc {
     if (!set) this.notifHandlers.set(method, (set = new Set()));
     set.add(cb);
     return () => set!.delete(cb);
-  }
-
-  onAnyNotification(cb: NotificationHandler): () => void {
-    this.anyHandlers.add(cb);
-    return () => this.anyHandlers.delete(cb);
   }
 
   onServerRequest(method: string, handler: ServerRequestHandler) {
@@ -159,10 +150,7 @@ export class CodexRpc {
       return;
     }
 
-    if (method) {
-      this.notifHandlers.get(method)?.forEach((h) => h(msg.params, method));
-      this.anyHandlers.forEach((h) => h(msg.params, method));
-    }
+    if (method) this.notifHandlers.get(method)?.forEach((h) => h(msg.params, method));
   }
 }
 

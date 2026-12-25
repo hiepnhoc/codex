@@ -46,8 +46,7 @@ export function HiboxPage() {
           <span className="error">{error}</span>
         ) : (
           <span>
-            No provider named <span className="mono">{HIBOX_PROVIDER}</span> with an http(s) address. Add one with{" "}
-            <span className="mono">/provider</span> in the hcodex terminal app.
+            No provider named <span className="mono">{HIBOX_PROVIDER}</span> with an http(s) address. Add one on the Providers page.
           </span>
         )}
       </div>

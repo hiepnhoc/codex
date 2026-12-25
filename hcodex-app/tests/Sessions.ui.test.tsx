@@ -9,7 +9,6 @@ vi.mock("../src/lib/rpc", () => ({
     notify: vi.fn(),
     onNotification: vi.fn(),
     onServerRequest: vi.fn(),
-    onAnyNotification: vi.fn(),
     onLog: vi.fn(),
     onExit: vi.fn(),
     start: vi.fn(),
@@ -260,10 +259,10 @@ describe("Sessions: code sessions, by workspace", () => {
   });
 
   it("names a Windows folder by its last part too", async () => {
-    request.mockResolvedValueOnce(page([thread("a", { cwd: "C:\\Users\\Hiệp\\Dự án\\hcodex" })]));
+    request.mockResolvedValueOnce(page([thread("a", { cwd: "C:\\Users\\Người Dùng\\Dự án\\hcodex" })]));
     await loaded({ cwd: "F:\\PROJECT GIT\\codex" });
     expect(workspaces().map((w) => w.querySelector(".workspace-name")?.textContent)).toEqual(["codex", "hcodex"]);
-    expect(workspace("hcodex").getAttribute("title")).toBe("C:\\Users\\Hiệp\\Dự án\\hcodex");
+    expect(workspace("hcodex").getAttribute("title")).toBe("C:\\Users\\Người Dùng\\Dự án\\hcodex");
   });
 
   it("names a folder that has no last part by its whole path", async () => {
@@ -277,6 +276,33 @@ describe("Sessions: code sessions, by workspace", () => {
     await loaded({ cwd: "/work/app" });
     expect(rowTitles()).toEqual(["Code work"]);
     expect(workspaces()).toHaveLength(1);
+  });
+
+  it("leaves them out on Windows too, where the server writes the chat folder its own way", async () => {
+    // The app joins with a forward slash; the server records the folder with backslashes.
+    const chatDir = "C:\\Users\\Some User\\.hcodex/chat";
+    request.mockResolvedValueOnce(page([thread("a", { name: "A chat", cwd: "C:\\Users\\Some User\\.hcodex\\chat" }), thread("b", { name: "Code work", cwd: "F:\\proj\\app" })]));
+    await loaded({ cwd: "F:\\proj\\app", chatDir });
+    expect(rowTitles()).toEqual(["Code work"]);
+    expect(workspaces().map((w) => w.querySelector(".workspace-name")?.textContent)).toEqual(["app"]);
+  });
+
+  it("keeps one workspace for a folder that is spelled two ways", async () => {
+    // Typed into "Open another folder" one way, recorded by the server another.
+    request.mockResolvedValueOnce(page([thread("a", { name: "First", cwd: "F:\\Proj\\App" }), thread("b", { name: "Second", cwd: "f:/proj/app/" })]));
+    await loaded({ cwd: "F:/proj/app" });
+    expect(workspaces()).toHaveLength(1);
+    expect(workspace("app").getAttribute("title")).toBe("F:/proj/app");
+    expect(workspace("app").classList.contains("current")).toBe(true);
+    expect(workspace("app").querySelector(".workspace-count")?.textContent).toBe("2");
+    expect(rowTitles()).toEqual(["First", "Second"]);
+  });
+
+  it("keeps two workspaces for folders that differ only by case where the host tells them apart", async () => {
+    request.mockResolvedValueOnce(page([thread("a", { cwd: "/work/App" })]));
+    await loaded({ cwd: "/work/app" });
+    expect(workspaces().map((w) => w.getAttribute("title"))).toEqual(["/work/app", "/work/App"]);
+    expect(workspaces().map((w) => w.classList.contains("current"))).toEqual([true, false]);
   });
 
   it("shows no workspace before the app knows its folder", async () => {
@@ -686,10 +712,10 @@ describe("Sessions: opening another folder", () => {
   it("opens the typed folder on Enter, without the spaces around it, and closes the field", async () => {
     const { props } = await loaded();
     fireEvent.click(addButton());
-    fireEvent.change(folderInput()!, { target: { value: "  C:\\Users\\Hiệp\\Dự án mới  " } });
+    fireEvent.change(folderInput()!, { target: { value: "  C:\\Users\\Người Dùng\\Dự án mới  " } });
     fireEvent.keyDown(folderInput()!, { key: "Enter" });
     expect(props.onWorkspace).toHaveBeenCalledTimes(1);
-    expect(props.onWorkspace).toHaveBeenCalledWith("C:\\Users\\Hiệp\\Dự án mới");
+    expect(props.onWorkspace).toHaveBeenCalledWith("C:\\Users\\Người Dùng\\Dự án mới");
     expect(folderInput()).toBeNull();
   });
 

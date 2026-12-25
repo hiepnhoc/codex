@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({
-  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onAnyNotification: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
+  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
 }));
 // An icon is told apart by its name here, not by its path data.
 vi.mock("../src/components/Icon", () => ({
@@ -43,10 +43,10 @@ let disk: Record<string, FsReadDirectoryEntry[]>;
 /** What the file list of a workspace answers, by workspace folder. */
 let listing: (cwd: string) => Promise<CommandExecResponse>;
 
-type Props = { root: string; selected: string | null; version: number; changes: TreeChanges };
+type Props = { root: string; version: number; changes: TreeChanges };
 
 function setup(over: Partial<Props> = {}) {
-  const props: Props = { root: ROOT, selected: null, version: 0, changes: NO_CHANGES, ...over };
+  const props: Props = { root: ROOT, version: 0, changes: NO_CHANGES, ...over };
   const onOpen = vi.fn();
   const view = render(<FileTree {...props} onOpen={onOpen} />);
   return { onOpen, view, show: (next: Partial<Props>) => view.rerender(<FileTree {...props} {...next} onOpen={onOpen} />) };
@@ -145,7 +145,7 @@ describe("FileTree: the tree", () => {
 
   it.each([
     ["C:\\Users\\Some User\\dự án", "dự án"],
-    ["/home/hiệp/việc làm", "việc làm"],
+    ["/home/người dùng/việc làm", "việc làm"],
     ["/", "/"],
     ["C:\\", "C:\\"],
   ])("names the workspace %s as %s", async (root, name) => {
@@ -300,14 +300,8 @@ describe("FileTree: opening a file", () => {
     expect(reads()).toEqual([root, child]);
   });
 
-  it("marks the file that is open in the editor, and no other", async () => {
-    setup({ selected: "/work/app/package.json" });
-    await settle();
-    expect(selectedNames()).toEqual(["package.json"]);
-  });
-
-  it("marks nothing when no file is open", async () => {
-    setup({ selected: null });
+  it("marks no row while nothing is being searched", async () => {
+    setup();
     await settle();
     expect(selectedNames()).toEqual([]);
   });
@@ -420,7 +414,7 @@ describe("FileTree: changes on disk", () => {
   it("reads nothing again for a render that changes nothing on disk", async () => {
     const { show } = setup();
     await settle();
-    show({ selected: "/work/app/README.md" });
+    show({});
     await settle();
     expect(reads()).toEqual(["/work/app"]);
   });
@@ -434,7 +428,7 @@ describe("FileTree: search", () => {
     expect(lists()).toHaveLength(1);
     const { command } = lists()[0];
     expect(command).toEqual(shCommand(command[2]));
-    expect(command[2]).toContain("git ls-files -co --exclude-standard");
+    expect(command[2]).toContain("git -c core.quotepath=off ls-files -co --exclude-standard");
     expect(request).toHaveBeenLastCalledWith("command/exec", {
       command,
       cwd: "/work/app",

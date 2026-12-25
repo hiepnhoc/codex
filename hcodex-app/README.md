@@ -1,26 +1,35 @@
 # hcodex-app
 
-Desktop app for the hcodex harness. It lives in the same repository as the harness
-(`codex-rs/`, see `../HCODEX.md`) but in its own top-level directory, which upstream
+Desktop app for the hcodex harness, for Windows and macOS. It lives in the same repository as
+the harness (`codex-rs/`, see `../HCODEX.md`) but in its own top-level directory, which upstream
 openai/codex does not have, so syncing the harness with upstream never conflicts with it.
 
 The app does not link any harness code. It spawns `hcodex app-server` and talks JSON-RPC
-to it. Tauri 2 (Rust) + React/TypeScript.
+to it, so everything the harness does (providers, plugins, skills, MCP servers, sub-agents,
+sandbox, approvals) is the harness's own behaviour, seen through a window. Tauri 2 (Rust) +
+React/TypeScript.
 
 ```
 hcodex-app/
-├── src-tauri/src/lib.rs     spawns `hcodex app-server`, bridges JSONL <-> webview events
+├── src-tauri/src/lib.rs     finds and spawns `hcodex app-server`, bridges JSONL <-> webview events
+├── src-tauri/src/tests.rs   unit tests of lib.rs
 ├── scripts/gen-protocol.mjs generates src/protocol from the installed hcodex (not committed)
 ├── src/lib/rpc.ts           JSON-RPC 2.0 client (requests, notifications, server->client requests)
 ├── src/lib/transport.ts     Tauri bridge in the app, WebSocket in a plain browser (UI dev)
 ├── src/lib/store.ts         per-thread state: main thread + sub-agents, items, status, approvals, token usage
 ├── src/lib/models.ts        model catalog across every configured provider
-├── src/lib/git.ts           workspace diff for the Changes tab (`command/exec` running git)
+├── src/lib/providers.ts     add, edit and remove a provider, set the default (config writes)
+├── src/lib/fs.ts            files through app-server; two paths compared the way the host compares them
+├── src/lib/platform.ts      what differs between Windows and macOS: the shell, the null device
+├── src/lib/git.ts           workspace diff and file list (`command/exec` running git)
+├── src/lib/panes.ts         the tabs of the workspace pane and their shortcuts
 └── src/components/
     ├── Sidebar, Sessions    Chat/Code switch, new session, extensions, workspaces or chat history
     ├── ChatPane             the conversation: messages, one-line activity rows, approvals, composer
-    ├── RightPane            Changes | Files (FileTree + Editor) | Terminal, and the AgentTree
-    └── Pages                read-only Plugins, Skills, MCP servers, Providers
+    ├── ModelPicker, ContextMeter   the model of the next turn; how full the context window is
+    ├── RightPane            tabs: Changes, Browser, Files, Tasks, Agents, Terminal, and each open file
+    ├── AgentsPane, TasksPane       the session's agents with their transcripts; everything it ran
+    └── Pages                Plugins, Skills, MCP servers; ProvidersPage; HiboxPage; ProxiesPage (macOS)
 ```
 
 ## Layout
@@ -37,80 +46,112 @@ Three columns: sidebar, conversation, workspace pane.
   changed in one go are grouped ("Created 3 files +72"); a file opens its coloured diff in
   place, with a button to the editor. The agent's task list (`turn/plan/updated`) shows at the
   top of the turn's block with pending / running / done marks (the model only gets the tool
-  when `config.toml` has `[tools.update_plan] enabled = true`). The composer holds the model picker and the
-  share of the context window in use. Enter sends, Shift+Enter adds a line.
-- **Workspace pane** (Code only, toggled from the conversation header). Tasks lists every
-  command, tool call and sub-agent of the session, running first, with durations and failures
-  (like a background-task monitor). Changes shows the
-  workspace's uncommitted git diff, re-read when a turn ends and when watched files change;
-  outside a git repository it falls back to the turn's own patch. Files is the explorer plus
-  editor. Terminal starts a shell on first use and keeps it while hidden. The session's agents
-  are listed underneath; clicking one shows its transcript in the conversation.
-- **Extensions** (sidebar): Plugins, Skills, MCP servers and Providers open a read-only list in
-  place of the conversation.
+  when `config.toml` has `[tools.update_plan] enabled = true`). The composer holds the model
+  picker and the context meter; a click on the meter opens what fills the window. Enter sends,
+  Shift+Enter adds a line.
+- **Workspace pane** (Code only). One strip of tabs, each with a shortcut (Ctrl in place of ⌘
+  on Windows): **Changes** ⇧⌘D is the workspace's uncommitted git diff, re-read when a turn ends
+  and when watched files change; outside a git repository it falls back to the turn's own
+  patch, and when git cannot be asked it says why. **Browser** ⇧⌘B opens a page (a bare port
+  number is a local dev server). **Files** ⇧⌘F is the explorer with search; a file opens as a
+  tab of its own with the editor. **Tasks** ⇧⌘T lists every command, tool call and sub-agent
+  of the session, running first, with durations and failures. **Agents** ⇧⌘A lists the main
+  agent and its sub-agents with their live state; choosing one shows its transcript beside the
+  list, with a box to write to it (the message is mail: the agent reads it at its next turn,
+  it is not woken). **Terminal** ⌘J starts a shell on first use and keeps it while hidden.
+  A chat session shows the Agents view alone.
+- **Extensions** (sidebar). Plugins, Skills and MCP servers are read-only lists of what the
+  harness has installed. **Providers** is where a provider is added, edited, removed or made
+  the default: a pasted key is stored by the harness in `<hcodex home>/provider-credentials`,
+  never in `config.toml`; making a provider the default also moves `model` to one that
+  provider lists, as `/provider` does in the terminal app. **Hibox** shows the proxy's own
+  dashboard. **Proxies** drives launchd jobs and is left out of the sidebar on Windows.
 - **Resizing**: drag the edge of the sidebar, of the workspace pane or of the file tree;
   double-click an edge to reset it. Widths are kept in `localStorage`.
 
-## Prerequisites
+## Which folder it opens
 
-- `hcodex` installed in `~/.hcodex/bin` (release installer or `scripts/sync-upstream.sh`).
-- A provider that answers, e.g. the Responses API proxy at `http://127.0.0.1:8181/v1`
-  (hcodex's default `local-proxy`).
-- Node 22 + pnpm, Rust stable.
-- Windows: Visual Studio Build Tools 2022 with the C++ workload (Tauri needs the MSVC
-  toolchain; `rustup toolchain install stable-x86_64-pc-windows-msvc` and pin it for
-  `src-tauri` with `rustup override set`), WebView2 (built into Windows 11), and Git for
-  Windows at `C:\Program Files\Git`: the Changes tab and the file search run their POSIX
-  scripts through its `bin/bash.exe` (`src/lib/platform.ts`). The Terminal pane opens
-  PowerShell there instead of zsh. The Proxies page drives launchd jobs, so it is left out
-  of the sidebar on Windows.
+A start that names a folder opens it: `HCODEX_APP_CWD`, else the folder the app was started
+in (`cd project && hcodex-app`). A start from the Dock, the Start menu or an installer's
+shortcut names none (its folder is `/`, the app's own folder or a system folder): the window
+then opens the workspace of last time if it still exists, else the user's home folder. Pick
+another one from the sidebar; the app remembers it for the next start.
 
-The **Hibox** page shows the dashboard that the proxy behind the `hibox` provider serves at
-the root of its address (accounts, a key per tool with its limits, models, usage, config):
-the provider's base URL without its `/v1`. It is a sandboxed frame; the dashboard asks for
-its management key itself and keeps it in its own storage, the app stores no key
-(`src/lib/hibox.ts`, `src/components/HiboxPage.tsx`).
+## Build it
 
-## Run
+Both platforms need hcodex itself installed first (`~/.hcodex/bin`, by the release installer
+or `scripts/sync-upstream.sh`), a provider that answers, Node 22 with pnpm (`corepack enable`)
+and Rust stable (<https://rustup.rs>). Then:
 
 ```bash
 cd hcodex-app
 pnpm install
-pnpm tauri dev      # or: pnpm tauri build
+pnpm tauri build      # the installer; `pnpm tauri dev` runs it from source instead
 ```
 
-On Windows `pnpm tauri build` leaves the installer in `<cargo target>/release/bundle/nsis/hcodex_<version>_x64-setup.exe`.
+`pnpm tauri build` runs `pnpm build` first (protocol types, `tsc`, Vite), then compiles the
+shell. The first build compiles Tauri and takes several minutes and a few GB under the cargo
+target folder (`src-tauri/target`, or `CARGO_TARGET_DIR`).
 
-Env overrides read by the Rust side:
+### Windows
+
+- Visual Studio Build Tools 2022 with the "Desktop development with C++" workload (MSVC and
+  the Windows SDK). Tauri does not build with the GNU toolchain: if `rustup default` is a
+  `-gnu` one, run `rustup toolchain install stable-x86_64-pc-windows-msvc` and, in
+  `hcodex-app/src-tauri`, `rustup override set stable-x86_64-pc-windows-msvc`.
+- WebView2: part of Windows 11; on Windows 10 install the Evergreen runtime.
+- Git for Windows. The Changes tab and the file search run their scripts through its
+  `bin\bash.exe`; the app looks in `C:\Program Files\Git`, `C:\Program Files (x86)\Git`,
+  `%LOCALAPPDATA%\Programs\Git` and a scoop install, in that order.
+- The installers land in `<target>\release\bundle\nsis\hcodex_<version>_x64-setup.exe` and
+  `<target>\release\bundle\msi\hcodex_<version>_x64_en-US.msi`; the program alone is
+  `<target>\release\hcodex-app.exe`.
+- The Terminal tab opens PowerShell. The app-server runs without a console window.
+
+### macOS
+
+Written from the Tauri requirements and the code; this checkout has only been built on
+Windows so far, so treat the first macOS build as a test.
+
+- `xcode-select --install` (the command line tools are enough).
+- `pnpm tauri build` leaves `src-tauri/target/release/bundle/macos/hcodex.app` and a `.dmg`
+  beside it under `bundle/dmg`. The app is not signed: a copy built on the same Mac opens
+  as it is; one copied from another Mac needs right-click → Open the first time.
+- An app started from the Dock gets launchd's short `PATH`, without Homebrew or `~/.cargo/bin`.
+  The shell asks the login shell for its environment once at start (`$SHELL -ilc env`, three
+  seconds at most) and gives `PATH` and the locale to the app-server, so the agent finds the
+  same tools as in a terminal.
+- The Terminal tab opens a login `zsh`.
+
+## What the shell reads from the environment
 
 | var              | default                                                                    |
 |------------------|----------------------------------------------------------------------------|
-| `CODEX_BIN`      | `~/.hcodex/bin/hcodex`, `~/.cargo/bin/hcodex`, this checkout's release build, then `PATH` |
+| `CODEX_BIN`      | `~/.hcodex/bin/hcodex`, `~/.cargo/bin/hcodex`, then `hcodex` on `PATH` (a debug build also tries this checkout's `codex-rs/target/release`) |
 | `CODEX_HOME`     | `~/.hcodex` if it exists, else the binary's default                         |
-| `HCODEX_APP_CWD` | current dir                                                                |
+| `HCODEX_APP_CWD` | the folder the app was started in, see "Which folder it opens"              |
+
+On Windows `~` is `%USERPROFILE%`. When the binary cannot be started the boot screen says
+where it looked and offers Restart.
 
 ## Protocol types
 
 `src/protocol/` is generated by `scripts/gen-protocol.mjs` (`hcodex app-server generate-ts`)
-at the start of `pnpm dev` and `pnpm build`, and is git-ignored. It is regenerated only when
-the hcodex binary changes; `pnpm gen:protocol --force` regenerates it anyway. After a harness
-sync, `pnpm build` both refreshes the types and reports any API drift through `tsc`.
+at the start of `pnpm dev` and `pnpm build`, and is git-ignored. The binary is the one the app
+would start (`CODEX_BIN`, else `~/.hcodex/bin`, `~/.cargo/bin`, the checkout's release build),
+so the types always match what the app talks to. It is regenerated only when that binary
+changes; `pnpm gen:protocol --force` regenerates it anyway. When the binary cannot be run, the
+types of the last run are kept with a warning; only a checkout that has none stops there.
 
-## Roadmap
+After a harness sync, `pnpm build` both refreshes the types and reports any API drift through
+`tsc`. The tests are written against the checkout's own harness: with an older installed
+binary `tsc -p tests` can report fields that binary does not have yet. Point the generator at
+the new build then: `CODEX_BIN=<path to the new hcodex> pnpm gen:protocol`.
 
-1. [x] Agent chat: streaming, command/file-change items, approvals, model picker
-2. [x] File tree + Monaco editor, agent diff in a "Changes" tab (`fs/*`, `turn/diff/updated`)
-3. [x] Terminal pane (xterm.js over `process/spawn` / `process/outputDelta`)
-4. [x] Session list grouped by project, resume (`thread/list`, `thread/resume`)
-4a. [x] Model picker across providers (`modelProvider/list`, `model/list { modelProvider }`);
-       switching provider mid-conversation forks the thread (`thread/fork`)
-4b. [x] Main thread + sub-agents with live status; click a sub-agent to watch it
-       (`subAgentActivity` items, `thread/status/changed`, `thread/read`)
-4c. [x] Chat/Code modes, three-column layout, compact activity rows, workspace git diff,
-       read-only pages for plugins, skills, MCP servers and providers
-5. [ ] Fuzzy file search (`fuzzyFileSearch/*`), @-mentions in the composer
-6. [ ] Provider/model settings UI (`config/read`, `config/batchWrite`)
-7. [ ] Side-by-side diff per file change, accept/revert
+The built app does not need the newest binary: hcodex 0.1.7 answers every request the app
+sends, and takes the Providers page's writes in the same shape (checked on 2026-12-26 by
+generating the 0.1.7 types and comparing the request list). A newer app with an older binary
+only lacks what the harness itself gained since.
 
 ## UI development in a browser
 
@@ -123,7 +164,8 @@ HCODEX_APP_WS=ws://127.0.0.1:4599 pnpm dev
 # open http://localhost:1420/?cwd=/path/to/workspace
 ```
 
-Without `HCODEX_APP_WS` the proxy is off, which is the case for `pnpm tauri dev` and builds.
+Without `?cwd=` the page opens the workspace of last time, as a Dock start does. Without
+`HCODEX_APP_WS` the proxy is off, which is the case for `pnpm tauri dev` and builds.
 
 ## Notes from the hcodex side
 
@@ -135,6 +177,9 @@ Without `HCODEX_APP_WS` the proxy is off, which is the case for `pnpm tauri dev`
   with `config: { "agents.default_subagent_model": <the session's model> }`.
 - Sub-agents are not announced by `thread/started`; they arrive as `subAgentActivity` items
   of the parent and as events tagged with their own `threadId`.
+- The server answers with paths in the host's own form (`C:\work\app`, and a thread started
+  in `C:/work/app` is recorded with backslashes), so the app never compares two paths as
+  text: `samePath` / `pathKey` in `src/lib/fs.ts`.
 
 ## Unit tests
 
@@ -152,13 +197,15 @@ cd src-tauri && cargo test       # the Rust side: which binary and home, the app
 | `tests/rpc.test.ts`, `transport.test.ts`, `git.test.ts` | The JSON-RPC client, the WebSocket and Tauri transports, the git helpers, against a fake transport |
 | `tests/store-wiring.test.tsx` | The real store, driven by the notifications an app-server sends |
 | `tests/<Component>.ui.test.tsx` | One file per component, rendered in jsdom: what is shown in each state, what a click or a key sends |
-| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the working directory |
+| `tests/gen-protocol.test.ts` | The type generator's decisions: fresh, regenerate, keep the old types when the binary fails |
+| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the start folder, what a Dock start lacks, stopping the server |
 
 A component test starts with `// @vitest-environment jsdom` and imports `render`, `screen`,
 `fireEvent` from `./dom`, which unmounts after each test. Requests are checked on a mocked
 `rpc`, never on a running app-server. The file is named `<Component>.ui.test.tsx` because
 Windows and macOS would take `Sessions.test.tsx` and `sessions.test.ts` for one file in the
-type check.
+type check. Tests that depend on the host name it (`on("windows")`, `pathKey` tables), so the
+suite gives the same result on either platform.
 
 ## Smoke tests (no GUI needed)
 
@@ -166,3 +213,11 @@ type check.
 node scripts/smoke.mjs /tmp "Reply with exactly: pong"   # agent turn end-to-end
 node scripts/smoke-fs-process.mjs                         # fs/* + process/* (PTY)
 ```
+
+## Not done yet
+
+- A side-by-side diff per file change with accept / revert.
+- @-mentions of files in the composer.
+- The app's own icon (the bundle still carries Tauri's), code signing, an updater.
+- A content security policy for the webview (`tauri.conf.json` has `csp: null`).
+- One window per start: a second start opens a second app-server on the same home.

@@ -1,13 +1,15 @@
 /** The tabs of the workspace pane: which ones are open, in what order, and which one is in front. */
 import type { IconName } from "../components/Icon";
 
-/** What the "+" menu can open. Changes and Files exist once; every pick of Terminal or Browser is a new tab. */
-export type PaneKind = "changes" | "files" | "tasks" | "terminal" | "browser";
+/** What the "+" menu can open. Terminal and Browser open a new tab at every pick; the others exist once. */
+export type PaneKind = "changes" | "files" | "tasks" | "agents" | "terminal" | "browser";
+
+type SingleKind = Exclude<PaneKind, "terminal" | "browser">;
+const SINGLE: readonly string[] = ["changes", "files", "tasks", "agents"] satisfies SingleKind[];
+const isSingle = (kind: unknown): kind is SingleKind => typeof kind === "string" && SINGLE.includes(kind);
 
 export type PaneTab =
-  | { id: string; kind: "changes" }
-  | { id: string; kind: "files" }
-  | { id: string; kind: "tasks" }
+  | { id: string; kind: SingleKind }
   | { id: string; kind: "terminal"; n: number }
   | { id: string; kind: "browser"; n: number; url: string }
   | { id: string; kind: "file"; path: string };
@@ -20,6 +22,7 @@ export const PANE_KINDS: Array<{ kind: PaneKind; label: string; icon: IconName; 
   { kind: "browser", label: "Browser", icon: "globe", key: "b", shift: true, keys: "⇧⌘B" },
   { kind: "files", label: "Files", icon: "folder", key: "f", shift: true, keys: "⇧⌘F" },
   { kind: "tasks", label: "Tasks", icon: "pulse", key: "t", shift: true, keys: "⇧⌘T" },
+  { kind: "agents", label: "Agents", icon: "agent", key: "a", shift: true, keys: "⇧⌘A" },
   { kind: "terminal", label: "Terminal", icon: "terminal", key: "j", shift: false, keys: "⌘J" },
 ];
 
@@ -58,7 +61,7 @@ const fileId = (path: string) => `file:${path}`;
  * terminal or browser; without it (a shortcut) the last one of that kind is reused.
  */
 export function openPane(panes: Panes, kind: PaneKind, fresh = false): Panes {
-  if (kind === "changes" || kind === "files" || kind === "tasks") {
+  if (isSingle(kind)) {
     if (panes.tabs.some((t) => t.id === kind)) return { ...panes, active: kind };
     return { tabs: [...panes.tabs, { id: kind, kind }], active: kind };
   }
@@ -71,6 +74,12 @@ export function openPane(panes: Panes, kind: PaneKind, fresh = false): Panes {
   const id = `${kind}-${n}`;
   const tab: PaneTab = kind === "terminal" ? { id, kind, n } : { id, kind, n, url: "" };
   return { tabs: [...panes.tabs, tab], active: id };
+}
+
+/** Put a tab in the strip without bringing it forward: something to look at appeared, and what is in front stays. */
+export function addPane(panes: Panes, kind: SingleKind): Panes {
+  if (panes.tabs.some((t) => t.id === kind)) return panes;
+  return { tabs: [...panes.tabs, { id: kind, kind }], active: panes.active ?? kind };
 }
 
 export function openFilePane(panes: Panes, path: string): Panes {
@@ -107,6 +116,8 @@ export function paneLabel(tab: PaneTab): string {
       return "Files";
     case "tasks":
       return "Tasks";
+    case "agents":
+      return "Agents";
     case "terminal":
       return tab.n === 1 ? "Terminal" : `Terminal ${tab.n}`;
     case "browser":
@@ -130,7 +141,7 @@ export function loadPanes(): Panes {
     if (!saved || !Array.isArray(saved.tabs)) return DEFAULT;
     const tabs: PaneTab[] = [];
     for (const t of saved.tabs) {
-      if (t?.kind === "changes" || t?.kind === "files" || t?.kind === "tasks") {
+      if (isSingle(t?.kind)) {
         if (!tabs.some((x) => x.id === t.kind)) tabs.push({ id: t.kind, kind: t.kind });
       } else if (t?.kind === "terminal" && Number.isInteger(t.n)) {
         tabs.push({ id: `terminal-${t.n}`, kind: "terminal", n: t.n });

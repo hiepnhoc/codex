@@ -15,7 +15,6 @@ vi.mock("../src/lib/rpc", () => ({
     notify: vi.fn(),
     onNotification: vi.fn(),
     onServerRequest: vi.fn(),
-    onAnyNotification: vi.fn(),
     onLog: vi.fn(),
     onExit: vi.fn(),
     start: vi.fn(),
@@ -282,9 +281,9 @@ describe("App: starting", () => {
   });
 
   it("puts the chat folder under a Windows home with a forward slash, which Windows takes", async () => {
-    vi.mocked(rpc.initialize).mockResolvedValue(initResponse("C:\\Users\\Hiệp\\.hcodex"));
+    vi.mocked(rpc.initialize).mockResolvedValue(initResponse("C:\\Users\\Người Dùng\\.hcodex"));
     await ready();
-    expect(calls("fs/createDirectory")).toEqual([{ path: "C:\\Users\\Hiệp\\.hcodex/chat", recursive: true }]);
+    expect(calls("fs/createDirectory")).toEqual([{ path: "C:\\Users\\Người Dùng\\.hcodex/chat", recursive: true }]);
   });
 
   it("goes on when the chat folder cannot be created, with a warning", async () => {
@@ -315,10 +314,10 @@ describe("App: starting", () => {
     expect(screen.getByRole("tab", { name: "Code" }).getAttribute("aria-selected")).toBe("true");
   });
 
-  it("opens with no session, no sub-agent in view and no page", async () => {
+  it("opens with no session, no sub-agent picked and no page", async () => {
     await ready();
     expect(chatProps().rootId).toBeNull();
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
     expect(rightProps().rootId).toBeNull();
     expect(pageTitle()).toBeNull();
     expect(document.querySelectorAll(".session-row.selected")).toHaveLength(0);
@@ -352,6 +351,17 @@ describe("App: a start that fails", () => {
     expect(screen.queryByTestId("chat-pane")).toBeNull();
     expect(rpc.initialize).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledWith("boot failed:", expect.any(Error));
+  });
+
+  it("offers to start again, by loading the page again", async () => {
+    vi.mocked(rpc.start).mockRejectedValue(new Error("hcodex binary not found"));
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    render(<App />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+    expect(reload).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
   });
 
   it("shows a failure that is not an Error as it came", async () => {
@@ -436,6 +446,19 @@ describe("App: the server going away", () => {
     expect(document.querySelector(".layout")).toBeNull();
   });
 
+  it("offers Restart there, and none while the app is still starting or once it runs", async () => {
+    const init = deferred<InitializeResponse>();
+    vi.mocked(rpc.initialize).mockReturnValue(init.promise);
+    render(<App />);
+    await settle();
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
+    await act(async () => init.resolve(initResponse()));
+    await settle();
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
+    act(() => server.exit());
+    expect(screen.getByRole("button", { name: "Restart" })).toBeTruthy();
+  });
+
   it("says the server exited when it does so during the start", async () => {
     const init = deferred<InitializeResponse>();
     vi.mocked(rpc.initialize).mockReturnValue(init.promise);
@@ -504,15 +527,15 @@ describe("App: Chat and Code", () => {
     expect(chatProps().rootId).toBe("chat-thread");
   });
 
-  it("goes back to the main thread when the mode changes", async () => {
+  it("forgets the sub-agent that was picked when the mode changes", async () => {
     await ready();
     act(() => chatProps().onRootChange("code-thread"));
-    act(() => chatProps().onViewChange("sub-agent"));
-    expect(chatProps().viewId).toBe("sub-agent");
+    act(() => chatProps().onOpenAgent("sub-agent"));
+    expect(rightProps().agentId).toBe("sub-agent");
     await clickTab("Chat");
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
     await clickTab("Code");
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
   });
 
   it("keeps the chosen model across the switch", async () => {
@@ -580,12 +603,24 @@ describe("App: the workspace pane", () => {
     expect(vi.mocked(useAgentRows).mock.lastCall).toEqual([null]);
   });
 
-  it("opens when the conversation asks to show the agents", async () => {
+  it("opens on the Agents tab when the conversation asks to show the agents", async () => {
     await ready();
     act(() => chatProps().onToggleRight());
     act(() => chatProps().onShowAgents());
     expect(chatProps().rightOpen).toBe(true);
     expect(rightHost().className).toBe("right-host");
+    expect(rightProps().panes.active).toBe("agents");
+  });
+
+  it("opens without changing the workspace tab in front when a chat asks to show the agents", async () => {
+    vi.mocked(useAgentRows).mockReturnValue([{ id: "chat-thread", depth: 0 } as AgentRow, { id: "sub", depth: 1 } as AgentRow]);
+    await ready();
+    await clickTab("Chat");
+    act(() => chatProps().onToggleRight());
+    act(() => chatProps().onShowAgents());
+    expect(rightHost().className).toBe("right-host");
+    // A chat shows its agents beside it; the tab in front of the workspace is not its business.
+    expect(rightProps().panes.active).toBe("files");
   });
 
   it("starts with Changes, Files and one Terminal, Files in front", async () => {
@@ -868,30 +903,51 @@ describe("App: the session in the conversation", () => {
     expect(calls("thread/list")).toHaveLength(2);
   });
 
-  it("shows the sub-agent the conversation or the agent list picked", async () => {
+  it("shows the sub-agent the conversation or the side pane picked, in the Agents tab", async () => {
     await ready();
     act(() => chatProps().onRootChange("t-1"));
-    act(() => chatProps().onViewChange("sub-1"));
-    expect(chatProps().viewId).toBe("sub-1");
-    expect(rightProps().viewId).toBe("sub-1");
+    expect(tabIds()).not.toContain("agents");
+    act(() => chatProps().onOpenAgent("sub-1"));
+    expect(rightProps().agentId).toBe("sub-1");
+    expect(tabIds()).toContain("agents");
+    expect(rightProps().panes.active).toBe("agents");
     act(() => rightProps().onSelectAgent("sub-2"));
-    expect(chatProps().viewId).toBe("sub-2");
+    expect(rightProps().agentId).toBe("sub-2");
   });
 
-  it("goes back to the main thread when it is picked in the agent list", async () => {
+  it("opens the side pane for a sub-agent picked while it was hidden", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => chatProps().onToggleRight());
+    expect(rightHost().className).toBe("hidden");
+    act(() => chatProps().onOpenAgent("sub-1"));
+    expect(rightHost().className).toBe("right-host");
+  });
+
+  it("stays where it is when the main thread is named: that is the conversation in the centre", async () => {
     await ready();
     act(() => chatProps().onRootChange("t-1"));
     act(() => rightProps().onSelectAgent("sub-1"));
     act(() => rightProps().onSelectAgent("t-1"));
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBe("sub-1");
   });
 
-  it("goes back to the main thread when another session becomes the open one", async () => {
+  it("gives the session's sub-agents a tab as soon as there are any, behind what is in front", async () => {
     await ready();
     act(() => chatProps().onRootChange("t-1"));
-    act(() => chatProps().onViewChange("sub-1"));
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+    vi.mocked(useAgentRows).mockReturnValue([{ id: "t-1", depth: 0 } as AgentRow, { id: "sub", depth: 1 } as AgentRow]);
+    act(() => chatProps().onRootChange("t-1"));
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1", "agents"]);
+    expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("forgets the sub-agent that was picked when another session becomes the open one", async () => {
+    await ready();
+    act(() => chatProps().onRootChange("t-1"));
+    act(() => chatProps().onOpenAgent("sub-1"));
     act(() => chatProps().onRootChange("t-2"));
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
   });
 
   it("takes the model the conversation chose", async () => {
@@ -975,12 +1031,12 @@ describe("App: New session", () => {
     expect(rightProps().rootId).toBeNull();
   });
 
-  it("goes back to the main thread", async () => {
+  it("forgets the sub-agent that was picked", async () => {
     await ready();
     act(() => chatProps().onRootChange("t-1"));
-    act(() => chatProps().onViewChange("sub-1"));
+    act(() => chatProps().onOpenAgent("sub-1"));
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
   });
 
   it("keeps the model that is chosen", async () => {
@@ -1169,15 +1225,15 @@ describe("App: opening a saved session", () => {
     expect(chatProps().choice).toEqual({ provider: "hibox", model: "claude-opus-4" });
   });
 
-  it("goes back to the main thread and fetches the session list again", async () => {
+  it("forgets the sub-agent that was picked and fetches the session list again", async () => {
     sessions = [thread("t-1", { name: "Fix login" })];
     await ready();
     act(() => chatProps().onRootChange("t-0"));
-    act(() => chatProps().onViewChange("sub-1"));
+    act(() => chatProps().onOpenAgent("sub-1"));
     await settle();
     const lists = calls("thread/list").length;
     await openSession("Fix login");
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
     expect(calls("thread/list")).toHaveLength(lists + 1);
   });
 
@@ -1224,6 +1280,34 @@ describe("App: opening a saved session", () => {
     expect(chatProps().cwd).toBe(CHAT_DIR);
     // The workspace of Code is untouched by a chat.
     expect(rightProps().cwd).toBe(CWD);
+  });
+
+  it("opens a chat as a chat on Windows, where the server writes the chat folder its own way", async () => {
+    // The app builds `<home>/chat`; the server records the folder with backslashes.
+    vi.mocked(rpc.initialize).mockResolvedValue(initResponse("C:\\Users\\Some User\\.hcodex"));
+    sessions = [thread("t-c", { name: "A chat", cwd: "C:\\Users\\Some User\\.hcodex\\chat" })];
+    await ready();
+    await clickTab("Chat");
+    await openSession("A chat");
+    expect(resumeThread).toHaveBeenCalledWith("t-c", "chat");
+    expect(chatProps().kind).toBe("chat");
+    expect(chatProps().rootId).toBe("t-c");
+    // The Code tab keeps its own workspace: the chat folder did not become one.
+    await clickTab("Code");
+    expect(chatProps().cwd).toBe(CWD);
+  });
+
+  it("stays in the workspace when a session recorded the same folder another way", async () => {
+    vi.mocked(transport.defaultCwd).mockResolvedValue("F:/proj/app");
+    sessions = [thread("t-1", { name: "Fix login", cwd: "F:\\proj\\app" })];
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("text") });
+    await ready();
+    await act(async () => chatProps().onOpenFile("F:/proj/app/src/main.ts"));
+    await openSession("Fix login");
+    // Same folder: its open files stay, and so does the spelling the app started with.
+    expect(rightProps().files).toHaveLength(1);
+    expect(chatProps().cwd).toBe("F:/proj/app");
+    expect(chatProps().rootId).toBe("t-1");
   });
 
   it("opens a session of a project folder as a code session, even from Chat", async () => {
@@ -1312,6 +1396,61 @@ describe("App: opening a saved session", () => {
   });
 });
 
+describe("App: the folder it opens in", () => {
+  it("opens the workspace of last time when the start names no folder", async () => {
+    // From the Dock, the Start menu or an installer's shortcut.
+    vi.mocked(transport.defaultCwd).mockResolvedValue("");
+    localStorage.setItem("hcodex.workspace", "/work/last");
+    routes["fs/getMetadata"] = ({ path }) => {
+      if (path !== "/work/last") throw new Error("fs/getMetadata: No such file or directory");
+      return { isDirectory: true, isFile: false, isSymlink: false, createdAtMs: 0, modifiedAtMs: 0 };
+    };
+    await ready();
+    expect(chatProps().cwd).toBe("/work/last");
+    expect(rightProps().cwd).toBe("/work/last");
+    expect(calls("config/read")[0]).toEqual({ cwd: "/work/last" });
+  });
+
+  it("opens the user's home folder when there is no workspace of last time", async () => {
+    vi.mocked(transport.defaultCwd).mockResolvedValue("");
+    await ready();
+    expect(chatProps().cwd).toBe("/home/me");
+  });
+
+  it("opens the user's home folder when the workspace of last time is gone", async () => {
+    vi.mocked(transport.defaultCwd).mockResolvedValue("");
+    localStorage.setItem("hcodex.workspace", "/work/deleted");
+    routes["fs/getMetadata"] = () => {
+      throw new Error("fs/getMetadata: No such file or directory");
+    };
+    await ready();
+    expect(chatProps().cwd).toBe("/home/me");
+  });
+
+  it("opens the folder it was started in over the workspace of last time", async () => {
+    localStorage.setItem("hcodex.workspace", "/work/last");
+    await ready();
+    expect(chatProps().cwd).toBe(CWD);
+    expect(calls("fs/getMetadata")).toEqual([]);
+  });
+
+  it("keeps the workspace for the next start: the one it opened, then each one it moves to", async () => {
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    await ready();
+    expect(localStorage.getItem("hcodex.workspace")).toBe(CWD);
+    await openSession("Site work");
+    expect(localStorage.getItem("hcodex.workspace")).toBe("/work/site");
+  });
+
+  it("does not keep the chat folder: a chat changes no workspace", async () => {
+    sessions = [thread("t-c", { name: "A chat", cwd: CHAT_DIR })];
+    await ready();
+    await clickTab("Chat");
+    await openSession("A chat");
+    expect(localStorage.getItem("hcodex.workspace")).toBe(CWD);
+  });
+});
+
 describe("App: switching workspace", () => {
   const addFolder = (path: string) => {
     fireEvent.click(screen.getByRole("button", { name: "Open another folder" }));
@@ -1328,13 +1467,23 @@ describe("App: switching workspace", () => {
     expect(document.querySelector(".workspace-row.current")?.getAttribute("title")).toBe("/work/site");
   });
 
+  it("stays where it is, open session and all, when the same folder is typed another way", async () => {
+    vi.mocked(transport.defaultCwd).mockResolvedValue("F:\\proj\\app");
+    sessions = [thread("t-1", { name: "Fix login", cwd: "F:\\proj\\app" })];
+    await ready();
+    await openSession("Fix login");
+    addFolder("f:/proj/app/");
+    expect(chatProps().cwd).toBe("F:\\proj\\app");
+    expect(chatProps().rootId).toBe("t-1");
+  });
+
   it("starts the new workspace with no open session", async () => {
     await ready();
     act(() => chatProps().onRootChange("t-1"));
-    act(() => chatProps().onViewChange("sub-1"));
+    act(() => chatProps().onOpenAgent("sub-1"));
     addFolder("/work/site");
     expect(chatProps().rootId).toBeNull();
-    expect(chatProps().viewId).toBeNull();
+    expect(rightProps().agentId).toBeNull();
   });
 
   it("closes the files of the workspace it leaves", async () => {

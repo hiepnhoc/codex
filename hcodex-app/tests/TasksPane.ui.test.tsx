@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({
-  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onAnyNotification: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
+  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
 }));
 // The pane reads the store through three hooks; the tests hand it the state directly and keep
 // every pure function of the store (`agentRows`, `agentLabel`, `displayCommand`) real.
@@ -50,6 +50,7 @@ function meta(id: string, over: Partial<ThreadMeta> = {}): ThreadMeta {
     turnId: null,
     lastTurnMs: null,
     activity: "",
+    directInput: null,
     known: true,
     historyLoaded: true,
     ...over,
@@ -464,6 +465,25 @@ describe("order", () => {
       [ROOT]: [ui(command("c1", { command: "ended 40s ago" }), { ago: 60, took: 20 }), ui(command("c2", { command: "started 30s ago" }), { ago: 30, took: null })],
     };
     expect(rows(show().container).map((r) => r[0])).toEqual(["started 30s ago", "ended 40s ago"]);
+  });
+
+  // Two calls a provider gave one id are two entries of the store, each with its own key.
+  it("lists two commands that share an id, each with what it printed", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    items = {
+      [ROOT]: [
+        { ...ui(command("call-0", { command: "ls", aggregatedOutput: "a.txt" }), { ago: 50, took: 1 }), key: "turn-1:call-0", turnId: "turn-1" },
+        { ...ui(command("call-0", { command: "pwd", aggregatedOutput: "/work/app" }), { ago: 20, took: 1 }), key: "turn-1:call-0#2", turnId: "turn-1" },
+        { ...running(command("call-0", { command: "date", status: "inProgress" }), 3), key: "turn-2:call-0", turnId: "turn-2" },
+      ],
+    };
+    const { container } = show();
+    expect(groups(container)).toEqual(["Running 1", "Finished 2"]);
+    expect(rows(container).map((r) => r[0])).toEqual(["date", "pwd", "ls"]);
+    expect(Array.from(container.querySelectorAll("details.task pre.act-body")).map((p) => p.textContent)).toEqual(["/work/app", "a.txt"]);
+    // React reports two children with one key through console.error.
+    expect(errors.mock.calls).toEqual([]);
+    errors.mockRestore();
   });
 
   it("moves a task from Running to Finished when it completes", () => {

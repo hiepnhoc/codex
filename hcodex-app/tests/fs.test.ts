@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn() } }));
 
-import { b64ToBytes, b64ToText, basename, dirname, isAbsolute, join, languageFor, readDir, readFile, resolveIn, textToB64, writeFile } from "../src/lib/fs";
+import { b64ToBytes, b64ToText, basename, dirname, isAbsolute, join, languageFor, pathKey, readDir, readFile, rememberWorkspace, resolveIn, samePath, startFolder, textToB64, writeFile } from "../src/lib/fs";
 import { rpc } from "../src/lib/rpc";
 
 const request = vi.mocked(rpc.request);
@@ -229,6 +229,135 @@ describe("resolveIn", () => {
 
   it("never glues a drive path onto the folder", () => {
     expect(resolveIn("C:\\work\\app", "C:\\work\\app\\a.ts")).not.toContain("app/C:");
+  });
+});
+
+describe("startFolder", () => {
+  /** A stand-in for the browser's storage; `null` is a page that has none. */
+  const storage = (items: Record<string, string> | null) =>
+    vi.stubGlobal(
+      "localStorage",
+      items && {
+        getItem: (k: string) => items[k] ?? null,
+        setItem: (k: string, v: string) => {
+          items[k] = v;
+        },
+      },
+    );
+  /** The folders that exist on the host. */
+  const folders = (...paths: string[]) =>
+    request.mockImplementation((async (method: string, params: { path: string }) => {
+      if (method !== "fs/getMetadata") throw new Error(`unexpected request ${method}`);
+      if (!paths.includes(params.path)) throw new Error("fs/getMetadata: No such file or directory");
+      return { isDirectory: true, isFile: false, isSymlink: false, createdAtMs: 0, modifiedAtMs: 0 };
+    }) as unknown as typeof rpc.request);
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    request.mockReset();
+  });
+
+  it("is where the app was started, when that names a folder, without asking anything", async () => {
+    storage({ "hcodex.workspace": "/work/last" });
+    await expect(startFolder("/work/app", "/home/me/.hcodex")).resolves.toBe("/work/app");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("is the workspace of last time when the start names none", async () => {
+    storage({ "hcodex.workspace": "/work/last" });
+    folders("/work/last");
+    await expect(startFolder("", "/home/me/.hcodex")).resolves.toBe("/work/last");
+    expect(request).toHaveBeenCalledWith("fs/getMetadata", { path: "/work/last" });
+  });
+
+  it("is the folder the hcodex home is in when that workspace is gone", async () => {
+    storage({ "hcodex.workspace": "/work/deleted" });
+    folders();
+    await expect(startFolder("", "/home/me/.hcodex")).resolves.toBe("/home/me");
+  });
+
+  it("does not open a file that now has the name of the old workspace", async () => {
+    storage({ "hcodex.workspace": "/work/now-a-file" });
+    request.mockResolvedValue({ isDirectory: false, isFile: true, isSymlink: false, createdAtMs: 0, modifiedAtMs: 0 });
+    await expect(startFolder("", "/home/me/.hcodex")).resolves.toBe("/home/me");
+  });
+
+  it("is the home folder on a first start, and on Windows too", async () => {
+    storage({});
+    await expect(startFolder("", "/Users/me/.hcodex")).resolves.toBe("/Users/me");
+    await expect(startFolder("", "C:\\Users\\Some User\\.hcodex")).resolves.toBe("C:\\Users\\Some User");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("is the hcodex home itself when that has no folder above it", async () => {
+    storage({});
+    await expect(startFolder("", ".hcodex")).resolves.toBe(".hcodex");
+  });
+
+  it("goes on without storage", async () => {
+    storage(null);
+    await expect(startFolder("", "/home/me/.hcodex")).resolves.toBe("/home/me");
+    expect(() => rememberWorkspace("/work/app")).not.toThrow();
+  });
+
+  it("opens next time what rememberWorkspace kept", async () => {
+    const items: Record<string, string> = {};
+    storage(items);
+    rememberWorkspace("F:\\proj\\app");
+    expect(items).toEqual({ "hcodex.workspace": "F:\\proj\\app" });
+    folders("F:\\proj\\app");
+    await expect(startFolder("", "C:\\Users\\Some User\\.hcodex")).resolves.toBe("F:\\proj\\app");
+  });
+});
+
+describe("pathKey / samePath", () => {
+  it.each([
+    // What the app joins, what the server answers, what a person types.
+    ["C:\\Users\\me\\.hcodex/chat", "C:\\Users\\me\\.hcodex\\chat"],
+    ["C:\\work/src/a.ts", "C:\\work\\src\\a.ts"],
+    ["c:/Work/App/", "C:\\work\\app"],
+    ["F:\\PROJECT GIT\\codex\\", "F:/PROJECT GIT/codex"],
+    ["\\\\Host\\Share\\Dự án", "//host/share/dự án/"],
+    ["C:\\", "c:/"],
+    ["C:", "C:\\"],
+    ["C:\\work\\\\src", "C:/work/src"],
+    ["/work/app/", "/work/app"],
+    ["/work//app", "/work/app"],
+    ["/", "/"],
+  ])("takes %j and %j for the same place", (a, b) => {
+    expect(samePath(a, b)).toBe(true);
+    expect(samePath(b, a)).toBe(true);
+  });
+
+  it.each([
+    ["/work/app", "/work/App"],
+    ["/work/app", "/work/app2"],
+    ["/work/app", "/work"],
+    ["C:\\work", "D:\\work"],
+    ["C:\\work\\a", "C:\\work\\b"],
+    ["/work/app", "work/app"],
+    ["", "/"],
+  ])("tells %j from %j", (a, b) => {
+    expect(samePath(a, b)).toBe(false);
+  });
+
+  it("keeps the case of a path that has no drive: such a file system tells the two apart", () => {
+    expect(pathKey("/Users/Me/Dự Án")).toBe("/Users/Me/Dự Án");
+  });
+
+  it("keeps a root's own separator", () => {
+    expect(pathKey("/")).toBe("/");
+    expect(pathKey("C:\\")).toBe("c:/");
+    expect(pathKey("\\\\host\\share")).toBe("//host/share");
+  });
+
+  it("is the same for a key as for the path it came from", () => {
+    for (const p of ["C:\\Work\\a.ts", "/work/app/", "\\\\Host\\x\\"]) expect(pathKey(pathKey(p))).toBe(pathKey(p));
+  });
+
+  it("takes an empty path for itself only", () => {
+    expect(pathKey("")).toBe("");
+    expect(samePath("", "")).toBe(true);
   });
 });
 

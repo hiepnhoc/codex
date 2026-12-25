@@ -2,34 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn() } }));
 
-import { choiceKey, loadCatalog, parseChoice } from "../src/lib/models";
+import { choiceKey, loadCatalog } from "../src/lib/models";
 import { rpc } from "../src/lib/rpc";
 
 const request = vi.mocked(rpc.request);
 
-describe("choiceKey / parseChoice", () => {
-  it("gives back the provider and the model a key was made from", () => {
-    for (const choice of [
-      { provider: "hibox", model: "gpt-5.2-codex" },
-      { provider: "open-router", model: "anthropic/claude:beta" },
-      { provider: "local proxy", model: "llama 3.1 (8b)" },
-    ]) {
-      expect(parseChoice(choiceKey(choice))).toEqual(choice);
-    }
-  });
-
-  it("gives back an empty model", () => {
-    expect(parseChoice(choiceKey({ provider: "hibox", model: "" }))).toEqual({ provider: "hibox", model: "" });
+describe("choiceKey", () => {
+  it("makes the same key for the same provider and model", () => {
+    expect(choiceKey({ provider: "hibox", model: "gpt-5.2-codex" })).toBe(choiceKey({ provider: "hibox", model: "gpt-5.2-codex" }));
   });
 
   it("makes different keys for the same model on two providers", () => {
     expect(choiceKey({ provider: "a", model: "m" })).not.toBe(choiceKey({ provider: "b", model: "m" }));
     // The separator is not a character of a name: "a" + "b/c" and "a/b" + "c" stay apart.
     expect(choiceKey({ provider: "a", model: "b/c" })).not.toBe(choiceKey({ provider: "a/b", model: "c" }));
-  });
-
-  it("reads a key without a model part as that provider with no model", () => {
-    expect(parseChoice("hibox")).toEqual({ provider: "hibox", model: "" });
   });
 });
 

@@ -10,7 +10,6 @@ const rpc = vi.hoisted(() => ({
   notify: vi.fn(),
   onNotification: vi.fn<(method: string, cb: (params: unknown) => void) => () => void>(),
   onServerRequest: vi.fn<(method: string, handler: (params: unknown, id: number | string) => Promise<unknown>) => void>(),
-  onAnyNotification: vi.fn(),
   onLog: vi.fn(),
   onExit: vi.fn(),
 }));
@@ -307,18 +306,17 @@ let store: typeof import("../src/lib/store");
 const spies = {
   onChoice: vi.fn<(c: ModelChoice) => void>(),
   onRootChange: vi.fn<(id: string | null) => void>(),
-  onViewChange: vi.fn<(id: string | null) => void>(),
+  onOpenAgent: vi.fn<(id: string) => void>(),
   onOpenFile: vi.fn<(path: string) => void>(),
   onToggleRight: vi.fn<() => void>(),
   onShowAgents: vi.fn<() => void>(),
 };
 
-type Init = { kind?: SessionKind; cwd?: string; catalog?: Catalog; choice?: ModelChoice; rootId?: string | null; viewId?: string | null; rightOpen?: boolean };
+type Init = { kind?: SessionKind; cwd?: string; catalog?: Catalog; choice?: ModelChoice; rootId?: string | null; rightOpen?: boolean };
 
-/** What App does around the pane: it owns the open thread, the watched thread and the model. */
+/** What App does around the pane: it owns the open thread and the model. */
 function Session({ init }: { init: Init }) {
   const [rootId, setRootId] = useState(init.rootId ?? null);
-  const [viewId, setViewId] = useState(init.viewId ?? null);
   const [choice, setChoice] = useState(init.choice ?? CHOICE);
   return (
     <ChatPane
@@ -331,16 +329,12 @@ function Session({ init }: { init: Init }) {
         setChoice(c);
       }}
       rootId={rootId}
-      viewId={viewId}
       onRootChange={(id) => {
         spies.onRootChange(id);
         setRootId(id);
       }}
-      onViewChange={(id) => {
-        spies.onViewChange(id);
-        setViewId(id);
-      }}
       onOpenFile={spies.onOpenFile}
+      onOpenAgent={spies.onOpenAgent}
       rightOpen={init.rightOpen ?? false}
       onToggleRight={spies.onToggleRight}
       onShowAgents={spies.onShowAgents}
@@ -670,11 +664,10 @@ describe("composer: the first message of a session", () => {
     expect(composer().value).toBe("");
   });
 
-  it("tells the app which thread the session now is, and to show the main thread", async () => {
+  it("tells the app which thread the session now is", async () => {
     show();
     await send("hello");
     expect(spies.onRootChange.mock.calls).toEqual([[NEW]]);
-    expect(spies.onViewChange.mock.calls).toEqual([[null]]);
   });
 
   it("starts a chat read-only, never asking for approval", async () => {
@@ -755,7 +748,6 @@ describe("composer: a message in an open session", () => {
     await send("next step");
     expect(requests()).toEqual([turnInput(ROOT, "next step")]);
     expect(spies.onRootChange).not.toHaveBeenCalled();
-    expect(spies.onViewChange.mock.calls).toEqual([[null]]);
     expect(composer().value).toBe("");
   });
 
@@ -798,13 +790,6 @@ describe("composer: a message in an open session", () => {
     expect(requests()).toEqual([]);
     // What was typed stays; nothing was sent, so nothing is cleared.
     expect(composer().value).toBe("  \n \t ");
-  });
-
-  it("opens the main thread again when a message is sent", async () => {
-    openRoot();
-    showRoot();
-    await send("go");
-    expect(spies.onViewChange.mock.calls).toEqual([[null]]);
   });
 });
 
@@ -946,7 +931,7 @@ describe("composer: while a turn runs", () => {
     showRoot();
     turnStarted();
     await click(stopButton()!);
-    expect(requests()).toEqual([["turn/interrupt", { threadId: ROOT }]]);
+    expect(requests()).toEqual([["turn/interrupt", { threadId: ROOT, turnId: "turn-1" }]]);
   });
 
   it("shows nothing when the interrupt itself fails", async () => {
@@ -1135,10 +1120,9 @@ describe("composer: each session has its own draft and its own send error", () =
         choice={CHOICE}
         onChoice={() => {}}
         rootId={rootId}
-        viewId={null}
         onRootChange={setRootId}
-        onViewChange={() => {}}
         onOpenFile={() => {}}
+        onOpenAgent={() => {}}
         rightOpen={false}
         onToggleRight={() => {}}
         onShowAgents={() => {}}
@@ -1237,7 +1221,7 @@ describe("composer: model picker", () => {
 });
 
 describe("composer: context in use", () => {
-  const status = () => all(".composer-status > span").map((s) => s.textContent).filter(Boolean);
+  const status = () => all(".composer-status > span:not(.context), .composer-status .context-btn > span").map((s) => s.textContent).filter(Boolean);
   const meter = () => one(".composer-status .meter");
 
   it("shows nothing before the first model request", () => {
@@ -1298,6 +1282,131 @@ describe("composer: context in use", () => {
   });
 });
 
+describe("composer: what the context holds", () => {
+  const button = () => one<HTMLButtonElement>(".composer-status .context-btn")!;
+  const popover = () => one(".context-menu");
+  const table = () => all(".context-table tr").map((r) => Array.from(r.children).map((c) => c.textContent));
+  const compactButton = () => screen.getByRole("button", { name: /Compact/ }) as HTMLButtonElement;
+  /** A request of 48,200 tokens, most of its input read from cache, in a session of three such requests. */
+  const reported = (window: number | null = 128_000, last: Partial<TokenUsageBreakdown> = {}) =>
+    emit("thread/tokenUsage/updated", {
+      threadId: ROOT,
+      turnId: "turn-1",
+      tokenUsage: {
+        last: { totalTokens: 48_200, inputTokens: 47_000, cachedInputTokens: 41_500, cacheWriteInputTokens: 0, outputTokens: 1_200, reasoningOutputTokens: 0, ...last },
+        total: { totalTokens: 131_000, inputTokens: 126_400, cachedInputTokens: 83_000, cacheWriteInputTokens: 0, outputTokens: 4_600, reasoningOutputTokens: 900 },
+        modelContextWindow: window,
+      },
+    } satisfies ThreadTokenUsageUpdatedNotification);
+
+  beforeEach(() => {
+    openRoot();
+    showRoot();
+  });
+
+  it("stays shut until the numbers in the status line are clicked", async () => {
+    reported();
+    expect(popover()).toBeNull();
+    expect(button().getAttribute("aria-expanded")).toBe("false");
+    await click(button());
+    expect(popover()).not.toBeNull();
+    expect(button().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("says how much of the window is used and how much is free", async () => {
+    reported();
+    await click(button());
+    expect(one(".context-head")!.textContent).toBe("48,200 of 128,000 tokens");
+    expect(one(".context-free")!.textContent).toBe("38% used · 79,800 free");
+    expect(one(".context-menu .meter i")!.style.width).toBe("38%");
+  });
+
+  it("splits the last request and the whole session the way the server reported them", async () => {
+    reported();
+    await click(button());
+    expect(table()).toEqual([
+      ["Last request"],
+      ["Input", "47,000"],
+      ["from cache", "41,500"],
+      ["Output", "1,200"],
+      ["Whole session"],
+      ["Input", "126,400"],
+      ["from cache", "83,000"],
+      ["Output", "4,600"],
+    ]);
+  });
+
+  it("adds cache writes and reasoning to the last request when there were any", async () => {
+    reported(128_000, { cacheWriteInputTokens: 5_500, reasoningOutputTokens: 640 });
+    await click(button());
+    expect(table().slice(0, 6)).toEqual([["Last request"], ["Input", "47,000"], ["from cache", "41,500"], ["written to cache", "5,500"], ["Output", "1,200"], ["reasoning", "640"]]);
+  });
+
+  it("says so when the model's window is not known, and shows no share of it", async () => {
+    reported(null);
+    await click(button());
+    expect(one(".context-head")!.textContent).toBe("48,200 tokens · this model's window is not known");
+    expect(one(".context-free")).toBeNull();
+    expect(one(".context-menu .meter")).toBeNull();
+  });
+
+  it("does not pretend to know what the tokens are spent on", async () => {
+    reported();
+    await click(button());
+    expect(one(".context-note")!.textContent).toBe("The provider reports these totals only: there is no split by tool, file or prompt.");
+  });
+
+  it("follows the numbers while it is open", async () => {
+    reported();
+    await click(button());
+    usageUpdated(96_000, 128_000);
+    expect(one(".context-head")!.textContent).toBe("96,000 of 128,000 tokens");
+  });
+
+  it("closes on Escape, on a click elsewhere and on a second click on the numbers", async () => {
+    reported();
+    await click(button());
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(popover()).toBeNull();
+    await click(button());
+    fireEvent.pointerDown(composer());
+    expect(popover()).toBeNull();
+    await click(button());
+    fireEvent.pointerDown(popover()!);
+    expect(popover()).not.toBeNull();
+    await click(button());
+    expect(popover()).toBeNull();
+  });
+
+  it("compacts the conversation on request and closes", async () => {
+    server["thread/compact/start"] = () => ({});
+    reported();
+    await click(button());
+    await click(compactButton());
+    expect(requests()).toEqual([["thread/compact/start", { threadId: ROOT }]]);
+    expect(popover()).toBeNull();
+  });
+
+  it("stays open and says why when compacting is refused", async () => {
+    server["thread/compact/start"] = () => {
+      throw new Error("nothing to compact");
+    };
+    reported();
+    await click(button());
+    await click(compactButton());
+    expect(within(popover()!).getByRole("alert").textContent).toBe("nothing to compact");
+    expect(compactButton().disabled).toBe(false);
+  });
+
+  it("does not offer to compact while a turn runs", async () => {
+    reported();
+    turnStarted();
+    await click(button());
+    expect(compactButton().disabled).toBe(true);
+    expect(compactButton().getAttribute("title")).toBe("Wait for the turn to finish");
+  });
+});
+
 // ---------------------------------------------------------------- transcript
 
 describe("transcript: messages", () => {
@@ -1334,6 +1443,23 @@ describe("transcript: messages", () => {
     expect(one(".msg.assistant code")!.textContent).toBe("answer");
   });
 
+  it("keeps what an answer had streamed when its turn is stopped before the answer was complete", () => {
+    turnStarted();
+    itemStarted(agentMessage("a1"));
+    messageDelta("a1", "Nửa **câu**");
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(one(".msg.assistant .md")!.textContent).toBe("Nửa câu");
+    expect(screen.getByRole("button", { name: "Copy the answer" })).toBeTruthy();
+  });
+
+  it("begins an answer's text again when its start comes a second time", () => {
+    itemStarted(agentMessage("a1"));
+    messageDelta("a1", "first try");
+    itemStarted(agentMessage("a1"));
+    messageDelta("a1", "second");
+    expect(texts(".msg.assistant .md")).toEqual(["second"]);
+  });
+
   it("ignores a delta for an item the thread does not have", () => {
     itemStarted(agentMessage("a1"));
     messageDelta("a-unknown", "lost");
@@ -1352,6 +1478,28 @@ describe("transcript: messages", () => {
     itemCompleted(agentMessage("a1", "two"));
     itemCompleted(userMessage("u2", "three"));
     expect(texts(".msg")).toEqual(["one", "two", "three"]);
+  });
+
+  // A provider may give every answer one id; the server passes it on as the item's id.
+  it("keeps both answers when the next turn's answer has the id of the last one", () => {
+    const inTurn = (turnId: string, method: "item/started" | "item/completed", item: ThreadItem) => emit(method, { threadId: ROOT, turnId, item });
+    itemCompleted(userMessage("u1", "first question"));
+    itemStarted(agentMessage("msg-1"));
+    itemCompleted(agentMessage("msg-1", "first answer"));
+    inTurn("turn-2", "item/completed", userMessage("u2", "second question"));
+    inTurn("turn-2", "item/started", agentMessage("msg-1"));
+    emit("item/agentMessage/delta", { threadId: ROOT, turnId: "turn-2", itemId: "msg-1", delta: "second…" });
+    expect(texts(".msg")).toEqual(["first question", "first answer", "second question", "second…"]);
+    inTurn("turn-2", "item/completed", agentMessage("msg-1", "second answer"));
+    expect(texts(".msg")).toEqual(["first question", "first answer", "second question", "second answer"]);
+  });
+
+  it("keeps two commands of one turn that were given one id", () => {
+    itemStarted(command("call-0", { command: "ls" }));
+    itemCompleted(command("call-0", { command: "ls" }));
+    itemStarted(command("call-0", { command: "pwd" }));
+    itemCompleted(command("call-0", { command: "pwd" }));
+    expect(texts(".turn-rows > details.act > summary .mono")).toEqual(["ls", "pwd"]);
   });
 
   it("shows the thread of the session it is switched to", () => {
@@ -1643,6 +1791,15 @@ describe("transcript: commands", () => {
     expect(output()).toBe("PASS a\nPASS b\n");
   });
 
+  it("says a command is stopped when its turn ended and it never completed", () => {
+    turnStarted();
+    itemStarted(command("c1", { status: "inProgress", exitCode: null }));
+    outputDelta("c1", "PASS a\n");
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(status()).toBe(" stopped");
+    expect(output()).toBe("PASS a\n");
+  });
+
   it("shows the output the server aggregated once the command is complete, and no status", () => {
     itemStarted(command("c1", { status: "inProgress", exitCode: null }));
     outputDelta("c1", "PASS a\n");
@@ -1663,11 +1820,12 @@ describe("transcript: commands", () => {
     expect(row().querySelector(".act-body")).toBeNull();
   });
 
-  it("says a command failed or was declined", () => {
-    itemCompleted(command("c1", { status: "failed", exitCode: 1 }));
-    expect(status()).toBe(" failed");
-    itemCompleted(command("c1", { status: "declined", exitCode: null }));
-    expect(status()).toBe(" declined");
+  it.each([
+    ["failed", 1],
+    ["declined", null],
+  ] as const)("says a command %s", (state, exitCode) => {
+    itemCompleted(command("c1", { status: state, exitCode }));
+    expect(status()).toBe(` ${state}`);
   });
 
   it("shows output that looks like HTML as text", () => {
@@ -1752,15 +1910,15 @@ describe("transcript: file changes", () => {
     expect(spies.onOpenFile.mock.calls).toEqual([["src/lib/store.ts"]]);
   });
 
-  it("says a change is being applied, and that it failed or was declined", () => {
+  it.each([
+    ["failed", ["failed"]],
+    ["declined", ["failed"]],
+    ["completed", []],
+  ] as const)("says a change is being applied, then how it ended: %s", (state, said) => {
     itemStarted(fileChange("f1", [change("a.ts", "update", EDIT_DIFF)], "inProgress"));
     expect(fileRows()).toEqual([["Edited", "a.ts", "+2", "-1", "applying…"]]);
-    itemCompleted(fileChange("f1", [change("a.ts", "update", EDIT_DIFF)], "failed"));
-    expect(fileRows()).toEqual([["Edited", "a.ts", "+2", "-1", "failed"]]);
-    itemCompleted(fileChange("f1", [change("a.ts", "update", EDIT_DIFF)], "declined"));
-    expect(fileRows()).toEqual([["Edited", "a.ts", "+2", "-1", "failed"]]);
-    itemCompleted(fileChange("f1", [change("a.ts", "update", EDIT_DIFF)], "completed"));
-    expect(fileRows()).toEqual([["Edited", "a.ts", "+2", "-1"]]);
+    itemCompleted(fileChange("f1", [change("a.ts", "update", EDIT_DIFF)], state));
+    expect(fileRows()).toEqual([["Edited", "a.ts", "+2", "-1", ...said]]);
   });
 
   it("groups the files of one change under their total, open", () => {
@@ -1789,6 +1947,18 @@ describe("transcript: file changes", () => {
     itemCompleted(fileChange("f2", [change("b.ts", "update", EDIT_DIFF)]));
     expect(all(".file-group")).toHaveLength(1);
     expect(groupSummary()).toEqual(["Edited 2 files", "+4", "-2"]);
+  });
+
+  it("keeps two changes to one file apart, and counts the file once", () => {
+    itemCompleted(fileChange("f1", [change("src/a.ts", "update", EDIT_DIFF)]));
+    itemCompleted(fileChange("f2", [change("src/a.ts", "update", "@@ -1 +1 @@\n-x\n+y\n")]));
+    expect(groupSummary()).toEqual(["Edited 1 file in 2 changes", "+3", "-2"]);
+    expect(fileRows()).toEqual([
+      ["Edited", "a.ts", "+2", "-1"],
+      ["Edited", "a.ts", "+1", "-1"],
+    ]);
+    itemCompleted(fileChange("f3", [change("src/b.ts", "add", "one\n")]));
+    expect(groupSummary()).toEqual(["Changed 2 files in 3 changes", "+4", "-2"]);
   });
 
   it("starts a new group after another kind of step", () => {
@@ -1839,11 +2009,15 @@ describe("transcript: other steps", () => {
   it("names a tool call by its server and tool, with its state while it is not complete", () => {
     itemStarted(tool("t1", { status: "inProgress" }));
     expect(said()).toBe("Tool github.search_issues inProgress");
-    itemCompleted(tool("t1", { status: "failed" }));
-    expect(said()).toBe("Tool github.search_issues failed");
     itemCompleted(tool("t1"));
     expect(row().querySelector(".mono")!.textContent).toBe("github.search_issues");
     expect(row().querySelector(".muted")).toBeNull();
+  });
+
+  it("says a tool call failed", () => {
+    itemStarted(tool("t1", { status: "inProgress" }));
+    itemCompleted(tool("t1", { status: "failed" }));
+    expect(said()).toBe("Tool github.search_issues failed");
   });
 
   it("shows a step it has no view for by its type, with the item as JSON to unfold", () => {
@@ -1860,7 +2034,7 @@ describe("transcript: other steps", () => {
     expect(said()).toBe("Sub-agent started /root/reviewer · gpt-5-mini");
     expect(row().getAttribute("title")).toBe("Watch this agent");
     fireEvent.click(row());
-    expect(spies.onViewChange.mock.calls).toEqual([[SUB]]);
+    expect(spies.onOpenAgent.mock.calls).toEqual([[SUB]]);
   });
 
   it("names a sub-agent without a path by its nickname and role, and leaves out a model it does not know", () => {
@@ -1883,7 +2057,7 @@ describe("transcript: other steps", () => {
     itemCompleted(collab("k1", { tool: "wait", receiverThreadIds: [SUB, "thread-sub-0000bb"], agentsStates: { [SUB]: { status: "running", message: null } } }));
     expect(texts(".turn-rows > .act.link")).toEqual(["wait Ada [reviewer] · running", "wait tester"]);
     fireEvent.click(all(".turn-rows > .act.link")[1]);
-    expect(spies.onViewChange.mock.calls).toEqual([["thread-sub-0000bb"]]);
+    expect(spies.onOpenAgent.mock.calls).toEqual([["thread-sub-0000bb"]]);
   });
 
   it("shows a collaboration call without a receiver by its tool and state", () => {
@@ -1893,7 +2067,7 @@ describe("transcript: other steps", () => {
     itemCompleted(collab("k1", { tool: "listAgents", status: "failed" }));
     expect(row().textContent).toBe("listAgents failed");
     fireEvent.click(row());
-    expect(spies.onViewChange).not.toHaveBeenCalled();
+    expect(spies.onOpenAgent).not.toHaveBeenCalled();
   });
 
   it("times a sub-agent step, a tool call and an unknown step like any other", () => {
@@ -2058,16 +2232,6 @@ describe("transcript: scrolling", () => {
     expect(scrollTo).toHaveBeenCalledTimes(2);
   });
 
-  it("scrolls when another thread is opened in the pane", async () => {
-    openRoot();
-    openSub();
-    showRoot();
-    itemCompleted(subAgent("s1", SUB));
-    scrollTo.mockClear();
-    await click(one(".turn-rows > .act.link")!);
-    expect(scrollTo).toHaveBeenCalled();
-  });
-
   it("does not scroll for what happens in another thread", () => {
     openRoot();
     openSub();
@@ -2075,6 +2239,80 @@ describe("transcript: scrolling", () => {
     scrollTo.mockClear();
     itemCompleted(command("c1"), SUB);
     expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  /** The reader moves the list: jsdom lays nothing out, so the three sizes are given. */
+  function scrolledTo(top: number) {
+    const list = one(".items")!;
+    for (const [name, value] of Object.entries({ scrollHeight: 1000, clientHeight: 300, scrollTop: top })) {
+      Object.defineProperty(list, name, { value, configurable: true });
+    }
+    fireEvent.scroll(list);
+  }
+
+  it("leaves the list where the reader scrolled up to, however much streams in", () => {
+    openRoot();
+    showRoot();
+    itemStarted(agentMessage("a1"));
+    scrolledTo(200);
+    scrollTo.mockClear();
+    messageDelta("a1", "one ");
+    itemCompleted(command("c1"));
+    void askApproval("command", 7, commandApproval());
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [652, 1],
+    [651, 0],
+  ])("follows the end again once the reader is back within 48 pixels of it (at %i of 700: %i)", (top, times) => {
+    openRoot();
+    showRoot();
+    itemStarted(agentMessage("a1"));
+    scrolledTo(200);
+    scrolledTo(top);
+    scrollTo.mockClear();
+    messageDelta("a1", "one ");
+    expect(scrollTo).toHaveBeenCalledTimes(times);
+  });
+
+  it("follows the end again when the reader sends a message", async () => {
+    openRoot();
+    showRoot();
+    itemCompleted(agentMessage("a1", "an answer"));
+    scrolledTo(200);
+    await send("next question");
+    scrollTo.mockClear();
+    itemCompleted(userMessage("u2", "next question"));
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens another session at its end, wherever the last one was left", () => {
+    const pane = (rootId: string) => (
+      <ChatPane
+        kind="code"
+        cwd="/work/app"
+        catalog={CATALOG}
+        choice={CHOICE}
+        onChoice={spies.onChoice}
+        rootId={rootId}
+        onRootChange={spies.onRootChange}
+        onOpenFile={spies.onOpenFile}
+        onOpenAgent={spies.onOpenAgent}
+        rightOpen={false}
+        onToggleRight={spies.onToggleRight}
+        onShowAgents={spies.onShowAgents}
+      />
+    );
+    openRoot();
+    threadStarted(thread("thread-other"));
+    itemCompleted(userMessage("u1", "theirs"), "thread-other");
+    const view = render(pane(ROOT));
+    itemCompleted(userMessage("u0", "mine"));
+    scrolledTo(200);
+    scrollTo.mockClear();
+    view.rerender(pane("thread-other"));
+    expect(scrollTo).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2106,6 +2344,69 @@ describe("approvals", () => {
     void askApproval("file", 8, fileApproval({ reason: "writes outside the workspace" }));
     expect(texts(".approval > div.small")).toEqual(["hcodex wants to change files", "writes outside the workspace"]);
     expect(one(".approval pre")).toBeNull();
+  });
+
+  it.each([
+    ["Windows PowerShell", `"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command 'git push origin main'`],
+    ["a POSIX shell", "/bin/zsh -lc 'git push origin main'"],
+  ])("shows the command as typed, without the %s wrapper, and the whole line as its tooltip", (_shell, line) => {
+    void askApproval("command", 7, commandApproval({ command: line }));
+    expect(one(".approval pre")!.textContent).toBe("git push origin main");
+    expect(one(".approval pre")!.getAttribute("title")).toBe(line);
+  });
+
+  it("has no tooltip for a command that has no wrapper", () => {
+    void askApproval("command", 7, commandApproval({ command: "git push" }));
+    expect(one(".approval pre")!.hasAttribute("title")).toBe(false);
+  });
+
+  it("names the host when what is asked is network access", () => {
+    void askApproval("command", 7, commandApproval({ command: null, networkApprovalContext: { host: "registry.npmjs.org", protocol: "https" } }));
+    expect(texts(".approval > div.small")).toEqual(["hcodex wants to reach:"]);
+    expect(one(".approval pre")!.textContent).toBe("registry.npmjs.org (https)");
+  });
+
+  it("names the file a change is about, from the change that came before the question", () => {
+    itemStarted(fileChange("f1", [change("src/lib/store.ts", "update", EDIT_DIFF)], "inProgress"));
+    void askApproval("file", 8, fileApproval());
+    expect(texts(".approval > div.small")).toEqual(["hcodex wants to change a file:"]);
+    expect(one(".approval pre")!.textContent).toBe("src/lib/store.ts");
+  });
+
+  it("lists the files of a change, and only counts those past the sixth", () => {
+    const paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts"];
+    itemStarted(fileChange("f1", paths.map((p) => change(p, "update", EDIT_DIFF)), "inProgress"));
+    void askApproval("file", 8, fileApproval());
+    expect(texts(".approval > div.small")).toEqual(["hcodex wants to change 8 files:"]);
+    expect(one(".approval pre")!.textContent).toBe("a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n… and 2 more");
+  });
+
+  it("lists the change the question is about, not another one", () => {
+    itemCompleted(fileChange("f0", [change("earlier.ts", "update", EDIT_DIFF)]));
+    itemStarted(fileChange("f1", [change("asked.ts", "update", EDIT_DIFF), change("too.ts", "add", "x\n")], "inProgress"));
+    itemStarted(command("f2"));
+    void askApproval("file", 8, fileApproval());
+    expect(one(".approval pre")!.textContent).toBe("asked.ts\ntoo.ts");
+  });
+
+  it("takes the newer of two changes that were given one id", () => {
+    itemCompleted(fileChange("f1", [change("first.ts", "update", EDIT_DIFF)]));
+    itemStarted(fileChange("f1", [change("second.ts", "update", EDIT_DIFF)], "inProgress"));
+    void askApproval("file", 8, fileApproval());
+    expect(one(".approval pre")!.textContent).toBe("second.ts");
+  });
+
+  it("says what Allow for session would grant when the change asks for a folder", () => {
+    void askApproval("file", 8, fileApproval({ grantRoot: "/work/shared" }));
+    expect(texts(".approval > div.small")).toEqual(["hcodex wants to change files", "Allow for session lets it write under /work/shared without asking again."]);
+  });
+
+  it("keeps the end of the list in view when the question takes room from it", () => {
+    itemStarted(command("c1"));
+    scrollTo.mockClear();
+    void askApproval("command", 7, commandApproval());
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+    expect(scrollTo.mock.contexts[0]).toBe(one(".items"));
   });
 
   it.each([
@@ -2180,198 +2481,5 @@ describe("approvals: before a session is open", () => {
     show();
     void askApproval("command", 7, commandApproval());
     expect(all(".approval")).toHaveLength(0);
-  });
-});
-
-// ---------------------------------------------------------------- watching a sub-agent
-
-describe("watching a sub-agent", () => {
-  const TASK = turn("turn-s1", { status: "completed", items: [userMessage("su1", "Review the diff of src/lib/store.ts"), agentMessage("sa1", "Looks right.")] });
-
-  /** A session whose sub-agent is open in the pane, its saved history loaded. */
-  async function watch(sub: Partial<Thread> = {}, init: Init = {}) {
-    openRoot({ name: "Main work" });
-    openSub(sub);
-    saved[SUB] = thread(SUB, { parentThreadId: ROOT, model: "gpt-5-mini", turns: [TASK], ...sub });
-    const view = showRoot({ viewId: SUB, ...init });
-    await settle();
-    return view;
-  }
-
-  it("asks for the agent's saved history when it is opened, and shows it", async () => {
-    await watch();
-    expect(requests()).toEqual([["thread/read", { threadId: SUB, includeTurns: true }]]);
-    expect(texts(".msg.user")).toEqual(["Review the diff of src/lib/store.ts"]);
-    expect(texts(".msg.assistant .md")).toEqual(["Looks right."]);
-  });
-
-  it("does not ask again once the history is loaded", async () => {
-    await watch();
-    itemCompleted(command("sc1"), SUB);
-    turnStarted(SUB, "turn-s2");
-    await settle();
-    expect(requests()).toHaveLength(1);
-  });
-
-  it("keeps what arrived live after the saved history", async () => {
-    openRoot();
-    openSub();
-    itemCompleted(agentMessage("sa2", "Live answer"), SUB);
-    saved[SUB] = thread(SUB, { parentThreadId: ROOT, turns: [TASK] });
-    showRoot({ viewId: SUB });
-    await settle();
-    expect(texts(".msg.assistant .md")).toEqual(["Looks right.", "Live answer"]);
-  });
-
-  it("shows what is there when the agent has no saved history", async () => {
-    openRoot();
-    openSub();
-    itemCompleted(agentMessage("sa2", "Live answer"), SUB);
-    showRoot({ viewId: SUB });
-    await settle();
-    expect(requests()).toEqual([["thread/read", { threadId: SUB, includeTurns: true }]]);
-    expect(texts(".msg.assistant .md")).toEqual(["Live answer"]);
-    expect(errorText()).toBeUndefined();
-  });
-
-  it("does not ask for the history of the main thread", async () => {
-    openRoot();
-    showRoot();
-    await settle();
-    expect(requests()).toEqual([]);
-  });
-
-  it("names the agent and its model in the header, as watch only", async () => {
-    await watch({ agentNickname: "Ada", agentRole: "reviewer" });
-    expect(title()).toBe("Ada [reviewer] · gpt-5-mini · watch only");
-  });
-
-  it("shows a question mark for a model it does not know", async () => {
-    await watch({ agentRole: "tester", model: null });
-    expect(title()).toBe("tester · ? · watch only");
-  });
-
-  it("goes back to the main thread from the header", async () => {
-    await watch();
-    fireEvent.click(screen.getByRole("button", { name: "Main" }));
-    expect(spies.onViewChange.mock.calls).toEqual([[null]]);
-    expect(title()).toBe("Main work");
-    expect(screen.queryByRole("button", { name: "Main" })).toBeNull();
-  });
-
-  it("has no back button on the main thread", () => {
-    openRoot();
-    showRoot();
-    expect(screen.queryByRole("button", { name: "Main" })).toBeNull();
-  });
-
-  it("cannot send: the composer is off and says where to write", async () => {
-    await watch();
-    expect(composer().disabled).toBe(true);
-    expect(composer().placeholder).toBe("Watching a sub-agent. Go back to Main to send a message.");
-    expect(one(".composer")!.classList.contains("disabled")).toBe(true);
-    expect(sendButton()!.disabled).toBe(true);
-  });
-
-  it("sends nothing even if Enter reaches the composer", async () => {
-    await watch();
-    const before = requests().length;
-    await press({ key: "Enter" });
-    expect(requests()).toHaveLength(before);
-  });
-
-  it("can write again after going back to the main thread", async () => {
-    await watch();
-    fireEvent.click(screen.getByRole("button", { name: "Main" }));
-    expect(composer().disabled).toBe(false);
-    await send("thanks");
-    expect(last(requests())).toEqual(turnInput(ROOT, "thanks"));
-  });
-
-  it("keeps what was typed for the main thread while the agent is watched", async () => {
-    openRoot();
-    openSub();
-    showRoot();
-    itemCompleted(subAgent("s1", SUB));
-    type("bản nháp chưa gửi");
-    await click(one(".turn-rows > .act.link")!);
-    expect(composer().disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Main" }));
-    expect(composer().value).toBe("bản nháp chưa gửi");
-    expect(sendButton()!.disabled).toBe(false);
-  });
-
-  it("says so when the agent has produced nothing, instead of the welcome", async () => {
-    openRoot();
-    openSub();
-    showRoot({ viewId: SUB });
-    await settle();
-    expect(one(".items-inner")!.textContent).toBe("Nothing from this agent yet.");
-    expect(one(".welcome")).toBeNull();
-  });
-
-  it("shows the agent as working while it runs, whatever the main thread does", async () => {
-    await watch();
-    expect(one(".working")).toBeNull();
-    turnStarted(ROOT);
-    expect(one(".working")).toBeNull();
-    turnStarted(SUB, "turn-s2");
-    expect(one(".working")).not.toBeNull();
-    turnCompleted(SUB);
-    expect(one(".working")).toBeNull();
-  });
-
-  it("still stops the main thread's turn from there", async () => {
-    await watch();
-    turnStarted(ROOT);
-    await click(stopButton()!);
-    expect(last(requests())).toEqual(["turn/interrupt", { threadId: ROOT }]);
-  });
-
-  it("shows the agent's own failure, and keeps the main thread's for the main thread", async () => {
-    await watch();
-    turnFailed(ROOT, "main failed");
-    expect(errorText()).toBeUndefined();
-    turnFailed(SUB, "reviewer crashed");
-    expect(errorText()).toBe("reviewer crashed");
-    fireEvent.click(screen.getByRole("button", { name: "Main" }));
-    expect(errorText()).toBe("main failed");
-  });
-
-  it("shows the agent's own task list", async () => {
-    await watch();
-    turnStarted(SUB, "turn-s2");
-    planUpdated([{ step: "Read the diff", status: "inProgress" }], { threadId: SUB, turnId: "turn-s2" });
-    planUpdated([{ step: "Main's step", status: "pending" }], { threadId: ROOT, turnId: "turn-1" });
-    expect(texts(".plan-step")).toEqual(["Read the diff"]);
-  });
-
-  it("keeps showing the questions and the context of the whole session", async () => {
-    await watch({ agentRole: "reviewer" });
-    usageUpdated(12_345, 100_000);
-    void askApproval("command", 7, commandApproval({ threadId: SUB, command: "git push" }));
-    expect(one(".approval pre")!.textContent).toBe("git push");
-    expect(one(".composer-status")!.textContent).toContain("12k tokens");
-  });
-
-  it("opens a sub-agent from its line in the main transcript", async () => {
-    openRoot();
-    openSub({ agentRole: "reviewer" });
-    saved[SUB] = thread(SUB, { parentThreadId: ROOT, agentRole: "reviewer", model: "gpt-5-mini", turns: [TASK] });
-    showRoot();
-    itemCompleted(subAgent("s1", SUB));
-    await click(one(".turn-rows > .act.link")!);
-    expect(title()).toBe("/root/reviewer · gpt-5-mini · watch only");
-    expect(texts(".msg.user")).toEqual(["Review the diff of src/lib/store.ts"]);
-  });
-
-  it("falls back to the session's title for a watched thread the store does not know", async () => {
-    openRoot({ name: "Main work" });
-    showRoot({ viewId: "thread-gone" });
-    await settle();
-    expect(title()).toBe("Main work");
-    expect(one(".items-inner")!.textContent).toBe("Nothing from this agent yet.");
-    expect(composer().disabled).toBe(true);
-    expect(requests()).toEqual([]);
   });
 });

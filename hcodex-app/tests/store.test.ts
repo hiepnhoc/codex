@@ -131,6 +131,7 @@ const meta = (id: string, over: Partial<ThreadMeta> = {}): ThreadMeta => ({
   turnId: null,
   lastTurnMs: null,
   activity: "",
+  directInput: null,
   known: true,
   historyLoaded: false,
   ...over,

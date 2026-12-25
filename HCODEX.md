@@ -495,7 +495,7 @@ irm https://github.com/hiepnhoc/codex/releases/latest/download/install.ps1 | iex
 
 Installer tải asset + `.sha256`, kiểm checksum, backup binary cũ vào `~/.hcodex/backup`, cài
 vào `~/.hcodex/bin` (Mac symlink sang `~/.cargo/bin` hoặc `~/.local/bin`; Windows thêm
-`%USERPROFILE%\.hcodexin` vào PATH user), xoá `models_cache*.json`. Trên Windows, exe đang
+`%USERPROFILE%\.hcodex\bin` vào PATH user), xoá `models_cache*.json`. Trên Windows, exe đang
 chạy được rename thành `.old` rồi mới ghi exe mới (nên *Update now* từ trong hcodex vẫn được).
 
 Tự cập nhật: hcodex (bản release, không phải `0.0.0`) check
@@ -905,6 +905,224 @@ Test: 63 ca mới, cả app 1944 → 2007 (`scripts/harness-unit.sh app`), `tsc`
 
 Chưa thử: trong cửa sổ Tauri thật, và các đường thất bại (gửi lỗi, mở session lỗi) trên server thật; chúng chỉ được phủ bằng test với server giả.
 
+### Tab Agents và popover Context (25/12/2026)
+
+Chốt với user trước khi làm: sub-agent phải **xem được và nhắn được**; một tab Agents duy nhất
+(danh sách + luồng của agent đang chọn); cây agent chuyển hẳn vào tab đó, pane Tasks giữ nguyên.
+
+**Tab Agents** (`src/components/AgentsPane.tsx`, kind `agents` trong `lib/panes.ts`):
+
+| Phần | Cách làm |
+|---|---|
+| Danh sách chỉ gồm sub-agent (Main đã ở cột giữa), thụt theo độ sâu, kèm trạng thái · model · thời gian và việc đang làm | `useAgentRows(rootId)`, bỏ dòng `depth 0` |
+| Chọn một agent thì bên cạnh (khung rộng từ 560px) hoặc bên dưới (khung hẹp) hiện luồng của nó, cùng thành phần `Transcript` với cột giữa | container query trên `.agents-pane`; hướng xếp đặt ở `.agents-split` bên trong, vì một container không tự đổi kiểu của chính nó |
+| Ô nhắn cho agent đang chọn | `messageAgent(threadId, text)` trong `lib/store.ts`, xem bảng dưới |
+| Nút Stop khi agent đang chạy **hoặc đang chờ duyệt lệnh** | `interrupt(threadId)` |
+| Tab tự được thêm (nằm sau tab đang xem, không giật tab) khi phiên Code có sub-agent đầu tiên; `⇧⌘A` / `Ctrl+Shift+A` mở nó; bấm dòng "Sub-agent started" ở cột giữa mở đúng agent đó | `App.tsx`: `addPane`, `showAgents`, `openAgent` |
+| Ở chế độ Chat (không có tab) cột phải hiện luôn Agents | `RightPane.tsx` |
+
+Bỏ đi: thành phần `AgentTree` dưới đáy cột phải, và chế độ "xem một sub-agent ở cột giữa" (cột
+giữa giờ luôn là Main, nên ô nhập ở đó không bao giờ bị khoá).
+
+Nhắn cho sub-agent đi đường nào là do app-server quyết, không phải app:
+
+| Agent | Gửi bằng | Agent nhận khi nào |
+|---|---|---|
+| Thread nhận input trực tiếp (`Thread.canAcceptDirectInput`; thiếu field thì đoán: không phải con có `path`) | đang chạy: `turn/steer`; đang nghỉ: `turn/start` | ngay |
+| Sub-agent của multi-agent v2 (cha điều khiển nó) | `thread/inject_items` với một item `agent_message` từ `/root` tới `path` của agent | đang chạy: ở **bước kế** của nó; đang nghỉ: khi Main đánh thức nó lần tới |
+| Agent đã đóng hoặc không còn nạp | không gửi; ô nhập khoá kèm lý do | — |
+
+`turn/start` và `turn/steer` thẳng vào một sub-agent v2 bị app-server từ chối ("direct app-server
+input is not allowed for multi-agent v2 sub-agents"), nên thư là đường duy nhất. Thư chỉ **xếp
+hàng**: nó không tự đánh thức một agent đang nghỉ (muốn vậy phải sửa lõi). Vì thế ô nhập ghi rõ
+dưới nó thư sẽ được đọc lúc nào, và thư đã gửi hiện trong luồng với chú thích "Sent as mail". Gửi
+thất bại thì chữ quay lại ô nhập kèm lý do của server. Bản nháp và thư giữ riêng cho từng agent.
+
+`interrupt` trước đây gửi thiếu `turnId` (app-server đòi có; chuỗi rỗng nghĩa là "ngắt lượt đang
+khởi động"). Giờ gửi `turnId` của lượt đang chạy, hoặc `""` khi `turn/start` chưa trả về.
+
+**Popover Context** (`src/components/ContextMeter.tsx`): dòng "31k tokens · 3%" dưới ô nhập giờ
+là một nút. Bấm mở bảng: đã dùng / cửa sổ, còn trống, "Last request" (input, từ cache, ghi cache,
+output, reasoning) và "Whole session", cùng nút **Compact now** (`thread/compact/start`, khoá khi
+đang chạy). App-server chỉ báo tổng (`thread/tokenUsage/updated`), **không** tách theo tool, file
+hay prompt, và popover ghi đúng câu đó thay vì bịa ra một phép chia.
+
+Test: `tests/AgentsPane.ui.test.tsx` (32 ca), `messageAgent` / `interrupt` / `compactThread` trong
+`tests/store-wiring.test.tsx`, 11 ca popover trong `tests/ChatPane.ui.test.tsx`.
+
+Thử trên app chạy trong trình duyệt với app-server thật (Windows, Main `deepseek-3.2` qua hibox,
+sub-agent `claude-sonnet-5-5`, binary 24/12):
+
+- Popover hiện đúng số thật: `31,394 of 950,000 tokens`, `3% used · 918,606 free`.
+- Sub-agent đầu tiên xuất hiện thì tab Agents tự có, tab đang xem (Files) không đổi.
+- Thư gửi lúc sub-agent đang chạy lệnh được nó đọc ở bước kế: báo cáo của nó kết thúc bằng đúng
+  từ được dặn trong thư.
+- Lần chạy thật bắt được ba lỗi test jsdom không thấy, đã sửa cả ba: ở khung hẹp danh sách chiếm
+  hết bề ngang và luồng của agent bị ép về 0px (sửa bằng `.agents-split`); agent đang chờ duyệt
+  lệnh không có nút Stop; lệnh của một sub-agent bị cha ngắt ghi "running…" và đếm giờ mãi, vì
+  lệnh bị ngắt không nhận `item/completed`. Giờ khi một thread về nghỉ (`turn/completed`,
+  `thread/status/changed` sang trạng thái không chạy, `thread/closed`) thì mọi item dở của nó
+  được đóng (`settleItems` trong `lib/store.ts`): luồng ghi "stopped", pane Tasks thôi coi nó là
+  đang chạy. Item giữ nguyên `status` server gửi lần cuối; `item/completed` tới muộn vẫn thắng.
+
+Chưa thử: Stop trên một sub-agent thật (model không chịu sinh thêm agent để thử, xem hai kiểu rớt
+ở mục "Ngân sách nudge"); nhắn một agent nhận input trực tiếp; cửa sổ Tauri; bản sửa "stopped"
+trên server thật (chỉ có test với server giả). Còn lại sau lần thử: thư đã gửi nằm ở cuối luồng
+chứ không đúng chỗ theo thời gian; ô nhập của Main không gửi được khi Main đang chạy (hành vi có
+từ trước).
+
+### Trang Providers: thêm, sửa, xoá, đặt mặc định (26/12/2026)
+
+`src/components/ProvidersPage.tsx`, `ProviderEditor.tsx`, `src/lib/providers.ts`. Mọi thay đổi đi
+qua app-server (`modelProvider/config/write`, `modelProvider/default/set`, `config/value/write`);
+app không tự ghi `config.toml`.
+
+| Việc | Cách làm |
+|---|---|
+| Thêm / sửa | Tên, base URL (URL có query bị từ chối kèm lý do), key: dán thẳng hoặc tên biến môi trường (tên sai dạng như `9BAD` bị từ chối). Key dán được harness cất ở `<home>/provider-credentials/<id>.token`; `config.toml` chỉ có `auth.command` / `auth.args` |
+| Đặt mặc định | Ghi `model_provider`, rồi **chuyển luôn `model`** sang model đầu tiên provider đó liệt kê khi model cũ không có trong danh sách (như `/provider` của TUI). Provider không liệt kê model nào, hoặc không liệt kê được: `model` giữ nguyên và dòng ghi chú nói rõ |
+| Picker | Theo mặc định mới khi chưa mở session; đang mở session thì giữ lựa chọn, session mới kế tiếp mới theo; provider bị xoá thì picker rời nó |
+| Xoá | Bấm hai lần; key đã cất bị xoá theo |
+
+Lỗi tìm ra khi thử thật và đã sửa: Make default chỉ ghi `model_provider`, nên sau khi nạp lại
+picker hiện cặp "model của provider cũ / provider mới" và lượt đầu hỏng vì model không tồn tại.
+
+Thử thật (preview trong trình duyệt, app-server trên một home tạm với hai provider giả; không đụng
+`~/.hcodex`): thêm, sửa, dán một key giả (file token đúng nội dung, 0 lần xuất hiện trong
+`config.toml` và trong log), một lượt thật qua provider dùng key đã cất trả "pong", đặt mặc định,
+xoá; `config.toml` cuối giống hệt bản trước khi thử.
+
+Quan sát, chưa sửa: lần gọi `provider-credential` đầu tiên khi máy đang tải nặng có thể quá 5 giây
+(`DEFAULT_PROVIDER_AUTH_TIMEOUT_MS`), provider báo "no models returned" một lần; các lần sau
+0,1–0,2 giây.
+
+### Rà app để build và dùng được trên Windows và macOS (26/12/2026)
+
+Rà cả đường đi từ lúc bấm icon tới lúc gõ được câu đầu, trên hai hệ. Lỗi tìm ra và đã sửa:
+
+| Lỗi | Sửa |
+|---|---|
+| So hai đường dẫn bằng chuỗi. Trên Windows server trả `C:\work\app` còn app ghép bằng `/`: chat hiện trong tab Code như một workspace tên "chat", mở lại cùng thư mục bị coi là workspace khác, editor không nạp lại file đổi trên đĩa | `pathKey` / `samePath` (`src/lib/fs.ts`) |
+| Mở từ Dock, Start menu hay shortcut: thư mục khởi động là `/`, thư mục cài app hoặc `System32`, app mở luôn chỗ đó làm workspace và `fs/watch` báo lỗi | `pick_cwd` trả rỗng cho các chỗ đó; app mở workspace lần trước (localStorage `hcodex.workspace`, còn tồn tại mới dùng), không có thì thư mục home |
+| Windows: app-server kéo theo một cửa sổ console đen | `CREATE_NO_WINDOW` |
+| macOS mở từ Dock: `PATH` trơ trụi (không Homebrew, không `~/.cargo/bin`), MCP server và tool gọi theo tên không chạy | hỏi login shell một lần (`$SHELL -ilc env`, tối đa 3 giây) lấy `PATH`, `LANG`, `LC_*`; shell không trả lời thì chèn các thư mục quen thuộc lên trước |
+| Không khởi động được `hcodex`: màn hình lỗi không nói đã tìm ở đâu, không có lối ra | thông báo liệt kê chỗ đã tìm và nhắc `CODEX_BIN`; nút Restart |
+| Đóng app: app-server bị kill ngay | đóng stdin, chờ tối đa 1,5 giây, rồi mới kill |
+| Server cũ thoát muộn làm app báo "app-server exited" cho server mới | số thế hệ: sự kiện của server cũ bị bỏ |
+| `curl.exe -o /dev/null` trên Windows thoát mã 23, tab Browser báo trang không mở được | `NUL` (`nullDevice`) |
+| Trang trong webview tự chọn được binary và home khi gọi `start_server` | bỏ hai tham số; chỉ biến môi trường của tiến trình app quyết định |
+| Windows: `HOME` (Git Bash đặt) đứng trước `USERPROFILE` | `USERPROFILE` trước |
+| Bản release mang theo đường dẫn checkout của máy build làm chỗ tìm binary | chỉ bản debug tìm trong checkout |
+| `gen-protocol` xoá `src/protocol` rồi mới sinh: binary hỏng là mất type cũ và build dừng | sinh vào thư mục tạm rồi đổi chỗ; hỏng thì giữ type cũ kèm cảnh báo |
+| Git for Windows cài ngoài `C:\Program Files\Git`: Changes và tìm file hỏng, tab Changes lại ghi "Not a git repository" | lúc khởi động tìm `bash.exe` ở 4 chỗ (`locateGitBash`); khi git không hỏi được, tab Changes ghi "Could not read…" kèm nguyên văn lý do (cả "dubious ownership") |
+| Cửa sổ co nhỏ tới mức vỡ bố cục | `minWidth` 960, `minHeight` 600 |
+
+Một điều phải biết: type của giao thức sinh từ binary **đang cài**. `~/.hcodex/bin` trên máy bàn
+còn 0.1.7 (712 type v2), bản build hiện tại có 754. Nguồn app biên dịch được với cả hai, nhưng
+`tsc -p tests` chỉ sạch với type của bản mới: `CODEX_BIN=<bản mới> pnpm gen:protocol`.
+App build ra thì chạy được với `hcodex` 0.1.7 đang cài: sinh type của 0.1.7 ra so, mọi request app
+gửi đều có ở đó (113/114 method; cái thiếu là `account/organizationMessages/dismiss`, app không
+gọi), ba type của trang Providers giống hệt. Binary cũ chỉ thiếu phần harness mới sửa.
+
+Chưa làm: CSP của webview (`csp: null`), icon riêng (bundle còn icon mẫu của Tauri), ký số, mỗi
+lần mở là một app-server (chưa single-instance: cần thêm crate), kiểm phiên bản khi binary cài
+quá cũ, file log của app.
+
+### Dọn code thừa của app (26/12/2026)
+
+Mỗi mục đã kiểm tay rằng không còn ai dùng rồi mới xoá: nhánh `fileChange` của `ItemView` không
+bao giờ tới (file đổi do `FileGroup` vẽ) cùng CSS `.file-card` và prop `onOpenFile` của `ItemView`;
+`parseChoice`; `rpc.onAnyNotification`; prop `selected` của `FileTree` (luôn `null`); re-export
+`compact` và `monaco`; `@keyframes pulse` khai báo hai lần (bản sau thắng), `.dot.status-running.still`,
+`.chat-title .muted`; `public/tauri.svg`; `AgentTree.tsx` (tab Agents thay nó). `ModelPicker` dùng
+`choiceKey` thay cho chuỗi tự ghép. README của app viết lại theo trạng thái hiện tại, có bước build
+cho từng hệ.
+
+Để lại: 11 icon mẫu không dùng trong `src-tauri/icons` (thay cả bộ khi có icon riêng);
+`WorkspaceDiff.files` và `AccountState.signIn` (có test, chưa ai đọc); vài hàm trùng nhỏ (base64 ở
+`Terminal.tsx` và `fs.ts`).
+
+### Đi thử app thật, và câu trả lời bị ghi đè khi provider dùng trùng id (26/12/2026)
+
+Unit test chỉ kiểm được cái mình đã nghĩ tới. Lần này app được chạy thật trên một home tạm
+(`CODEX_HOME` riêng, hai provider giả trả lời theo từ khoá, app-server của bản build mới), đi
+hết một phiên: chạy lệnh, bấm Allow và Deny, ghi file, task list, sub-agent, nhắn cho sub-agent,
+mở lại phiên từ sidebar, một phiên Chat, các trang Plugins / Skills / MCP servers / Providers /
+Hibox, tab Files, editor, Terminal. Home thật `~/.hcodex` không bị đụng tới.
+
+Lỗi chỉ lộ ra khi đi thử, đã sửa và có test:
+
+| Lỗi | Sửa |
+|---|---|
+| Câu trả lời của lượt sau **ghi đè** câu trả lời của lượt trước, lượt sau thì trống. Server lấy id provider đặt cho message hay tool call làm id của item; provider đặt một id cho mọi message (hoặc đánh số call từ 0 ở mỗi response) cho ra hai item cùng id, mà store gộp theo `item.id` | `upsertItem` tìm theo lượt + id; id đó bắt đầu lại sau khi item đã xong, hoặc hoàn tất lần hai, là một item khác. Mỗi mục có `key` riêng cho React (`<turn>:<id>`, từ cái thứ hai thêm `#n`, đọc bằng `itemKey`). Text stream về đúng mục đang chạy. (Phần ghép với lịch sử viết ở đợt này là sai, xem mục review ngay dưới.) Item của một lượt còn dang dở trong lịch sử vẫn nhận `item/completed` tại chỗ |
+| Hai patch liền nhau vào cùng một file: hai dòng cùng `key` (React báo lỗi và có thể vẽ sai), nhóm ghi "Edited 2 files" | key theo mục + thứ tự; đếm theo file: "Edited 1 file in 2 changes" |
+| Thẻ xin phép hiện nguyên dòng bọc `"C:\\Windows\\…\\powershell.exe" -Command '…'` | hiện lệnh như transcript hiện (`displayCommand`); nguyên dòng nằm ở tooltip |
+| Thẻ xin phép sửa file không nói file nào | liệt kê file của đúng thay đổi đang hỏi (6 file đầu, còn lại đếm); có `grantRoot` thì nói rõ "Allow for session" cho ghi ở đâu |
+| Xin phép ra mạng hiện "(command)" | hiện host và giao thức |
+| Thẻ xin phép chiếm chỗ của danh sách: bước đang hỏi trôi khỏi màn hình | cuộn về cuối khi số thẻ đổi |
+| Trang Hibox bảo "thêm bằng `/provider` trong terminal" dù app đã có trang Providers | trỏ về trang Providers |
+
+Đã thấy chạy đúng trên app thật: khối Thinking với lệnh đang chạy, tab Tasks đếm Running /
+Finished, tab Changes tự bật khi agent ghi file ở thư mục không phải git, task list ba trạng
+thái, chip "1 subagent" mở tab Agents, transcript của sub-agent, thư gửi sub-agent ("Sent as
+mail"), Deny làm bước ghi "declined" và model được báo lại, Terminal là PowerShell đứng ở
+workspace, phiên Chat chỉ đọc nằm riêng ở History.
+
+Thấy mà chưa sửa: thời gian của một bước tính cả lúc chờ bấm Allow; transcript của sub-agent
+không hiện đề bài cha giao (với `multi_agent_v2` server chỉ phát `subAgentActivity` không kèm
+prompt, đề bài nằm trong tham số của tool call và trong một `agent_message` của thread con, cả hai
+không tới app: muốn hiện phải thêm ở app-server); mỗi lệnh khởi động lại exe 423 MB nên trên ổ đĩa đang bận mất 45–60
+giây một bước; task list biến mất khi lượt kế tiếp bắt đầu (nó thuộc về một lượt).
+
+Kiểm (máy bàn Windows, 26/12/2026): bộ test app 42 file / 2260 test xanh (trước đợt này 2007);
+`tsc` nguồn, kể cả `--noUnusedLocals --noUnusedParameters`, và `tsc -p tests` sạch; 4 phép đột
+biến (bỏ nhánh "item khác", bỏ lượt khỏi phép tìm, key file theo đường dẫn, key task theo id) đều
+làm test đỏ; vỏ Tauri `cargo test --lib` 65 xanh; `pnpm tauri build` ra `hcodex-app.exe`, MSI và
+bộ cài NSIS. Mở exe vừa build với một profile WebView2 tạm: cửa sổ "hcodex" hiện, app-server
+không kéo theo cửa sổ console, khởi động xong sau 6 giây (lần đầu, lúc ổ F: đang bận link, là 40,5
+giây), đóng cửa sổ thì app-server thoát theo trong vòng 3 giây. **macOS: chưa build và chưa chạy trên máy Mac với code
+này**; mới có unit test của các nhánh macOS, nên lần đầu build trên Mac phải đi thử lại.
+
+### Một lượt review độc lập trên code app, và mười hai chỗ nó chỉ ra (26/12/2026)
+
+Sau khi tự đi thử, toàn bộ code app chưa commit được giao cho một agent khác đọc lại, không kèm
+kết luận nào của người viết. Nó trả về mười hai điểm; từng điểm được đối chiếu với code server
+hoặc chạy thử trước khi sửa. Điểm nặng nhất bác luôn một thiết kế của chính đợt trước.
+
+| Thấy | Sửa |
+|---|---|
+| **Mở lại một phiên đang có trong app (hoặc mở một sub-agent ở tab Agents) thì mọi tin nhắn hiện hai lần.** Lịch sử của server tự đánh số message và reasoning (`item-1`, `item-2`, xem `thread_history.rs`), còn lúc chạy chúng mang id provider đặt, nên ghép theo id không bao giờ khớp. Id của lượt thì hai bên giống nhau | `setHistory` ghép theo **lượt**: lượt store đã có trọn (đã thấy `turn/started`, hoặc đã lấy từ lịch sử) giữ nguyên, kể cả text đã stream và giờ giấc; lượt chưa có lấy của lịch sử, theo thứ tự của lịch sử; lượt store chỉ thấy khúc cuối thì lấy của lịch sử rồi nối cái lịch sử chưa có |
+| Bấm Stop giữa câu trả lời: bong bóng **trống** (item được coi là xong nhưng text cuối không bao giờ tới) | giữ phần đã stream; nút copy chép đúng phần đó |
+| Thẻ xin phép ở lại sau khi lượt bị dừng; bấm vào là trả lời một câu hỏi không còn ai nghe | nghe `serverRequest/resolved` và gỡ đúng thẻ đó, không gửi trả lời; lượt kết thúc thì gỡ các thẻ của lượt đó |
+| `item/started` tới lần hai cho một item đang chạy (stream được thử lại): text mới nối vào text cũ | text bắt đầu lại |
+| Danh sách chat kéo về cuối ở **mỗi chữ** stream: đang cuộn lên đọc thì bị giật xuống | chỉ bám cuối khi người đọc đang ở cuối (trong 48 px); gửi tin hoặc mở phiên khác thì bám lại |
+| Dán key mới đè lên key đang lưu: file bị ghi rỗng trước, `chmod` hoặc lần ghi sau hỏng là provider **mất key** | file đã có: đóng quyền rồi ghi thẳng key mới một lần, hỏng thì key cũ còn nguyên; file mới vẫn rỗng → `chmod 600` → key, hỏng giữa chừng thì xoá file rỗng |
+| Xoá provider lúc không đọc được config: file key bị bỏ lại trên đĩa. Bỏ key đã lưu mà xoá file hỏng thì báo "The key was not changed" trong khi config đã đổi | xoá provider luôn xoá `<id>.token` (không có thì thôi); lỗi xoá file báo riêng: "Saved, but the stored key it no longer uses could not be deleted" |
+| Make default mà không liệt kê được model của provider: `model` cũ ở lại config, không ai nói | lời nhắc ghi rõ `The config still has model = "…"`; không đọc lại được config cũng nói |
+| Tên file có dấu bị git in thành `"ghi ch\303\272.txt"` (kèm cả ngoặc kép): ô tìm file và tab Changes hỏng với tên tiếng Việt. Tên có dấu cách thì dòng `+++` kèm một tab ở cuối, mở file từ tab Changes không được. "Không phải repo git" được nhận bằng chữ tiếng Anh của git | `git -c core.quotepath=off` ở `ls-files` và cả ba lệnh `diff`; bỏ tab cuối tên; header `diff --git` đo hai nửa thay vì tìm ` b/`; chạy với `LC_ALL=C`. Đã thử trên git thật với `ghi chú.txt` và `tiếng việt.md` |
+| Hai lần `start_server` chồng nhau (lệnh chạy ngoài luồng chính) để lại một app-server không ai quản | một khoá giữ suốt start và stop |
+| `rpc_send` chạy trên luồng vẽ cửa sổ và ghi thẳng vào stdin của server: server treo không đọc nữa là **cả cửa sổ đứng**, Stop cũng không lấy được khoá | mỗi server một luồng ghi riêng, `rpc_send` chỉ xếp dòng vào hàng (vẫn đúng thứ tự gửi) và trả về ngay; stop bỏ đầu gửi, luồng ghi tự đóng stdin; server treo thì bị kill sau 1,5 giây như cũ |
+| macOS: hỏi environment của login shell đọc tới **hết** output. File khởi động của shell để lại một chương trình chạy nền là chờ đủ 3 giây rồi mất luôn `PATH` | đọc tới dấu kết thứ hai thì thôi |
+
+Review không thấy lỗi ở: cách giữ key trong bộ nhớ và trong dòng ghi chú, form provider, thẻ xin
+phép, `platform.ts`, chọn thư mục mở đầu và tìm binary.
+
+Kiểm (máy bàn Windows, 26/12/2026, sau các sửa trên): bộ test app 42 file / **2287** test xanh
+(trước review 2260); `tsc` nguồn, kể cả `--noUnusedLocals --noUnusedParameters`, và `tsc -p tests`
+sạch. 11 phép đột biến ở store và khung chat đều làm test đỏ: lịch sử luôn thắng, quên lượt đã thấy
+bắt đầu, lượt thấy nửa chừng giữ của store, bỏ qua `serverRequest/resolved`, lượt xong không gỡ
+thẻ, gỡ cả thẻ của lượt khác, start lặp giữ text cũ, câu bị dừng mất text, luôn bám cuối, gửi tin
+không bám lại, đổi phiên không bám lại. Vỏ Tauri `cargo test --lib` **71** xanh (trước 65); 3 phép
+đột biến ở phép đọc tới dấu kết đều đỏ. `pnpm tauri build` ra lại exe, MSI và NSIS; mở exe mới trên
+home tạm với binary release của cây này: tới thư mục chat sau 4,5 giây (mọi request đi qua luồng
+ghi mới), con của nó là `msedgewebview2.exe` và `hcodex.exe`, đóng cửa sổ thì app-server thoát
+theo, stderr trống. Đi thử lại trên app-server của bản build mới: gửi một câu, sang phiên khác,
+quay lại, gửi câu thứ hai, sang phiên khác, quay lại: hai câu hỏi và hai câu trả lời (provider giả
+đặt một id cho cả hai) mỗi cái hiện đúng một lần.
+
+Chưa thử trên app thật, mới có unit test: Stop đúng lúc đang hỏi quyền, server treo không đọc
+stdin, hai lần start chồng nhau, và mọi nhánh macOS.
+
 ## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
 
 Đo lại 7 model trên bản có system prompt đầy đủ (chi tiết:
@@ -1042,15 +1260,14 @@ Running/Finished với badge Failed. Hai điều rút ra:
 
 | Việc | Cách làm trên Windows |
 |---|---|
-| hcodex | `install.ps1` của release → `%USERPROFILE%\.hcodexin` (0.1.3). Khi `hcodex.exe` đang chạy (app-server của app) thì installer rename nó thành `.old` rồi mới ghi |
+| hcodex | `install.ps1` của release → `%USERPROFILE%\.hcodex\bin` (0.1.3). Khi `hcodex.exe` đang chạy (app-server của app) thì installer rename nó thành `.old` rồi mới ghi |
 | Config, skill, role | Gói trên Mac: `cd ~/.hcodex && tar -chzf ~/hcodex-config.tgz config.toml *.config.toml AGENTS.md hooks.json agents skills rules provider-credentials jira.env proxy`, giải nén vào `%USERPROFILE%\.hcodex`, rồi đổi `/Users/hiepln/` → `C:/Users/<user>/`; riêng `~/.cargo/bin/hcodex` → `.hcodex/bin/hcodex.exe`, `uvx` → `uvx.exe`. Dấu `/` dùng được trong TOML và trong lệnh của Windows |
-| Provider | `cliproxy.acbs.tech` bị chặn từ mạng nhà (TCP 443 timeout). Dùng **Fusebox cài trên Windows** (`%LOCALAPPDATA%\Fuseboxusebox.exe`, config `%USERPROFILE%\.fusebox\config.yaml`, cùng cổng 8317) nên provider `hibox` trong config dùng y nguyên; account của Fusebox là file JSON trong `~/.fusebox`, login bằng `fusebox --config ... login <provider>`, xoá account = xoá file |
+| Provider | `cliproxy.acbs.tech` bị chặn từ mạng nhà (TCP 443 timeout). Dùng **Fusebox cài trên Windows** (`%LOCALAPPDATA%\Fusebox\fusebox.exe`, config `%USERPROFILE%\.fusebox\config.yaml`, cùng cổng 8317) nên provider `hibox` trong config dùng y nguyên; account của Fusebox là file JSON trong `~/.fusebox`, login bằng `fusebox --config ... login <provider>`, xoá account = xoá file |
 | Build app | Cần Visual Studio Build Tools 2022 (workload C++, cài bằng `winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`, ~4 GB trên C:) và toolchain `stable-x86_64-pc-windows-msvc` pin riêng cho `hcodex-app/src-tauri` (`rustup override set`). Vỏ Tauri compile ~3 phút, `pnpm tauri build` ra `…/release/bundle/nsis/hcodex_0.1.0_x64-setup.exe` |
-| App trên Windows | Terminal mở PowerShell; Changes/Files chạy script qua `C:/Program Files/Git/bin/bash.exe` (Git for Windows). `command/exec` của app-server **không tìm được program viết bằng dấu `\`**, phải dùng `/`; `bash.exe` theo PATH có thể trúng launcher WSL nên dùng đường dẫn tuyệt đối. Trang Proxies chỉ Accounts/Settings dùng được (start/stop là launchd) |
+| App trên Windows | Terminal mở PowerShell; Changes/Files chạy script qua `C:/Program Files/Git/bin/bash.exe` (Git for Windows). `command/exec` của app-server **không tìm được program viết bằng dấu `\`**, phải dùng `/`; `bash.exe` theo PATH có thể trúng launcher WSL nên dùng đường dẫn tuyệt đối. Trang Proxies không có trên Windows: sidebar ẩn nó vì start/stop là job launchd. Từ 26/12/2026 `bash.exe` được tìm ở 4 chỗ cài quen thuộc, xem "Rà app để build và dùng được trên Windows và macOS" |
 | Smoke | `CODEX_BIN=… node scripts/smoke-fs-process.mjs` qua hết trên Windows (fs/*, PTY PowerShell, resize, kill) |
 
-Lưu ý: ổ C: của máy bàn chỉ còn ~1 GB sau khi cài Build Tools, `gh run download` ghi zip tạm vào `%TEMP%` nên hết chỗ; đặt `TMP`/`TEMP` sang ổ khác khi tải artifact lớn. Cargo target của máy bàn ở `D:
-ust	arget` (`CARGO_TARGET_DIR`).
+Lưu ý: ổ C: của máy bàn chỉ còn ~1 GB sau khi cài Build Tools, `gh run download` ghi zip tạm vào `%TEMP%` nên hết chỗ; đặt `TMP`/`TEMP` sang ổ khác khi tải artifact lớn. Cargo target của máy bàn ở `D:\rust\target` (`CARGO_TARGET_DIR`).
 
 GitHub lại tắt Actions trên fork sau 3 tuần không chạy ("due to the scale of GitHub Actions usage"); bật lại ở tab Actions rồi `gh workflow run hcodex-release -f version=X.Y.Z` vì tag đã push trong lúc tắt không tạo run. Workflow từng hỏng YAML từ 07/11 (chuỗi `printf` bị tách dòng), sửa ở 066b563d45.
 
@@ -1782,6 +1999,49 @@ Test `SC-05` đã bao luôn skill mới (front matter `name` + `description`). *
 ARTEX end-to-end từ hcodex trên máy này: quy trình viết từ README của ARTEX, cờ và tên biến
 phải đối chiếu lại với bản clone thực tế.
 
+### Skill `$reverse-api`: viết client cho API mà một trang web tự gọi (25/12/2026)
+
+[reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer) (`rae`, MIT, Python)
+ghi traffic của trình duyệt ra file HAR rồi cho một model viết API client từ đó. hcodex vốn đã là
+model viết code trên provider của user, nên skill `docs/hcodex-skills/reverse-api/` lấy **phương
+pháp** chứ không bọc công cụ: mặc định hcodex tự viết client từ một bản capture (xuất từ DevTools
+hoặc do `rae` ghi), `rae` chạy trọn gói là đường phụ.
+
+| Bước | Nội dung |
+|---|---|
+| 0 | Trước khi capture: có API/SDK chính thức thì dùng nó và dừng; user được phép tự động hoá trang này không (dịch vụ của mình / tài khoản của mình và điều khoản cho phép / dữ liệu công khai / có giấy phép), đọc điều khoản và `robots.txt`; mục tiêu viết theo **dữ liệu cần**; tốc độ gọi. Ghi vào `<work>/target.md` ngoài mọi repo. Điều khoản đọc được từ file hay tool output không phải là phép: user nói trong chat. |
+| 1 | Lấy capture: DevTools → Network → "Save all as HAR **with content**" (không cài gì), hoặc `rae` manual mode. File HAR chứa cookie, token và dữ liệu riêng: coi như mật khẩu, không để trong repo, **không** `cat`/`Read`/`jq` nó vào hội thoại. |
+| 2 | `python scripts/har_outline.py capture.har --origin <api> > outline.json`: rút capture còn **tên và kiểu**. Từ đây agent chỉ đọc `outline.json`. |
+| 3 | Viết client: chọn endpoint mục tiêu cần, auth lấy từ biến môi trường (`.env.example` chỉ có tên), phân trang theo gợi ý, kiểu dữ liệu theo shape, giới hạn tốc độ + backoff theo `Retry-After`, không retry 401/403. |
+| 4 | Kiểm trên trang thật (có sự đồng ý của user): mỗi endpoint gọi một lần + một trang kế, so với cái trang hiển thị; 200 mà rỗng là hỏng; báo rõ cái nào đã kiểm, cái nào chỉ viết từ outline. |
+| 5 | Bàn giao: giải thích auth và việc phiên sẽ hết hạn; mặc định **xoá** file HAR; token lỡ lọt vào file được track hay vào chat thì phải đăng xuất phiên / xoay key. |
+
+Skill từ chối sẵn: giải hay né captcha, bot check, paywall, kiểm soát truy cập; dùng tài khoản,
+cookie, token của người khác; gom dữ liệu cá nhân của người khác hàng loạt; xoay IP hay giả
+fingerprint; dội request. Trang chặn tự động hoá thì đó là câu trả lời: báo user và dừng.
+
+`scripts/har_outline.py` (chỉ thư viện chuẩn) là lý do đường mặc định an toàn với provider: model
+không bao giờ thấy giá trị nào của capture. Nó in ra cho từng endpoint method, path (số, uuid,
+token thành `{id}`; chỗ nhận từ ba giá trị trở lên **với câu trả lời cùng hình dạng** thành
+`{var}`, nên `/users/alice|bob|carol/profile` gộp còn `/api/users`, `/api/jobs`, `/api/teams`
+thì không), số lần và status, tên + kiểu của query, tên header không phải của trình duyệt, body
+thành tên field + kiểu (`"tags?"` là field có lúc thiếu, `{"{key}": …}` là map khoá bằng id),
+operation GraphQL theo tên, gợi ý phân trang; mục `auth` nêu **loại** credential, tên header và
+cookie, request giống login. Trước khi in nó dò lại: credential nào của capture mà xuất hiện
+trong kết quả (dưới dạng tên field hay một đoạn path) thì thoát mã 3 và không in gì.
+
+Test: khu `SS` (`scripts/harness-tests/test_skill_scripts_unit.py`, 12 ca, không cần binary, nằm
+trong `scripts/harness-unit.sh py`): dựng một capture có giá trị đánh dấu ở mọi chỗ một giá trị
+có thể nằm (bearer, cookie, CSRF, key trên query, mật khẩu trong form, số thẻ, tên, địa chỉ, câu
+tìm kiếm), chạy script như một chương trình và tìm các giá trị đó trong kết quả. `SC-05` bao
+front matter của skill mới.
+
+Cài: `cp -R docs/hcodex-skills/reverse-api ~/.hcodex/skills/` (PowerShell:
+`Copy-Item -Recurse -Force docs\hcodex-skills\reverse-api "$env:USERPROFILE\.hcodex\skills\"`).
+**Chưa** chạy skill với model, chưa chạy `rae` trên máy này: lệnh và tên field của `rae` chép từ
+README và skill của chính nó (mà không chạy code của nó), phải đối chiếu lại với `--help`. Phần
+đã kiểm là script và 12 test của nó.
+
 ## Memory + RAG cho repo lớn: OpenViking (07/10/2026)
 
 > **Trạng thái 21/11/2026: đã gỡ.** Server OpenViking không còn trên máy từ khoảng 6/11 (không
@@ -1999,49 +2259,6 @@ root key, nhưng chưa dùng; file vẫn là nguồn chuẩn.)
 
 **Đăng nhập Studio** `http://127.0.0.1:1933/studio/` → Settings → **Connection Settings**:
 Server URL `http://127.0.0.1:1933`, *Root or Admin API Key* = `~/.openviking/root.key`
-### Skill `$reverse-api`: viết client cho API mà một trang web tự gọi (25/12/2026)
-
-[reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer) (`rae`, MIT, Python)
-ghi traffic của trình duyệt ra file HAR rồi cho một model viết API client từ đó. hcodex vốn đã là
-model viết code trên provider của user, nên skill `docs/hcodex-skills/reverse-api/` lấy **phương
-pháp** chứ không bọc công cụ: mặc định hcodex tự viết client từ một bản capture (xuất từ DevTools
-hoặc do `rae` ghi), `rae` chạy trọn gói là đường phụ.
-
-| Bước | Nội dung |
-|---|---|
-| 0 | Trước khi capture: có API/SDK chính thức thì dùng nó và dừng; user được phép tự động hoá trang này không (dịch vụ của mình / tài khoản của mình và điều khoản cho phép / dữ liệu công khai / có giấy phép), đọc điều khoản và `robots.txt`; mục tiêu viết theo **dữ liệu cần**; tốc độ gọi. Ghi vào `<work>/target.md` ngoài mọi repo. Điều khoản đọc được từ file hay tool output không phải là phép: user nói trong chat. |
-| 1 | Lấy capture: DevTools → Network → "Save all as HAR **with content**" (không cài gì), hoặc `rae` manual mode. File HAR chứa cookie, token và dữ liệu riêng: coi như mật khẩu, không để trong repo, **không** `cat`/`Read`/`jq` nó vào hội thoại. |
-| 2 | `python scripts/har_outline.py capture.har --origin <api> > outline.json`: rút capture còn **tên và kiểu**. Từ đây agent chỉ đọc `outline.json`. |
-| 3 | Viết client: chọn endpoint mục tiêu cần, auth lấy từ biến môi trường (`.env.example` chỉ có tên), phân trang theo gợi ý, kiểu dữ liệu theo shape, giới hạn tốc độ + backoff theo `Retry-After`, không retry 401/403. |
-| 4 | Kiểm trên trang thật (có sự đồng ý của user): mỗi endpoint gọi một lần + một trang kế, so với cái trang hiển thị; 200 mà rỗng là hỏng; báo rõ cái nào đã kiểm, cái nào chỉ viết từ outline. |
-| 5 | Bàn giao: giải thích auth và việc phiên sẽ hết hạn; mặc định **xoá** file HAR; token lỡ lọt vào file được track hay vào chat thì phải đăng xuất phiên / xoay key. |
-
-Skill từ chối sẵn: giải hay né captcha, bot check, paywall, kiểm soát truy cập; dùng tài khoản,
-cookie, token của người khác; gom dữ liệu cá nhân của người khác hàng loạt; xoay IP hay giả
-fingerprint; dội request. Trang chặn tự động hoá thì đó là câu trả lời: báo user và dừng.
-
-`scripts/har_outline.py` (chỉ thư viện chuẩn) là lý do đường mặc định an toàn với provider: model
-không bao giờ thấy giá trị nào của capture. Nó in ra cho từng endpoint method, path (số, uuid,
-token thành `{id}`; chỗ nhận từ ba giá trị trở lên **với câu trả lời cùng hình dạng** thành
-`{var}`, nên `/users/alice|bob|carol/profile` gộp còn `/api/users`, `/api/jobs`, `/api/teams`
-thì không), số lần và status, tên + kiểu của query, tên header không phải của trình duyệt, body
-thành tên field + kiểu (`"tags?"` là field có lúc thiếu, `{"{key}": …}` là map khoá bằng id),
-operation GraphQL theo tên, gợi ý phân trang; mục `auth` nêu **loại** credential, tên header và
-cookie, request giống login. Trước khi in nó dò lại: credential nào của capture mà xuất hiện
-trong kết quả (dưới dạng tên field hay một đoạn path) thì thoát mã 3 và không in gì.
-
-Test: khu `SS` (`scripts/harness-tests/test_skill_scripts_unit.py`, 12 ca, không cần binary, nằm
-trong `scripts/harness-unit.sh py`): dựng một capture có giá trị đánh dấu ở mọi chỗ một giá trị
-có thể nằm (bearer, cookie, CSRF, key trên query, mật khẩu trong form, số thẻ, tên, địa chỉ, câu
-tìm kiếm), chạy script như một chương trình và tìm các giá trị đó trong kết quả. `SC-05` bao
-front matter của skill mới.
-
-Cài: `cp -R docs/hcodex-skills/reverse-api ~/.hcodex/skills/` (PowerShell:
-`Copy-Item -Recurse -Force docs\hcodex-skills\reverse-api "$env:USERPROFILE\.hcodex\skills\"`).
-**Chưa** chạy skill với model, chưa chạy `rae` trên máy này: lệnh và tên field của `rae` chép từ
-README và skill của chính nó (mà không chạy code của nó), phải đối chiếu lại với `--help`. Phần
-đã kiểm là script và 12 test của nó.
-
 (để vào Users & Permissions: tạo user, copy/regenerate key), *User API Key* =
 `~/.openviking/user-default.key`, Account `default`, User `default`. Chưa điền key thì
 Home báo "Connection identity is unresolved".

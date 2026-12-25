@@ -9,7 +9,9 @@ import type { ModelProviderListResponse } from "../protocol/v2/ModelProviderList
 import type { ModelChoice } from "./store";
 
 /** hcodex falls back to this provider when `model_provider` is not set in config. */
-const HCODEX_DEFAULT_PROVIDER = "local-proxy";
+export const HCODEX_DEFAULT_PROVIDER = "local-proxy";
+/** The server lists it whatever the config says; hcodex offers it only as the configured default. */
+export const OPENAI_PROVIDER = "openai";
 const LIST_TIMEOUT_MS = 8000;
 
 export type ProviderModels = {
@@ -61,7 +63,7 @@ export async function loadCatalog(cwd: string): Promise<Catalog> {
     },
   ];
 
-  const rest = others.filter((p) => p.id !== defaultProvider && p.id !== "openai");
+  const rest = others.filter((p) => p.id !== defaultProvider && p.id !== OPENAI_PROVIDER);
   const listed = await Promise.all(
     rest.map((p) =>
       listModels(p.id).then(
@@ -79,9 +81,5 @@ export async function loadCatalog(cwd: string): Promise<Catalog> {
   };
 }
 
+/** One string per provider and model pair: the two never run together, whatever characters they hold. */
 export const choiceKey = (c: ModelChoice) => `${c.provider}\u0000${c.model}`;
-
-export function parseChoice(key: string): ModelChoice {
-  const [provider, model] = key.split("\u0000");
-  return { provider, model: model ?? "" };
-}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Catalog } from "../lib/models";
+import { choiceKey, type Catalog } from "../lib/models";
 import type { ModelChoice } from "../lib/store";
 import { Icon } from "./Icon";
 
@@ -105,7 +105,7 @@ export function ModelPicker({ catalog, value, onChange }: Props) {
           </div>
           <div className="model-list" role="listbox" ref={listRef}>
             {options.map((o, i) => (
-              <div key={`${o.provider}\u0000${o.model}`}>
+              <div key={choiceKey(o)}>
                 {(i === 0 || options[i - 1].provider !== o.provider) && <div className="model-group">{o.provider}</div>}
                 <div
                   role="option"

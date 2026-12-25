@@ -3,13 +3,13 @@ import { rpc } from "../lib/rpc";
 import type { Catalog } from "../lib/models";
 import type { ListMcpServerStatusResponse } from "../protocol/v2/ListMcpServerStatusResponse";
 import type { McpServerStatus } from "../protocol/v2/McpServerStatus";
-import type { ModelProviderListResponse } from "../protocol/v2/ModelProviderListResponse";
 import type { PluginListResponse } from "../protocol/v2/PluginListResponse";
 import type { PluginSummary } from "../protocol/v2/PluginSummary";
 import type { SkillMetadata } from "../protocol/v2/SkillMetadata";
 import type { SkillsListResponse } from "../protocol/v2/SkillsListResponse";
 import { HiboxPage } from "./HiboxPage";
 import { Icon } from "./Icon";
+import { ProvidersPage } from "./ProvidersPage";
 import { ProxiesPage } from "./ProxiesPage";
 import type { Page } from "./Sidebar";
 
@@ -22,10 +22,18 @@ const TITLES: Record<Page, string> = {
   proxies: "Proxies",
 };
 
-type Props = { page: Page; cwd: string; home: string; catalog: Catalog; onClose: () => void };
+type Props = {
+  page: Page;
+  cwd: string;
+  home: string;
+  catalog: Catalog;
+  /** A provider was added, changed or removed: the catalog is out of date. */
+  onCatalogChanged: () => void;
+  onClose: () => void;
+};
 
 /** Views of what the harness has installed and the local proxies it uses. They replace the chat while open. */
-export function Pages({ page, cwd, home, catalog, onClose }: Props) {
+export function Pages({ page, cwd, home, catalog, onCatalogChanged, onClose }: Props) {
   const [reload, setReload] = useState(0);
   return (
     <section className="page">
@@ -35,7 +43,17 @@ export function Pages({ page, cwd, home, catalog, onClose }: Props) {
         </button>
         <span className="chat-title">{TITLES[page]}</span>
         <span className="grow" />
-        <button className="icon-btn" onClick={() => setReload((n) => n + 1)} title="Reload" aria-label="Reload">
+        <button
+          className="icon-btn"
+          onClick={() => {
+            setReload((n) => n + 1);
+            // The terminal app, or a hand edit of config.toml, may have changed the providers:
+            // the page's rows take their models from the app's catalog.
+            if (page === "providers") onCatalogChanged();
+          }}
+          title="Reload"
+          aria-label="Reload"
+        >
           <Icon name="refresh" />
         </button>
       </header>
@@ -43,7 +61,7 @@ export function Pages({ page, cwd, home, catalog, onClose }: Props) {
         {page === "skills" && <SkillsPage key={reload} cwd={cwd} force={reload > 0} />}
         {page === "plugins" && <PluginsPage key={reload} cwd={cwd} />}
         {page === "mcp" && <McpPage key={reload} />}
-        {page === "providers" && <ProvidersPage key={reload} catalog={catalog} />}
+        {page === "providers" && <ProvidersPage key={reload} catalog={catalog} cwd={cwd} home={home} onCatalogChanged={onCatalogChanged} />}
         {page === "hibox" && <HiboxPage key={reload} />}
         {page === "proxies" && <ProxiesPage key={reload} home={home} />}
       </div>
@@ -205,29 +223,6 @@ function McpPage() {
           </Row>
         );
       })}
-    </>
-  );
-}
-
-function ProvidersPage({ catalog }: { catalog: Catalog }) {
-  const { data, error } = useLoad(async () => {
-    const r = await rpc.request<ModelProviderListResponse>("modelProvider/list", {});
-    return r.data;
-  });
-  const url = (id: string) => data?.find((p) => p.id === id)?.baseUrl ?? null;
-  return (
-    <>
-      {error && <div className="error small">{error}</div>}
-      <div className="muted small page-note">
-        Providers the model picker can use. Add or change them with <span className="mono">/provider</span> in the hcodex terminal app, or in{" "}
-        <span className="mono">~/.hcodex/config.toml</span>.
-      </div>
-      {catalog.providers.map((p, i) => (
-        <Row key={p.id} name={p.id} badge={i === 0 ? "default" : undefined} tone="ok">
-          {p.error ? <span className="warn">{p.error}</span> : `${p.models.length} model${p.models.length === 1 ? "" : "s"}`}
-          {url(p.id) ? ` · ${url(p.id)}` : ""}
-        </Row>
-      ))}
     </>
   );
 }

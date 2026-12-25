@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { rpc } from "./lib/rpc";
 import { transport } from "./lib/transport";
-import { join, readFile } from "./lib/fs";
+import { dirname, join, readFile, rememberWorkspace, samePath, startFolder } from "./lib/fs";
+import { locateGitBash } from "./lib/git";
 import { loadCatalog, type Catalog } from "./lib/models";
-import { closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, savePanes, type PaneKind } from "./lib/panes";
+import { addPane, closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, savePanes, type PaneKind } from "./lib/panes";
 import { isWindows } from "./lib/platform";
 import { resumeThread, useAgentRows, useDiff, useThread, wireStore, type ModelChoice, type SessionKind } from "./lib/store";
 import type { Thread } from "./protocol/v2/Thread";
@@ -44,7 +45,8 @@ export default function App() {
   const [choice, setChoice] = useState<ModelChoice>(EMPTY_CATALOG.defaultChoice);
   /** The open session of each mode, so switching Chat/Code keeps both. */
   const [roots, setRoots] = useState(NO_ROOTS);
-  const [viewId, setViewId] = useState<string | null>(null);
+  /** The sub-agent the Agents pane shows; null until one is picked. */
+  const [agentId, setAgentId] = useState<string | null>(null);
   const [page, setPage] = useState<Page | null>(null);
   const [rightOpen, setRightOpen] = useState(true);
   /** Tabs of the workspace pane. An open file is a tab too; its text lives in `files`. */
@@ -70,7 +72,9 @@ export default function App() {
         setBootMsg(`pid ${info.pid} · ${info.codex_bin}`);
         const init = await rpc.initialize({ name: "hcodex-app", title: "hcodex", version: "0.1.0" });
         wireStore();
-        const wd = await transport.defaultCwd();
+        // Windows: the Changes tab and the file search run git through Git for Windows' bash.
+        await locateGitBash(dirname(String(init.codexHome)));
+        const wd = await startFolder(await transport.defaultCwd(), String(init.codexHome));
         const chat = join(String(init.codexHome), "chat");
         await rpc.request("fs/createDirectory", { path: chat, recursive: true }).catch((e) => console.warn("chat folder:", e));
         const cat = await loadCatalog(wd);
@@ -118,10 +122,35 @@ export default function App() {
 
   useEffect(() => savePanes(panes), [panes]);
 
+  // A start from the Dock or a shortcut names no folder: it opens this one again.
+  useEffect(() => {
+    if (cwd) rememberWorkspace(cwd);
+  }, [cwd]);
+
   const showPane = useCallback((k: PaneKind, fresh: boolean) => {
     setPanes((p) => openPane(p, k, fresh));
     setRightOpen(true);
   }, []);
+
+  // Sub-agents get their tab as soon as there are any; what is in front stays in front.
+  useEffect(() => {
+    if (kind === "code" && hasAgents) setPanes((p) => addPane(p, "agents"));
+  }, [kind, hasAgents]);
+
+  const showAgents = useCallback(() => {
+    setRightOpen(true);
+    if (kind === "code") setPanes((p) => openPane(p, "agents"));
+  }, [kind]);
+
+  const openAgent = useCallback(
+    (id: string) => {
+      // The main thread is the conversation in the centre already.
+      if (id === rootId) return;
+      setAgentId(id);
+      showAgents();
+    },
+    [rootId, showAgents],
+  );
 
   const panesRef = useRef(panes);
   panesRef.current = panes;
@@ -131,8 +160,8 @@ export default function App() {
     setPanes((p) => closePane(p, id));
   }, []);
 
-  // ⇧⌘D / ⇧⌘B / ⇧⌘F / ⌘J (Ctrl in place of ⌘ on Windows) bring a pane forward; a shortcut
-  // reuses the terminal or page already open.
+  // The shortcut of a pane (`PANE_KINDS`: ⇧⌘D, ⇧⌘B, ⇧⌘F, ⇧⌘T, ⇧⌘A, ⌘J; Ctrl in place of ⌘ on
+  // Windows) brings it forward; a shortcut reuses the terminal or page already open.
   useEffect(() => {
     if (kind !== "code") return;
     const onKey = (e: KeyboardEvent) => {
@@ -169,14 +198,14 @@ export default function App() {
 
   const setRoot = useCallback((k: SessionKind, id: string | null) => {
     setRoots((r) => ({ ...r, [k]: id }));
-    setViewId(null);
+    setAgentId(null);
     if (id) setSessionsKey((n) => n + 1);
   }, []);
 
   const switchKind = useCallback((k: SessionKind) => {
     setNotice("");
     setKind(k);
-    setViewId(null);
+    setAgentId(null);
     setPage(null);
   }, []);
 
@@ -185,7 +214,7 @@ export default function App() {
     (dir: string) => {
       setNotice("");
       setPage(null);
-      if (!dir || dir === cwd) return;
+      if (!dir || samePath(dir, cwd)) return;
       setCwd(dir);
       setFiles([]);
       setPanes(closeFilePanes);
@@ -196,12 +225,13 @@ export default function App() {
 
   const openSession = useCallback(
     async (t: Thread) => {
-      const k: SessionKind = t.cwd === chatDir ? "chat" : "code";
+      // The server writes a folder its own way (`C:\Users\me\.hcodex\chat`), not the app's.
+      const k: SessionKind = samePath(t.cwd, chatDir) ? "chat" : "code";
       setNotice("");
       try {
         const id = await resumeThread(t.id, k);
         // Only now: a session that did not open leaves the workspace and its open files alone.
-        if (k === "code" && t.cwd !== cwd) {
+        if (k === "code" && !samePath(t.cwd, cwd)) {
           setCwd(t.cwd);
           setFiles([]);
           setPanes(closeFilePanes);
@@ -218,12 +248,40 @@ export default function App() {
     [chatDir, cwd, setRoot],
   );
 
+  /** The default provider moved while a session was open: the next new session starts on it. */
+  const defaultMoved = useRef(false);
+
   const newSession = useCallback(() => {
     setNotice("");
     setPage(null);
     setRoot(kind, null);
-    setChoice((c) => (c.model ? c : catalog.defaultChoice));
+    const moved = defaultMoved.current;
+    defaultMoved.current = false;
+    setChoice((c) => (c.model && !moved ? c : catalog.defaultChoice));
   }, [kind, catalog, setRoot]);
+
+  const catalogLoad = useRef(0);
+  const open = useRef(false);
+  open.current = !!rootId;
+  /** A provider was added, changed or removed: list the providers and their models again. */
+  const reloadCatalog = useCallback(() => {
+    const load = ++catalogLoad.current;
+    const was = catalog.defaultChoice.provider;
+    loadCatalog(cwd).then(
+      (cat) => {
+        // An older reload that answers last must not put back what a newer one replaced.
+        if (load !== catalogLoad.current) return;
+        setCatalog(cat);
+        const moved = cat.defaultChoice.provider !== was;
+        // An open session stays on the provider it runs on: sending on another one would move it.
+        const follow = moved && !open.current;
+        if (moved && open.current) defaultMoved.current = true;
+        // A provider that was removed can run nothing, open session or not.
+        setChoice((c) => (follow || !cat.providers.some((p) => p.id === c.provider) ? cat.defaultChoice : c));
+      },
+      (e) => console.warn("catalog reload:", e),
+    );
+  }, [cwd, catalog]);
 
   if (boot !== "ready") {
     return (
@@ -233,6 +291,12 @@ export default function App() {
         </div>
         <div className="mono small muted">{bootMsg}</div>
         {boot === "error" && <pre className="mono tiny logs-pre">{logs.slice(-30).join("\n")}</pre>}
+        {boot === "error" && (
+          // Loading the page again starts the server again; in the app that also stops the old one.
+          <button className="primary" onClick={() => window.location.reload()}>
+            Restart
+          </button>
+        )}
       </div>
     );
   }
@@ -265,7 +329,7 @@ export default function App() {
       />
 
       <main className="center">
-        {page && <Pages page={page} cwd={sessionCwd} home={home} catalog={catalog} onClose={() => setPage(null)} />}
+        {page && <Pages page={page} cwd={sessionCwd} home={home} catalog={catalog} onCatalogChanged={reloadCatalog} onClose={() => setPage(null)} />}
         <div className={page ? "hidden" : "center-chat"}>
           <ChatPane
             kind={kind}
@@ -274,13 +338,12 @@ export default function App() {
             choice={choice}
             onChoice={setChoice}
             rootId={rootId}
-            viewId={viewId}
             onRootChange={(id) => setRoot(kind, id)}
-            onViewChange={setViewId}
             onOpenFile={openFile}
+            onOpenAgent={openAgent}
             rightOpen={rightOpen}
             onToggleRight={() => setRightOpen((o) => !o)}
-            onShowAgents={() => setRightOpen(true)}
+            onShowAgents={showAgents}
           />
         </div>
       </main>
@@ -305,8 +368,8 @@ export default function App() {
           setFiles={setFiles}
           onOpenFile={openFile}
           rootId={rootId}
-          viewId={viewId}
-          onSelectAgent={(id) => setViewId(id === rootId ? null : id)}
+          agentId={agentId}
+          onSelectAgent={openAgent}
         />
       </div>
     </div>

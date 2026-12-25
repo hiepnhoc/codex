@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn() } }));
 
-import { listFiles, workspaceDiff } from "../src/lib/git";
+import { failureDetail, listFiles, workspaceDiff } from "../src/lib/git";
 import { shCommand } from "../src/lib/platform";
 import { rpc } from "../src/lib/rpc";
 
@@ -44,7 +44,20 @@ describe("workspaceDiff", () => {
 
   it("never takes git's index lock away from the agent", async () => {
     await workspaceDiff("/work/app");
-    expect(params().env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });
+    expect(params().env).toMatchObject({ GIT_OPTIONAL_LOCKS: "0" });
+  });
+
+  // "not a git repository" is told from a real failure by git's words.
+  it("asks git to speak English, whatever the machine's language", async () => {
+    await workspaceDiff("/work/app");
+    expect(params().env).toEqual({ GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" });
+  });
+
+  // Without it git writes `ghi chú.txt` as "ghi ch\303\272.txt", quotes included.
+  it("asks for every file name as it is, in each of its three diffs", async () => {
+    await workspaceDiff("/work/app");
+    expect(script().match(/git -c core\.quotepath=off diff /g)).toHaveLength(3);
+    expect(script().match(/git diff /g)).toBeNull();
   });
 
   it("limits how long it waits and how much it reads", async () => {
@@ -56,7 +69,7 @@ describe("workspaceDiff", () => {
   it("asks for tracked changes against HEAD and for untracked files, relative to the folder", async () => {
     await workspaceDiff("/work/app");
     expect(script()).toContain("git rev-parse --is-inside-work-tree");
-    expect(script()).toContain("git diff HEAD --no-color --relative");
+    expect(script()).toContain("diff HEAD --no-color --relative");
     expect(script()).toContain("git ls-files -z --others --exclude-standard");
     expect(script()).toContain("--no-index /dev/null");
   });
@@ -94,9 +107,40 @@ describe("workspaceDiff", () => {
     expect(await workspaceDiff("/tmp/plain")).toEqual({ kind: "unavailable", reason: "not a git repository" });
   });
 
-  it("is unavailable, not an exception, when the request itself fails", async () => {
+  it("is unavailable whatever case git writes it in", async () => {
+    request.mockResolvedValue(exec("", 3, "fatal: Not a git repository: '.git'\n"));
+    expect((await workspaceDiff("/tmp/plain")).kind).toBe("unavailable");
+  });
+
+  it("is a failure, not an exception, when the request itself fails", async () => {
     request.mockRejectedValue(new Error("command/exec: timed out"));
-    expect(await workspaceDiff("/work/app")).toEqual({ kind: "unavailable", reason: "Error: command/exec: timed out" });
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "failed", reason: "command/exec: timed out" });
+  });
+
+  it("is a failure in the words of what was thrown, when that is not an Error", async () => {
+    request.mockRejectedValue("program not found");
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "failed", reason: "program not found" });
+  });
+
+  it("is a failure, with the shell's own words, where git is not installed", async () => {
+    request.mockResolvedValue(exec("", 3, "bash: line 1: git: command not found\n"));
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "failed", reason: "bash: line 1: git: command not found" });
+  });
+
+  it("is a failure, with git's own words, when git refuses the repository", async () => {
+    const said = "fatal: detected dubious ownership in repository at 'C:/work/app'";
+    request.mockResolvedValue(exec("", 3, `${said}\n`));
+    expect(await workspaceDiff("C:\\work\\app")).toEqual({ kind: "failed", reason: said });
+  });
+});
+
+describe("failureDetail", () => {
+  it("is the reason alone on macOS and Linux", () => {
+    expect(failureDetail("git: command not found", false)).toBe("git: command not found");
+  });
+
+  it("adds the bash git runs through on Windows: a missing Git for Windows is the usual cause", () => {
+    expect(failureDetail("program not found", true)).toBe("program not found (git runs through C:/Program Files/Git/bin/bash.exe)");
   });
 });
 
@@ -106,7 +150,8 @@ describe("listFiles", () => {
     expect(request.mock.calls[0][0]).toBe("command/exec");
     expect(params().cwd).toBe("/work/app");
     expect(params().command).toEqual(shCommand(script()));
-    expect(script()).toContain("git ls-files -co --exclude-standard");
+    // Names as they are: git would quote a name with a letter outside ASCII.
+    expect(script()).toContain("git -c core.quotepath=off ls-files -co --exclude-standard");
     expect(script()).toContain("find . -type f");
     for (const skipped of ["*/.git/*", "*/node_modules/*", "*/target/*"]) expect(script()).toContain(`-not -path '${skipped}'`);
     expect(params().env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });

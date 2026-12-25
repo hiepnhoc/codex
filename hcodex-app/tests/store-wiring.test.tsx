@@ -194,6 +194,36 @@ describe("turns", () => {
     expect(read(() => store.useThread("t1"))).toMatchObject({ state: "idle", lastTurnMs: 8200, turnStartedAt: null });
   });
 
+  it("leave nothing in progress: a command the turn was stopped on is over, with the status the server last gave", () => {
+    emit("turn/started", { threadId: "t1", turn: { id: "turn-1" } });
+    emit("item/started", { threadId: "t1", item: command("c1", "sleep 40", { status: "inProgress" }) });
+    expect(read(() => store.useItems("t1"))).toMatchObject([{ done: false, completedAt: null }]);
+    vi.setSystemTime(new Date("2026-12-19T03:00:09Z"));
+    emit("turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "interrupted", durationMs: null, error: null } });
+    expect(read(() => store.useItems("t1"))).toMatchObject([
+      { done: true, completedAt: Date.parse("2026-12-19T03:00:09Z"), item: { id: "c1", status: "inProgress" } },
+    ]);
+  });
+
+  it("leave nothing in progress when the thread goes idle or is closed without a turn/completed", () => {
+    emit("item/started", { threadId: "t1", item: command("c1", "sleep 40", { status: "inProgress" }) });
+    emit("thread/status/changed", { threadId: "t1", status: { type: "active", activeFlags: ["waitingOnApproval"] } });
+    expect(read(() => store.useItems("t1"))[0].done).toBe(false);
+    emit("thread/status/changed", { threadId: "t1", status: { type: "idle" } });
+    expect(read(() => store.useItems("t1"))[0].done).toBe(true);
+
+    emit("item/started", { threadId: "t1", item: command("c2", "sleep 40", { status: "inProgress" }) });
+    emit("thread/closed", { threadId: "t1" });
+    expect(read(() => store.useItems("t1")).map((x) => x.done)).toEqual([true, true]);
+  });
+
+  it("keep the real ending of an item that completes after its turn did", () => {
+    emit("item/started", { threadId: "t1", item: command("c1", "sleep 40", { status: "inProgress" }) });
+    emit("turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "completed", durationMs: null, error: null } });
+    emit("item/completed", { threadId: "t1", item: command("c1", "sleep 40", { status: "failed", exitCode: 1 }) });
+    expect(read(() => store.useItems("t1"))).toMatchObject([{ done: true, item: { status: "failed", exitCode: 1 } }]);
+  });
+
   it("end with the duration measured here when the server gave none", () => {
     emit("turn/started", { threadId: "t1", turn: { id: "turn-1" } });
     vi.setSystemTime(new Date("2026-12-19T03:00:09Z"));
@@ -242,11 +272,14 @@ describe("turns", () => {
     ];
     emit("turn/plan/updated", { threadId: "t1", turnId: "turn-1", explanation: "two steps", plan: steps });
     emit("turn/diff/updated", { threadId: "t1", turnId: "turn-1", diff: "diff --git a/x b/x\n" });
-    emit("thread/tokenUsage/updated", { threadId: "t1", tokenUsage: { last: { totalTokens: 12345 }, modelContextWindow: 200000 } });
+    const last = { totalTokens: 12345, inputTokens: 12000, cachedInputTokens: 9000, cacheWriteInputTokens: 0, outputTokens: 345, reasoningOutputTokens: 100 };
+    const total = { totalTokens: 40000, inputTokens: 38000, cachedInputTokens: 21000, cacheWriteInputTokens: 0, outputTokens: 2000, reasoningOutputTokens: 600 };
+    emit("thread/tokenUsage/updated", { threadId: "t1", tokenUsage: { last, total, modelContextWindow: 200000 } });
 
     expect(read(() => store.usePlan("t1"))).toEqual({ turnId: "turn-1", explanation: "two steps", steps });
     expect(read(() => store.useDiff("t1"))).toBe("diff --git a/x b/x\n");
-    expect(read(() => store.useUsage("t1"))).toEqual({ used: 12345, window: 200000 });
+    // The context in use is the last request; the split of it and the session's sum are kept too.
+    expect(read(() => store.useUsage("t1"))).toEqual({ used: 12345, window: 200000, last, total });
 
     expect(read(() => store.usePlan("other"))).toBeNull();
     expect(read(() => store.useDiff("other"))).toBeNull();
@@ -263,8 +296,8 @@ describe("turns", () => {
   });
 
   it("keep the context window unknown when the provider does not report it", () => {
-    emit("thread/tokenUsage/updated", { threadId: "t1", tokenUsage: { last: { totalTokens: 10 }, modelContextWindow: null } });
-    expect(read(() => store.useUsage("t1"))).toEqual({ used: 10, window: null });
+    emit("thread/tokenUsage/updated", { threadId: "t1", tokenUsage: { last: { totalTokens: 10 }, total: { totalTokens: 10 }, modelContextWindow: null } });
+    expect(read(() => store.useUsage("t1"))).toMatchObject({ used: 10, window: null });
   });
 });
 
@@ -305,12 +338,18 @@ describe("items", () => {
     expect(read(() => store.useItems("t1"))).toMatchObject([{ done: true, completedAt: 1_000_000 }]);
   });
 
-  it("stay done, with their first completion time, if a late start event repeats them", () => {
-    emit("item/completed", { threadId: "t1", item: message("m1", "text") });
-    vi.setSystemTime(2_000_000);
-    emit("item/started", { threadId: "t1", item: message("m1", "text") });
-    emit("item/completed", { threadId: "t1", item: message("m1", "text") });
-    expect(read(() => store.useItems("t1"))).toMatchObject([{ done: true, completedAt: 1_000_000 }]);
+  it("take a completion that comes after their thread came to rest as their own", () => {
+    emit("turn/started", { threadId: "t1", turn: { id: "turn-1" } });
+    emit("item/started", { threadId: "t1", turnId: "turn-1", item: command("c1", "sleep 9") });
+    vi.setSystemTime(1_003_000);
+    emit("turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "interrupted", durationMs: null, error: null } });
+    expect(read(() => store.useItems("t1"))).toMatchObject([{ done: true, completedAt: 1_003_000 }]);
+    vi.setSystemTime(1_009_000);
+    emit("item/completed", { threadId: "t1", turnId: "turn-1", item: command("c1", "sleep 9", { exitCode: 130 }) });
+    const items = read(() => store.useItems("t1"));
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ done: true, completedAt: 1_003_000 });
+    expect((items[0].item as { exitCode?: number }).exitCode).toBe(130);
   });
 
   it("keep the order they started in", () => {
@@ -358,6 +397,78 @@ describe("items", () => {
     emit("item/completed", { threadId: "t1", item: command("c1", "ls") });
     emit("item/started", { threadId: "t1", item: message("m1", "") });
     expect(read(() => store.useThread("t1"))?.activity).toBe("$ ls");
+  });
+
+  // The server gives an item the id its provider gave the message or the call, and some
+  // providers give every answer one id, or number their calls from zero in each response.
+  describe("that share an id", () => {
+    const texts = () => read(() => store.useItems("t1")).map((x) => (x.item as { text?: string }).text);
+    const say = (turnId: string, id: string, text: string) => {
+      emit("item/started", { threadId: "t1", turnId, item: message(id, "") });
+      emit("item/completed", { threadId: "t1", turnId, item: message(id, text) });
+    };
+
+    it("are two items when the second is in a later turn", () => {
+      say("turn-1", "msg-1", "one");
+      say("turn-2", "msg-1", "two");
+      expect(texts()).toEqual(["one", "two"]);
+      expect(read(() => store.useItems("t1")).map((x) => [x.turnId, x.done])).toEqual([
+        ["turn-1", true],
+        ["turn-2", true],
+      ]);
+    });
+
+    it("are two items when the second starts after the first was over, in one turn", () => {
+      say("turn-1", "msg-1", "one");
+      emit("item/started", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "") });
+      expect(texts()).toEqual(["one", ""]);
+      expect(read(() => store.useItems("t1")).map((x) => x.done)).toEqual([true, false]);
+      emit("item/completed", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "two") });
+      expect(texts()).toEqual(["one", "two"]);
+    });
+
+    it("are two items when both arrive already completed", () => {
+      emit("item/completed", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "one") });
+      emit("item/completed", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "two") });
+      expect(texts()).toEqual(["one", "two"]);
+    });
+
+    it("keep the time each one took", () => {
+      say("turn-1", "msg-1", "one");
+      vi.setSystemTime(1_005_000);
+      emit("item/started", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "") });
+      vi.setSystemTime(1_007_000);
+      emit("item/completed", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "two") });
+      expect(read(() => store.useItems("t1")).map((x) => [x.startedAt, x.completedAt])).toEqual([
+        [1_000_000, 1_000_000],
+        [1_005_000, 1_007_000],
+      ]);
+    });
+
+    it("send streamed text to the one still under way", () => {
+      say("turn-1", "msg-1", "one");
+      emit("item/started", { threadId: "t1", turnId: "turn-1", item: message("msg-1", "") });
+      emit("item/agentMessage/delta", { threadId: "t1", turnId: "turn-1", itemId: "msg-1", delta: "tw" });
+      emit("item/started", { threadId: "t1", turnId: "turn-2", item: message("msg-1", "") });
+      emit("item/agentMessage/delta", { threadId: "t1", turnId: "turn-2", itemId: "msg-1", delta: "three" });
+      emit("item/agentMessage/delta", { threadId: "t1", turnId: "turn-1", itemId: "msg-1", delta: "o" });
+      expect(read(() => store.useItems("t1")).map((x) => x.stream)).toEqual(["", "two", "three"]);
+    });
+
+    it("have a key each, which no other entry of the thread has", () => {
+      say("turn-1", "msg-1", "one");
+      say("turn-1", "msg-1", "two");
+      say("turn-1", "msg-1", "three");
+      say("turn-2", "msg-1", "four");
+      emit("item/completed", { threadId: "t1", item: message("msg-1", "no turn") });
+      const keys = read(() => store.useItems("t1")).map(store.itemKey);
+      expect(keys).toEqual(["turn-1:msg-1", "turn-1:msg-1#2", "turn-1:msg-1#3", "turn-2:msg-1", "msg-1"]);
+      expect(new Set(keys).size).toBe(keys.length);
+    });
+
+    it("are told apart by their id alone when an entry has no key", () => {
+      expect(store.itemKey({ item: message("m9", ""), stream: "", done: true, startedAt: 0, completedAt: null })).toBe("m9");
+    });
   });
 
   it("are kept per thread, and all of them are visible to session-wide views", () => {
@@ -456,6 +567,30 @@ describe("approvals", () => {
     expect(read(() => store.useApprovals(null))).toEqual([]);
   });
 
+  it("leave without an answer when the server takes the question back", async () => {
+    const first = ask("item/commandExecution/requestApproval", { threadId: "main" }, 1);
+    void ask("item/commandExecution/requestApproval", { threadId: "main" }, 2);
+    emit("serverRequest/resolved", { threadId: "main", requestId: 1 });
+    expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["2"]);
+    await expect(Promise.race([first, Promise.resolve("no answer")])).resolves.toBe("no answer");
+  });
+
+  it("stay when the request the server took back is not one of theirs", () => {
+    void ask("item/commandExecution/requestApproval", { threadId: "main" }, 1);
+    emit("serverRequest/resolved", { threadId: "main", requestId: "1b" });
+    emit("serverRequest/resolved", { threadId: "main", requestId: 11 });
+    expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["1"]);
+  });
+
+  it("leave when the turn that asked is over, and only that turn's", () => {
+    void ask("item/commandExecution/requestApproval", { threadId: "main", turnId: "turn-1" }, 1);
+    void ask("item/fileChange/requestApproval", { threadId: "main", turnId: "turn-2" }, 2);
+    void ask("item/commandExecution/requestApproval", { threadId: "other", turnId: "turn-1" }, 3);
+    emit("turn/completed", { threadId: "main", turn: { id: "turn-1", status: "interrupted", error: null, durationMs: null } });
+    expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["2"]);
+    expect(read(() => store.useApprovals("other")).map((a) => a.key)).toEqual(["3"]);
+  });
+
   it("are answered one by one: deciding one leaves the others waiting", async () => {
     const first = ask("item/commandExecution/requestApproval", { threadId: "main" }, 1);
     void ask("item/commandExecution/requestApproval", { threadId: "main" }, 2);
@@ -515,7 +650,9 @@ describe("resumeThread", () => {
     replies["thread/resume"] = { thread: saved(), modelProvider: "hibox", model: "model-a" };
     expect(await store.resumeThread("old")).toBe("old");
     expect(calls("thread/resume")).toEqual([{ threadId: "old", approvalPolicy: "on-request", sandbox: "workspace-write" }]);
-    expect(read(() => store.useItems("old"))).toEqual([{ item: saved().turns[0].items[0], stream: "", done: true, startedAt: 10, completedAt: 20 }]);
+    expect(read(() => store.useItems("old"))).toEqual([
+      { item: saved().turns[0].items[0], key: "turn-1:m1", turnId: "turn-1", stream: "", done: true, closed: true, startedAt: 10, completedAt: 20 },
+    ]);
     expect(read(() => store.useThread("old"))?.historyLoaded).toBe(true);
   });
 
@@ -531,17 +668,126 @@ describe("resumeThread", () => {
     expect(read(() => store.useItems("old"))[0]).toMatchObject({ startedAt: 0, completedAt: null, done: true });
   });
 
-  it("puts history first and keeps live items that were not saved yet, without duplicates", async () => {
+  // The history numbers its messages itself, so no id of it is the id the message had live.
+  it("does not show a session's messages twice when it is opened again", async () => {
     emit("thread/started", { thread: thread("old") });
-    emit("item/started", { threadId: "old", item: message("m1", "") });
-    emit("item/started", { threadId: "old", item: message("live", "") });
+    emit("turn/started", { threadId: "old", turn: { id: "turn-1" } });
+    emit("item/started", { threadId: "old", turnId: "turn-1", item: message("msg-1", "") });
+    emit("item/agentMessage/delta", { threadId: "old", turnId: "turn-1", itemId: "msg-1", delta: "trước" });
+    emit("item/completed", { threadId: "old", turnId: "turn-1", item: message("msg-1", "trước đó") });
+    replies["thread/resume"] = { thread: thread("old", { turns: [turn("turn-1", [message("item-1", "trước đó")])] }), modelProvider: "hibox", model: "model-a" };
+    await store.resumeThread("old");
+    await store.resumeThread("old");
+    expect(read(() => store.useItems("old")).map((x) => [x.item.id, x.stream])).toEqual([["msg-1", "trước"]]);
+    expect(read(() => store.useThread("old"))?.historyLoaded).toBe(true);
+  });
+
+  it("fills in the turns it has nothing of, in the history's order", async () => {
+    emit("thread/started", { thread: thread("old") });
+    emit("turn/started", { threadId: "old", turn: { id: "turn-2" } });
+    emit("item/completed", { threadId: "old", turnId: "turn-2", item: message("msg-1", "hai") });
+    replies["thread/resume"] = {
+      thread: thread("old", { turns: [turn("turn-1", [message("item-1", "một")]), turn("turn-2", [message("item-2", "hai")]), turn("turn-3", [message("item-3", "ba")])] }),
+      modelProvider: "hibox",
+      model: "model-a",
+    };
+    await store.resumeThread("old");
+    expect(read(() => store.useItems("old")).map((x) => [x.turnId, x.item.id])).toEqual([
+      ["turn-1", "item-1"],
+      ["turn-2", "msg-1"],
+      ["turn-3", "item-3"],
+    ]);
+  });
+
+  it("keeps a turn the history does not have yet, after the saved ones", async () => {
+    emit("thread/started", { thread: thread("old") });
+    emit("turn/started", { threadId: "old", turn: { id: "turn-2" } });
+    emit("item/started", { threadId: "old", turnId: "turn-2", item: message("live", "") });
     replies["thread/resume"] = { thread: saved(), modelProvider: "hibox", model: "model-a" };
     await store.resumeThread("old");
-    const items = read(() => store.useItems("old"));
-    expect(items.map((x) => [x.item.id, x.done])).toEqual([
+    expect(read(() => store.useItems("old")).map((x) => [x.item.id, x.done])).toEqual([
       ["m1", true],
       ["live", false],
     ]);
+  });
+
+  it("takes the history's part of a turn it only saw the end of, then what the history does not have", async () => {
+    emit("thread/started", { thread: thread("old") });
+    emit("item/completed", { threadId: "old", turnId: "turn-1", item: command("c1", "ls", { exitCode: 0 }) });
+    emit("item/started", { threadId: "old", turnId: "turn-1", item: message("live", "") });
+    replies["thread/resume"] = {
+      thread: thread("old", { turns: [turn("turn-1", [message("item-1", "trước đó"), command("c1", "ls")], { status: "inProgress" })] }),
+      modelProvider: "hibox",
+      model: "model-a",
+    };
+    await store.resumeThread("old");
+    expect(read(() => store.useItems("old")).map((x) => [x.item.id, x.done])).toEqual([
+      ["item-1", true],
+      ["c1", true],
+      ["live", false],
+    ]);
+    // From here on the turn is the store's: reading the history again changes nothing.
+    emit("item/completed", { threadId: "old", turnId: "turn-1", item: message("live", "xong") });
+    await store.resumeThread("old");
+    expect(read(() => store.useItems("old")).map((x) => x.item.id)).toEqual(["item-1", "c1", "live"]);
+  });
+
+  it("leaves what came after a history was read where it is when the history is read again", async () => {
+    replies["thread/resume"] = { thread: saved(), modelProvider: "hibox", model: "model-a" };
+    await store.resumeThread("old");
+    emit("turn/started", { threadId: "old", turn: { id: "turn-2" } });
+    emit("item/completed", { threadId: "old", turnId: "turn-2", item: message("msg-1", "mới") });
+    replies["thread/resume"] = {
+      thread: thread("old", { turns: [...saved().turns, turn("turn-2", [message("item-2", "mới")])] }),
+      modelProvider: "hibox",
+      model: "model-a",
+    };
+    await store.resumeThread("old");
+    expect(read(() => store.useItems("old")).map((x) => x.item.id)).toEqual(["m1", "msg-1"]);
+  });
+
+  it("keeps a live item of a later turn that has the id of a saved one", async () => {
+    emit("thread/started", { thread: thread("old") });
+    emit("item/completed", { threadId: "old", turnId: "turn-1", item: message("m1", "trước đó") });
+    emit("item/started", { threadId: "old", turnId: "turn-2", item: message("m1", "") });
+    replies["thread/resume"] = { thread: saved(), modelProvider: "hibox", model: "model-a" };
+    await store.resumeThread("old");
+    expect(read(() => store.useItems("old")).map((x) => [x.turnId, x.done])).toEqual([
+      ["turn-1", true],
+      ["turn-2", false],
+    ]);
+  });
+
+  it("keeps a turn it saw whole as it numbered it, repeated ids and all", async () => {
+    emit("thread/started", { thread: thread("old") });
+    emit("turn/started", { threadId: "old", turn: { id: "turn-1" } });
+    for (const text of ["one", "two"]) emit("item/completed", { threadId: "old", turnId: "turn-1", item: message("m1", text) });
+    emit("item/started", { threadId: "old", turnId: "turn-1", item: message("m1", "") });
+    replies["thread/resume"] = { thread: thread("old", { turns: [turn("turn-1", [message("m1", "one"), message("m1", "two")])] }), modelProvider: "hibox", model: "model-a" };
+    await store.resumeThread("old");
+    const items = read(() => store.useItems("old"));
+    expect(items.map((x) => [(x.item as { text?: string }).text, x.done])).toEqual([
+      ["one", true],
+      ["two", true],
+      ["", false],
+    ]);
+    expect(items.map(store.itemKey)).toEqual(["turn-1:m1", "turn-1:m1#2", "turn-1:m1#3"]);
+  });
+
+  it("lets what a saved turn was still doing be completed in place", async () => {
+    replies["thread/resume"] = { thread: thread("old", { turns: [turn("turn-1", [command("c1", "pnpm test")], { status: "inProgress" })] }), modelProvider: "hibox", model: "model-a" };
+    await store.resumeThread("old");
+    emit("item/completed", { threadId: "old", turnId: "turn-1", item: command("c1", "pnpm test", { exitCode: 0 }) });
+    const items = read(() => store.useItems("old"));
+    expect(items).toHaveLength(1);
+    expect((items[0].item as { exitCode?: number }).exitCode).toBe(0);
+  });
+
+  it("takes the same id after a saved turn that was over as another item", async () => {
+    replies["thread/resume"] = { thread: saved(), modelProvider: "hibox", model: "model-a" };
+    await store.resumeThread("old");
+    emit("item/completed", { threadId: "old", turnId: "turn-1", item: message("m1", "again") });
+    expect(read(() => store.useItems("old"))).toHaveLength(2);
   });
 
   it("registers the sub-agents its history mentions", async () => {
@@ -601,6 +847,16 @@ describe("loadHistory", () => {
     expect(read(() => store.useThread("kid"))).toMatchObject({ parentId: "main", historyLoaded: true, known: true });
   });
 
+  it("leaves a sub-agent it watched work as it is", async () => {
+    emit("thread/started", { thread: thread("kid", { parentThreadId: "main" }) });
+    emit("turn/started", { threadId: "kid", turn: { id: "turn-k" } });
+    emit("item/completed", { threadId: "kid", turnId: "turn-k", item: message("msg-1", "xong") });
+    replies["thread/read"] = { thread: thread("kid", { parentThreadId: "main", turns: [turn("turn-k", [message("item-1", "xong")])] }) };
+    await store.loadHistory("kid");
+    expect(read(() => store.useItems("kid")).map((x) => x.item.id)).toEqual(["msg-1"]);
+    expect(read(() => store.useThread("kid"))?.historyLoaded).toBe(true);
+  });
+
   it("settles for the live items when the thread was never saved", async () => {
     emit("thread/started", { thread: thread("kid") });
     emit("item/started", { threadId: "kid", item: message("live", "") });
@@ -649,9 +905,117 @@ describe("sendTurn", () => {
 });
 
 describe("interrupt", () => {
-  it("asks the server to stop the thread's turn, and ignores a refusal", async () => {
+  beforeEach(() => {
+    emit("thread/started", { thread: thread("t1") });
+  });
+
+  it("names the running turn, which the server requires, and ignores a refusal", async () => {
+    emit("turn/started", { threadId: "t1", turn: turn("turn-7", [], { status: "inProgress" }) });
     store.interrupt("t1");
     await flush();
-    expect(calls("turn/interrupt")).toEqual([{ threadId: "t1" }]);
+    expect(calls("turn/interrupt")).toEqual([{ threadId: "t1", turnId: "turn-7" }]);
+  });
+
+  it("sends an empty turn id while the turn it asked for has not been announced", async () => {
+    emit("turn/started", { threadId: "t1", turn: turn("turn-7", [], { status: "inProgress" }) });
+    emit("turn/completed", { threadId: "t1", turn: turn("turn-7", []) });
+    replies["turn/start"] = {};
+    await store.sendTurn("t1", "next", null);
+    // The last turn the store heard of is over; naming it would be refused.
+    store.interrupt("t1");
+    emit("turn/started", { threadId: "t1", turn: turn("turn-8", [], { status: "inProgress" }) });
+    store.interrupt("t1");
+    await flush();
+    expect(calls("turn/interrupt")).toEqual([
+      { threadId: "t1", turnId: "" },
+      { threadId: "t1", turnId: "turn-8" },
+    ]);
+  });
+
+  it("names the turn again after one that could not start", async () => {
+    emit("turn/started", { threadId: "t1", turn: turn("turn-7", [], { status: "inProgress" }) });
+    await store.sendTurn("t1", "next", null);
+    store.interrupt("t1");
+    await flush();
+    expect(calls("turn/interrupt")).toEqual([{ threadId: "t1", turnId: "turn-7" }]);
+  });
+
+  it("sends an empty turn id for a thread it knows no turn of", async () => {
+    store.interrupt("t1");
+    await flush();
+    expect(calls("turn/interrupt")).toEqual([{ threadId: "t1", turnId: "" }]);
+  });
+});
+
+describe("messageAgent", () => {
+  const input = (text: string) => [{ type: "text", text, text_elements: [] }];
+  const mail = (recipient: string, text: string) => [{ type: "agent_message", author: "/root", recipient, content: [{ type: "input_text", text }] }];
+
+  beforeEach(() => {
+    emit("thread/started", { thread: thread("t1") });
+    replies["turn/start"] = {};
+    replies["turn/steer"] = {};
+    replies["thread/inject_items"] = {};
+  });
+
+  /** A sub-agent of t1 that its parent owns: the server says it takes no direct input. */
+  const owned = (over: Record<string, unknown> = {}) => {
+    emit("item/completed", { threadId: "t1", turnId: "turn-1", item: subAgent("s1", "kid", "started", { agentPath: "/root/kid" }) });
+    emit("thread/started", { thread: { ...thread("kid", { parentThreadId: "t1" }), canAcceptDirectInput: false, ...over } });
+  };
+
+  it("sends mail to a sub-agent its parent owns, from the root to the agent's path", async () => {
+    owned();
+    await expect(store.messageAgent("kid", "Skip the vendored files")).resolves.toBe("mail");
+    expect(calls("thread/inject_items")).toEqual([{ threadId: "kid", items: mail("/root/kid", "Skip the vendored files") }]);
+    expect(calls("turn/start")).toEqual([]);
+    expect(calls("turn/steer")).toEqual([]);
+  });
+
+  it("treats a sub-agent with a path as owned when the server does not say", async () => {
+    owned({ canAcceptDirectInput: null });
+    await expect(store.messageAgent("kid", "hello")).resolves.toBe("mail");
+    expect(calls("thread/inject_items")).toHaveLength(1);
+  });
+
+  it("starts a turn on a sub-agent that takes direct input, on the agent's own model", async () => {
+    emit("thread/started", { thread: { ...thread("kid", { parentThreadId: "t1" }), canAcceptDirectInput: true } });
+    await expect(store.messageAgent("kid", "Also check the tests")).resolves.toBe("turn");
+    expect(calls("turn/start")).toEqual([{ threadId: "kid", input: input("Also check the tests"), model: null }]);
+    expect(calls("thread/inject_items")).toEqual([]);
+  });
+
+  it("steers the running turn of such an agent instead of starting another", async () => {
+    emit("thread/started", { thread: { ...thread("kid", { parentThreadId: "t1" }), canAcceptDirectInput: true } });
+    emit("turn/started", { threadId: "kid", turn: turn("turn-k", [], { status: "inProgress" }) });
+    await expect(store.messageAgent("kid", "Stop after the first file")).resolves.toBe("turn");
+    expect(calls("turn/steer")).toEqual([{ threadId: "kid", input: input("Stop after the first file"), expectedTurnId: "turn-k" }]);
+    expect(calls("turn/start")).toEqual([]);
+  });
+
+  it("fails with the server's reason and leaves the agent's state alone", async () => {
+    owned();
+    replies["thread/inject_items"] = () => {
+      throw new Error("thread not found: kid");
+    };
+    const before = read(() => store.useThread("kid"))!.state;
+    await expect(store.messageAgent("kid", "hello")).rejects.toThrow("thread not found: kid");
+    expect(read(() => store.useThread("kid"))!.state).toBe(before);
+    expect(read(() => store.useError("kid"))).toBe("");
+  });
+
+  it("refuses an agent that is not in the store, and one without an address", async () => {
+    await expect(store.messageAgent("nobody", "hello")).rejects.toThrow("not part of the open session");
+    emit("thread/started", { thread: { ...thread("kid", { parentThreadId: "t1" }), canAcceptDirectInput: false } });
+    await expect(store.messageAgent("kid", "hello")).rejects.toThrow("no address");
+    expect(request.mock.calls.filter(([m]) => m !== "thread/read")).toEqual([]);
+  });
+});
+
+describe("compactThread", () => {
+  it("asks the server to compact that thread", async () => {
+    replies["thread/compact/start"] = {};
+    await store.compactThread("t1");
+    expect(calls("thread/compact/start")).toEqual([{ threadId: "t1" }]);
   });
 });

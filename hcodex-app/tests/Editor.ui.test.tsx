@@ -3,7 +3,7 @@ import { useState, type Dispatch, type SetStateAction } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({
-  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onAnyNotification: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
+  rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
 }));
 
 // Monaco needs a real browser. The stand-in is a text box that gets the same props.
@@ -283,7 +283,7 @@ describe("Editor: saving", () => {
   });
 
   it("writes Vietnamese text, emoji and Windows line ends byte for byte", async () => {
-    const text = "// Tiếng Việt có dấu 🚀\r\nconst tên = \"Hiệp\";\r\n";
+    const text = "// Tiếng Việt có dấu 🚀\r\nconst tên = \"Việt\";\r\n";
     const path = "C:\\Users\\Some User\\dự án/src/tệp tin.ts";
     setup([open(path, text, "")], path, "C:\\Users\\Some User\\dự án");
     await save();
@@ -583,6 +583,31 @@ describe("useReloadOnChange", () => {
     expect(request).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith("fs/readFile", { path: A });
     expect(files).toEqual([{ path: A, content: "written by the agent", saved: "written by the agent" }]);
+  });
+
+  it("reads a file on Windows again, where the server names it with backslashes", async () => {
+    // The app opened it as the file tree joins it; `fs/changed` carries the server's own form.
+    const opened = "C:\\work\\app/src/a.ts";
+    disk.set(opened, "written by the agent");
+    render(<Watcher initial={[open(opened, "old")]} />);
+    await notify("C:\\work\\app\\src\\a.ts");
+    expect(request).toHaveBeenCalledWith("fs/readFile", { path: opened });
+    expect(files).toEqual([{ path: opened, content: "written by the agent", saved: "written by the agent" }]);
+  });
+
+  it("reads it again whatever the case of the drive and the folders in the notice", async () => {
+    const opened = "C:\\Work\\App/a.ts";
+    disk.set(opened, "new");
+    render(<Watcher initial={[open(opened, "old")]} />);
+    await notify("c:\\work\\app\\a.ts");
+    expect(files).toEqual([{ path: opened, content: "new", saved: "new" }]);
+  });
+
+  it("does not take a file for another whose name differs only by case, off Windows", async () => {
+    disk.set(A, "a");
+    render(<Watcher initial={[open(A, "a")]} />);
+    await notify("/work/app/A.ts");
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("leaves a file with unsaved edits alone, without even reading it", async () => {

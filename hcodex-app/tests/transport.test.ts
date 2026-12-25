@@ -138,10 +138,10 @@ describe("in a browser (no Tauri shell)", () => {
     expect(await transport.defaultCwd()).toBe("F:/PROJECT GIT/dự án");
   });
 
-  it("falls back to / when the page names no workspace", async () => {
+  it("names no start folder when the page names no workspace: the app opens the one of last time", async () => {
     browser();
     const { transport } = await load();
-    expect(await transport.defaultCwd()).toBe("/");
+    expect(await transport.defaultCwd()).toBe("");
   });
 
   it("has nowhere to write the frontend log, and does not mind", async () => {
@@ -187,13 +187,8 @@ describe("in the desktop app (Tauri shell)", () => {
     invoke.mockResolvedValue(info);
     expect(await transport.start(handlers())).toEqual(info);
     expect(Object.keys(listeners).sort()).toEqual(["codex-exit", "codex-log", "codex-rpc"]);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("start_server", { codexBin: null, codexHome: null });
-  });
-
-  it("passes a chosen binary and home to the backend", async () => {
-    const { transport } = await desktop();
-    await transport.start(handlers(), { codexBin: "F:/rust-target/release/hcodex.exe", codexHome: "F:/hcodex-tests/home" });
-    expect(invoke).toHaveBeenCalledWith("start_server", { codexBin: "F:/rust-target/release/hcodex.exe", codexHome: "F:/hcodex-tests/home" });
+    // No arguments: which program to run is the backend's decision, not something a page can name.
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("start_server");
   });
 
   it("routes the server's lines, its stderr and its exit to the three handlers", async () => {

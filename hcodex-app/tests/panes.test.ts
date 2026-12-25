@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { PANE_KINDS, closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, paneKeys, paneLabel, savePanes, setBrowserUrl, type PaneTab, type Panes } from "../src/lib/panes";
+import { PANE_KINDS, addPane, closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, paneKeys, paneLabel, savePanes, setBrowserUrl, type PaneTab, type Panes } from "../src/lib/panes";
 
 const changes: PaneTab = { id: "changes", kind: "changes" };
 const files: PaneTab = { id: "files", kind: "files" };
 const tasks: PaneTab = { id: "tasks", kind: "tasks" };
+const agents: PaneTab = { id: "agents", kind: "agents" };
 const terminal = (n: number): PaneTab => ({ id: `terminal-${n}`, kind: "terminal", n });
 const browser = (n: number, url = ""): PaneTab => ({ id: `browser-${n}`, kind: "browser", n, url });
 const file = (path: string): PaneTab => ({ id: `file:${path}`, kind: "file", path });
@@ -25,6 +26,12 @@ describe("openPane", () => {
     const next = openPane(before, "changes", true);
     expect(next.active).toBe("changes");
     expect(next.tabs).toBe(before.tabs);
+  });
+
+  it("has one Agents tab, like Tasks", () => {
+    const opened = openPane(panes("files", files), "agents", true);
+    expect(opened).toEqual(panes("agents", files, agents));
+    expect(openPane(panes("files", files, agents), "agents", true)).toEqual(panes("agents", files, agents));
   });
 
   it("opens the first terminal as terminal-1 when there is none", () => {
@@ -134,6 +141,23 @@ describe("setBrowserUrl", () => {
     const before = panes("terminal-1", terminal(1), browser(1, "http://localhost:3000/"));
     expect(setBrowserUrl(before, "terminal-1", "https://example.com/")).toEqual(before);
     expect(setBrowserUrl(before, "browser-7", "https://example.com/")).toEqual(before);
+  });
+});
+
+describe("addPane", () => {
+  it("puts the tab at the end and leaves what is in front where it is", () => {
+    expect(addPane(panes("terminal-1", files, terminal(1)), "agents")).toEqual(panes("terminal-1", files, terminal(1), agents));
+  });
+
+  it("changes nothing when the tab is there, in front or not", () => {
+    const behind = panes("files", files, agents);
+    expect(addPane(behind, "agents")).toBe(behind);
+    const front = panes("agents", files, agents);
+    expect(addPane(front, "agents")).toBe(front);
+  });
+
+  it("brings the tab forward only when nothing else is open", () => {
+    expect(addPane(panes(null), "agents")).toEqual(panes("agents", agents));
   });
 });
 
@@ -306,6 +330,7 @@ describe("paneForKey", () => {
     expect(paneForKey(key("D", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("changes");
     expect(paneForKey(key("F", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("files");
     expect(paneForKey(key("T", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("tasks");
+    expect(paneForKey(key("A", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("agents");
     expect(paneForKey(key("B", { ctrlKey: true, shiftKey: true }), true)?.kind).toBe("browser");
   });
 

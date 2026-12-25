@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { agentLabel, displayCommand, useAgentRows, useAllItems, useThreads, type UiItem } from "../lib/store";
+import { agentLabel, displayCommand, itemKey, useAgentRows, useAllItems, useThreads, type UiItem } from "../lib/store";
 import { elapsed, useNow } from "../lib/time";
 import { Icon, type IconName } from "./Icon";
 
@@ -24,7 +24,8 @@ const STATUS_WORD: Record<TaskStatus, string> = { running: "running", done: "", 
 export function commandStatus(ui: UiItem): TaskStatus {
   const item = ui.item;
   if (item.type !== "commandExecution") return "done";
-  if (item.status === "inProgress") return "running";
+  // Left in progress by a turn that was stopped: over, and neither a success nor a failure.
+  if (item.status === "inProgress") return ui.done ? "done" : "running";
   if (item.status === "failed" || item.status === "declined" || (item.exitCode != null && item.exitCode !== 0)) return "failed";
   return "done";
 }
@@ -46,7 +47,7 @@ export function TasksPane({ rootId, onSelectAgent }: { rootId: string | null; on
         const item = ui.item;
         if (item.type === "commandExecution") {
           list.push({
-            key: item.id,
+            key: `${row.id}:${itemKey(ui)}`,
             icon: "terminal",
             label: displayCommand(item.command),
             who,
@@ -57,11 +58,11 @@ export function TasksPane({ rootId, onSelectAgent }: { rootId: string | null; on
           });
         } else if (item.type === "mcpToolCall") {
           list.push({
-            key: item.id,
+            key: `${row.id}:${itemKey(ui)}`,
             icon: "tool",
             label: `${item.server}.${item.tool}`,
             who,
-            status: item.status === "inProgress" ? "running" : item.status === "failed" ? "failed" : "done",
+            status: item.status === "inProgress" && !ui.done ? "running" : item.status === "failed" ? "failed" : "done",
             startedAt: ui.startedAt,
             completedAt: ui.completedAt,
             body: JSON.stringify(item.arguments, null, 2),

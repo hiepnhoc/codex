@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { rpc } from "../lib/rpc";
-import { workspaceDiff, type WorkspaceDiff } from "../lib/git";
+import { failureDetail, workspaceDiff, type WorkspaceDiff } from "../lib/git";
 import { diffStats, parseDiff, type DiffStats } from "../lib/diff";
 import { dirname, resolveIn, watch, unwatch } from "../lib/fs";
 import { PANE_KINDS, paneKeys, paneLabel, setBrowserUrl, type PaneKind, type PaneTab, type Panes } from "../lib/panes";
@@ -9,7 +9,7 @@ import type { SessionKind } from "../lib/store";
 import { useColorScheme } from "../lib/theme";
 import type { FsChangedNotification } from "../protocol/v2/FsChangedNotification";
 import { FileIcon, Icon } from "./Icon";
-import { AgentTree } from "./AgentTree";
+import { AgentsPane } from "./AgentsPane";
 import { Browser } from "./Browser";
 import { DiffView } from "./DiffView";
 import { Editor, useReloadOnChange, type OpenFile } from "./Editor";
@@ -33,7 +33,8 @@ type Props = {
   setFiles: Dispatch<SetStateAction<OpenFile[]>>;
   onOpenFile: (path: string) => void;
   rootId: string | null;
-  viewId: string | null;
+  /** The sub-agent the Agents tab shows; null leaves the choice to the tab. */
+  agentId: string | null;
   onSelectAgent: (threadId: string) => void;
 };
 
@@ -106,8 +107,8 @@ function tabIcon(tab: PaneTab) {
 
 /**
  * Right column. In a Code session: one strip of tabs over the workspace (its uncommitted
- * changes, its files, shells, web pages, and every open file as a tab of its own), with the
- * session's agents listed underneath. A chat session has no workspace and only shows the agents.
+ * changes, its files, shells, web pages, the session's tasks and agents, and every open file as
+ * a tab of its own). A chat session has no workspace and only shows the agents.
  */
 export function RightPane(props: Props) {
   const { kind, cwd, panes, setPanes, turnDiff, files, setFiles } = props;
@@ -171,6 +172,8 @@ export function RightPane(props: Props) {
     setMenu(null);
     props.onOpenPane(k);
   };
+
+  const agents = <AgentsPane rootId={props.rootId} agentId={props.agentId} onSelect={props.onSelectAgent} onOpenFile={props.onOpenFile} />;
 
   return (
     <aside className="right">
@@ -254,11 +257,17 @@ export function RightPane(props: Props) {
             ) : (
               <div className="empty small">
                 <Icon name="diff" size={22} />
-                {fromGit ? "No uncommitted changes in this workspace." : "Not a git repository. Patches the agent applies in a turn show here."}
+                {fromGit
+                  ? "No uncommitted changes in this workspace."
+                  : workspace?.kind === "failed"
+                    ? "Could not read this workspace's changes. Patches the agent applies in a turn still show here."
+                    : "Not a git repository. Patches the agent applies in a turn show here."}
+                {workspace?.kind === "failed" && <span className="muted mono git-failure">{failureDetail(workspace.reason)}</span>}
               </div>
             ))}
-          {code && active?.kind === "files" && <FileTree root={cwd} selected={null} onOpen={props.onOpenFile} version={version} changes={changes} />}
+          {code && active?.kind === "files" && <FileTree root={cwd} onOpen={props.onOpenFile} version={version} changes={changes} />}
           {code && active?.kind === "tasks" && <TasksPane rootId={props.rootId} onSelectAgent={props.onSelectAgent} />}
+          {code && active?.kind === "agents" && agents}
           {panes.tabs.map((t) =>
             t.kind === "terminal" && started.includes(t.id) ? (
               <div key={t.id} className={`terminal-host ${t.id === panes.active ? "" : "hidden"}`}>
@@ -273,8 +282,8 @@ export function RightPane(props: Props) {
           {activeFile && <Editor root={cwd} file={activeFile} setFiles={setFiles} />}
         </div>
       </div>
-      <AgentTree rootId={props.rootId} viewId={props.viewId} onSelect={props.onSelectAgent} />
-      {kind === "chat" && <div className="grow" />}
+      {/* A chat has no tabs: its side pane is the agents of the session and nothing else. */}
+      {kind === "chat" && <div className="right-body">{agents}</div>}
     </aside>
   );
 }

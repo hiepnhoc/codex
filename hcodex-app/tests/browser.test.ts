@@ -141,6 +141,25 @@ describe("embeddingRefused", () => {
     expect(params.command.slice(-2)).toEqual(["--", "https://example.com/"]);
   });
 
+  it("has curl throw the page away where the host can: /dev/null is no file to curl.exe", async () => {
+    // Seen on Windows 11: with `-o /dev/null` curl.exe prints the status line, then stops with error 23.
+    const send = async (host: { platform: string; userAgent: string }) => {
+      vi.stubGlobal("navigator", host);
+      vi.resetModules();
+      const fresh = await import("../src/lib/browser");
+      const { rpc: freshRpc } = await import("../src/lib/rpc");
+      vi.mocked(freshRpc.request).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+      await fresh.embeddingRefused("https://example.com/");
+      // The latest request: the stand-in for the server may be the same one from host to host.
+      const sent = vi.mocked(freshRpc.request).mock.calls;
+      const [, params] = sent[sent.length - 1] as [string, { command: string[] }];
+      return params.command[params.command.indexOf("-o") + 1];
+    };
+    expect(await send({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" })).toBe("NUL");
+    expect(await send({ platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" })).toBe("/dev/null");
+    vi.unstubAllGlobals();
+  });
+
   it("counts a failed request as not refused", async () => {
     request.mockRejectedValue(new Error("app-server not connected"));
     await expect(embeddingRefused("https://example.com/")).resolves.toBe(false);

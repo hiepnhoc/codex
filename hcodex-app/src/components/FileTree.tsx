@@ -9,7 +9,6 @@ export type TreeChanges = { files: Map<string, FileStatus>; dirs: Set<string> };
 
 type Props = {
   root: string;
-  selected: string | null;
   onOpen: (path: string) => void;
   /** Bumped when something under the root changes on disk: open folders read themselves again. */
   version: number;
@@ -36,7 +35,7 @@ export function search(paths: string[], query: string): string[] {
 }
 
 /** The workspace's files: a tree, and a search box that finds a file by any part of its path. */
-export function FileTree({ root, selected, onOpen, version, changes }: Props) {
+export function FileTree({ root, onOpen, version, changes }: Props) {
   const [query, setQuery] = useState("");
   const [paths, setPaths] = useState<string[] | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -110,7 +109,7 @@ export function FileTree({ root, selected, onOpen, version, changes }: Props) {
         </div>
       ) : (
         <div className="tree">
-          <Dir path={root} name={basename(root) || root} depth={0} open selected={selected} onOpen={onOpen} version={version} changes={changes} />
+          <Dir path={root} name={basename(root) || root} depth={0} open onOpen={onOpen} version={version} changes={changes} />
         </div>
       )}
     </div>
@@ -122,13 +121,12 @@ type DirProps = {
   name: string;
   depth: number;
   open?: boolean;
-  selected: string | null;
   onOpen: (p: string) => void;
   version: number;
   changes: TreeChanges;
 };
 
-function Dir({ path, name, depth, open: initialOpen, selected, onOpen, version, changes }: DirProps) {
+function Dir({ path, name, depth, open: initialOpen, onOpen, version, changes }: DirProps) {
   const [open, setOpen] = useState(!!initialOpen);
   const [entries, setEntries] = useState<DirEntry[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -167,13 +165,13 @@ function Dir({ path, name, depth, open: initialOpen, selected, onOpen, version, 
           entries?.map((e) => {
             const child = join(path, e.fileName);
             if (e.isDirectory) {
-              return <Dir key={e.fileName} path={child} name={e.fileName} depth={depth + 1} selected={selected} onOpen={onOpen} version={version} changes={changes} />;
+              return <Dir key={e.fileName} path={child} name={e.fileName} depth={depth + 1} onOpen={onOpen} version={version} changes={changes} />;
             }
             const status = changes.files.get(child);
             return (
               <div
                 key={e.fileName}
-                className={`tree-row file ${selected === child ? "selected" : ""} ${status ?? ""}`}
+                className={`tree-row file ${status ?? ""}`}
                 style={{ paddingLeft: 6 + (depth + 1) * 14 }}
                 onClick={() => onOpen(child)}
               >

@@ -248,7 +248,7 @@ describe("Sidebar: footer", () => {
   });
 
   it("shows a long Windows path with Vietnamese text whole, leaving the cut to CSS", () => {
-    const footer = `pid 18244 · C:\\Users\\Nguyễn Văn Hiệp\\Tài liệu\\${"thư-mục-rất-dài\\".repeat(12)}hcodex.exe`;
+    const footer = `pid 18244 · C:\\Users\\Nguyễn Văn A\\Tài liệu\\${"thư-mục-rất-dài\\".repeat(12)}hcodex.exe`;
     setup({ footer });
     const el = document.querySelector(".side-footer")!;
     expect(el.querySelector(".ellipsis")?.textContent).toBe(footer);

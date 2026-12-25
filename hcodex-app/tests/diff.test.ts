@@ -67,6 +67,17 @@ describe("parseDiff", () => {
     expect(parseDiff("diff --git a/my notes.md b/my notes.md\n--- a/my notes.md\n+++ b/my notes.md\n@@ -1 +1 @@\n-a\n+b\n")[0].path).toBe("my notes.md");
   });
 
+  // As git wrote it for a real file of that name: a tab ends a name that has a blank in it.
+  it("drops the tab git puts after a name with a blank in it", () => {
+    const text = "diff --git a/ghi chú.txt b/ghi chú.txt\nindex 7898192..0f7bc76 100644\n--- a/ghi chú.txt\t\n+++ b/ghi chú.txt\t\n@@ -1 +1,2 @@\n a\n+c\n";
+    expect(parseDiff(text)[0]).toMatchObject({ path: "ghi chú.txt", status: "modified", added: 1, removed: 0 });
+  });
+
+  it("keeps the whole path of a deleted file whose folder is named `a b`", () => {
+    const text = "diff --git a/a b/c.txt b/a b/c.txt\ndeleted file mode 100644\n--- a/a b/c.txt\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
+    expect(parseDiff(text)[0]).toMatchObject({ path: "a b/c.txt", status: "deleted" });
+  });
+
   it("splits several files and keeps their order", () => {
     const text = MODIFIED + "diff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +1,2 @@\n one\n+two\n";
     expect(parseDiff(text).map((f) => [f.path, f.added, f.removed])).toEqual([

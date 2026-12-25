@@ -111,20 +111,17 @@ describe("notify", () => {
 });
 
 describe("notifications from the server", () => {
-  it("reach the handlers of their method, and the handlers of every method", async () => {
+  it("reach the handlers of their method, and no other", async () => {
     const rpc = await connected();
     const turn = vi.fn();
     const item = vi.fn();
-    const any = vi.fn();
     rpc.onNotification("turn/started", turn);
     rpc.onNotification("item/started", item);
-    rpc.onAnyNotification(any);
 
     await fromServer({ method: "turn/started", params: { threadId: "t1" } });
 
     expect(turn).toHaveBeenCalledExactlyOnceWith({ threadId: "t1" }, "turn/started");
     expect(item).not.toHaveBeenCalled();
-    expect(any).toHaveBeenCalledExactlyOnceWith({ threadId: "t1" }, "turn/started");
   });
 
   it("reach every handler of the same method", async () => {
@@ -141,14 +138,13 @@ describe("notifications from the server", () => {
   it("stop reaching a handler once it unsubscribes", async () => {
     const rpc = await connected();
     const one = vi.fn();
-    const any = vi.fn();
+    const other = vi.fn();
     const offOne = rpc.onNotification("turn/started", one);
-    const offAny = rpc.onAnyNotification(any);
+    rpc.onNotification("turn/started", other);
     offOne();
-    offAny();
     await fromServer({ method: "turn/started", params: {} });
     expect(one).not.toHaveBeenCalled();
-    expect(any).not.toHaveBeenCalled();
+    expect(other).toHaveBeenCalledOnce();
   });
 
   it("treat a null id as no id", async () => {
@@ -200,12 +196,9 @@ describe("requests from the server", () => {
 describe("a line that is not JSON", () => {
   it("is logged and dropped", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const rpc = await connected();
-    const any = vi.fn();
-    rpc.onAnyNotification(any);
+    await connected();
     await fromServer("Listening on stdio");
     expect(warn).toHaveBeenCalledOnce();
-    expect(any).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
 });
@@ -213,12 +206,13 @@ describe("a line that is not JSON", () => {
 describe("start and stop", () => {
   it("spawns the server once, however many callers ask", async () => {
     const rpc = new CodexRpc();
-    const [a, b] = await Promise.all([rpc.start({ codexHome: "/h" }), rpc.start()]);
+    const [a, b] = await Promise.all([rpc.start(), rpc.start()]);
     expect(a).toBe(INFO);
     expect(b).toBe(INFO);
     await rpc.start();
     expect(start).toHaveBeenCalledOnce();
-    expect(start.mock.calls[0][1]).toEqual({ codexHome: "/h" });
+    // The handlers and nothing else: the page names no program and no home.
+    expect(start.mock.calls[0]).toHaveLength(1);
   });
 
   it("can be tried again after a failed start", async () => {

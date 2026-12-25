@@ -45,5 +45,3 @@ monaco.editor.defineTheme("hcodex-light", {
   rules: [],
   colors: { "editor.background": "#ffffff", "editorGutter.background": "#ffffff", "editor.lineHighlightBackground": "#f4f5f7" },
 });
-
-export { monaco };

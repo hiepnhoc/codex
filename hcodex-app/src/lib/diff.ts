@@ -4,6 +4,21 @@ export type DiffLine = { kind: "add" | "del" | "ctx" | "hunk"; text: string; old
 export type FileStatus = "added" | "deleted" | "modified";
 export type FileDiff = { path: string; status: FileStatus; added: number; removed: number; lines: DiffLine[] };
 
+/**
+ * The path of a `diff --git a/<path> b/<path>` header. A path may itself hold " b/", so the
+ * two halves are measured, not searched for; a rename, whose halves differ, gets its path from
+ * the `+++` line that follows.
+ */
+function headerPath(rest: string): string {
+  const length = (rest.length - 5) / 2;
+  if (Number.isInteger(length) && length > 0) {
+    const path = rest.slice(2, 2 + length);
+    if (rest === `a/${path} b/${path}`) return path;
+  }
+  const match = / b\/(.+)$/.exec(rest);
+  return match ? match[1] : rest;
+}
+
 function parse(diff: string): FileDiff[] {
   const files: FileDiff[] = [];
   let file: FileDiff | null = null;
@@ -12,8 +27,7 @@ function parse(diff: string): FileDiff[] {
   let inHunk = false;
   for (const raw of diff.split("\n")) {
     if (raw.startsWith("diff --git ")) {
-      const match = / b\/(.+)$/.exec(raw);
-      file = { path: match ? match[1] : raw.slice(11), status: "modified", added: 0, removed: 0, lines: [] };
+      file = { path: headerPath(raw.slice(11)), status: "modified", added: 0, removed: 0, lines: [] };
       files.push(file);
       inHunk = false;
       continue;
@@ -22,7 +36,8 @@ function parse(diff: string): FileDiff[] {
     if (!inHunk) {
       if (raw.startsWith("new file mode")) file.status = "added";
       else if (raw.startsWith("deleted file mode")) file.status = "deleted";
-      else if (raw.startsWith("+++ b/")) file.path = raw.slice(6);
+      // git ends the name with a tab when it has a blank in it.
+      else if (raw.startsWith("+++ b/")) file.path = raw.slice(6).replace(/\t$/, "");
     }
     if (raw.startsWith("@@")) {
       const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(raw);

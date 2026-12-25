@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import MonacoEditor from "@monaco-editor/react";
 import "../lib/monaco";
 import { rpc } from "../lib/rpc";
-import { readFile, writeFile, basename, languageFor } from "../lib/fs";
+import { readFile, writeFile, basename, languageFor, pathKey } from "../lib/fs";
 import type { FsChangedNotification } from "../protocol/v2/FsChangedNotification";
 import { isWindows } from "../lib/platform";
 import { monacoTheme, useColorScheme } from "../lib/theme";
@@ -18,7 +18,9 @@ export function useReloadOnChange(files: OpenFile[], setFiles: SetFiles) {
   useEffect(() => {
     return rpc.onNotification("fs/changed", async (p) => {
       const { changedPaths } = p as FsChangedNotification;
-      const touched = filesRef.current.filter((f) => changedPaths.includes(f.path) && f.content === f.saved);
+      // The server names a changed file its own way (`C:\work\a.ts`); the app opened `C:\work/a.ts`.
+      const changed = new Set(changedPaths.map(pathKey));
+      const touched = filesRef.current.filter((f) => changed.has(pathKey(f.path)) && f.content === f.saved);
       if (!touched.length) return;
       const fresh = new Map<string, string>();
       await Promise.all(

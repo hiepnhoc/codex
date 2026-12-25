@@ -20,9 +20,11 @@ export type TransportHandlers = {
 };
 
 export interface Transport {
-  start(handlers: TransportHandlers, opts?: { codexBin?: string; codexHome?: string }): Promise<ServerInfo>;
+  /** Starts the server. Which program and which home is the backend's own decision, never the page's. */
+  start(handlers: TransportHandlers): Promise<ServerInfo>;
   send(line: string): Promise<void>;
   stop(): Promise<void>;
+  /** The folder the app was started in, when that names a project; `""` when it does not. */
   defaultCwd(): Promise<string>;
   log(level: string, message: string): void;
 }
@@ -32,16 +34,13 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 class TauriTransport implements Transport {
   private unlisten: Array<() => void> = [];
 
-  async start(handlers: TransportHandlers, opts?: { codexBin?: string; codexHome?: string }) {
+  async start(handlers: TransportHandlers) {
     this.unlisten.push(
       await listen<string>("codex-rpc", (e) => handlers.onLine(e.payload)),
       await listen<string>("codex-log", (e) => handlers.onLog(e.payload)),
       await listen("codex-exit", () => handlers.onExit()),
     );
-    return invoke<ServerInfo>("start_server", {
-      codexBin: opts?.codexBin ?? null,
-      codexHome: opts?.codexHome ?? null,
-    });
+    return invoke<ServerInfo>("start_server");
   }
 
   async send(line: string) {
@@ -92,7 +91,9 @@ class WebSocketTransport implements Transport {
   }
 
   async defaultCwd() {
-    return this.params.get("cwd") ?? "/";
+    // None named: the app then opens the workspace of last time. `/` is no folder to start in,
+    // and on a Windows host it is the root of whichever drive the server runs on.
+    return this.params.get("cwd") ?? "";
   }
 
   log() {}

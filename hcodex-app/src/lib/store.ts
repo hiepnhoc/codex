@@ -30,17 +30,32 @@ import type { TurnPlanUpdatedNotification } from "../protocol/v2/TurnPlanUpdated
 import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
 import type { TurnCompletedNotification } from "../protocol/v2/TurnCompletedNotification";
 import type { TurnDiffUpdatedNotification } from "../protocol/v2/TurnDiffUpdatedNotification";
+import type { ServerRequestResolvedNotification } from "../protocol/v2/ServerRequestResolvedNotification";
 import type { ThreadStartedNotification } from "../protocol/v2/ThreadStartedNotification";
 import type { ThreadStatusChangedNotification } from "../protocol/v2/ThreadStatusChangedNotification";
 import type { ThreadClosedNotification } from "../protocol/v2/ThreadClosedNotification";
 import type { ThreadTokenUsageUpdatedNotification } from "../protocol/v2/ThreadTokenUsageUpdatedNotification";
+import type { TokenUsageBreakdown } from "../protocol/v2/TokenUsageBreakdown";
+import type { TurnSteerParams } from "../protocol/v2/TurnSteerParams";
+import type { TurnInterruptParams } from "../protocol/v2/TurnInterruptParams";
+import type { ThreadInjectItemsParams } from "../protocol/v2/ThreadInjectItemsParams";
 import type { CommandExecutionRequestApprovalParams } from "../protocol/v2/CommandExecutionRequestApprovalParams";
 import type { FileChangeRequestApprovalParams } from "../protocol/v2/FileChangeRequestApprovalParams";
 
 export type UiItem = {
   item: ThreadItem;
+  /**
+   * One per entry of a thread's list, for React. The item's own id is not enough: a provider
+   * may give the first call of every answer the same id (`exec_command:0`, `msg-1`), and the
+   * server passes those on as item ids. Read it with `itemKey`.
+   */
+  key?: string;
+  /** Turn the item belongs to; not set when it is not known. */
+  turnId?: string;
   stream: string;
   done: boolean;
+  /** An `item/completed` came for it; an item that was only settled with its thread has none. */
+  closed?: boolean;
   /** Epoch ms when the item started (server time when given, else when it arrived); 0 when unknown (history). */
   startedAt: number;
   /** Epoch ms when it finished; null while running or unknown. */
@@ -73,6 +88,11 @@ export type ThreadMeta = {
   lastTurnMs: number | null;
   /** Current command, or the last thing the agent said or did. */
   activity: string;
+  /**
+   * Whether the server starts a turn typed for this thread. It refuses one for a sub-agent its
+   * parent owns; null when the server did not say.
+   */
+  directInput: boolean | null;
   /** False until `thread/read` (or start/resume) filled in the real metadata. */
   known: boolean;
   historyLoaded: boolean;
@@ -87,8 +107,11 @@ export type Approval = {
   | { kind: "file"; params: FileChangeRequestApprovalParams }
 );
 
-/** Context in use after the last model request, and the model's window when known. */
-export type Usage = { used: number; window: number | null };
+/**
+ * Context in use after the last model request, and the model's window when known. `last` is that
+ * request split by kind of token, `total` the sum over every request of the session.
+ */
+export type Usage = { used: number; window: number | null; last: TokenUsageBreakdown; total: TokenUsageBreakdown };
 
 type State = {
   threads: Record<string, ThreadMeta>;
@@ -153,6 +176,7 @@ function placeholder(id: string, parentId: string | null): ThreadMeta {
     turnId: null,
     lastTurnMs: null,
     activity: "",
+    directInput: null,
     known: false,
     historyLoaded: false,
   };
@@ -176,6 +200,8 @@ function upsertThread(t: Thread, extra?: Partial<ThreadMeta>) {
     role: t.agentRole,
     nickname: t.agentNickname,
     state: stateFromStatus(t.status, prev, isSub),
+    // An experimental field, which the generated types leave out. An unloaded thread has none.
+    directInput: (t as { canAcceptDirectInput?: boolean | null }).canAcceptDirectInput ?? prev?.directInput ?? null,
     known: true,
     ...extra,
   });
@@ -268,16 +294,55 @@ function registerChildren(parentId: string, item: ThreadItem) {
   }
 }
 
-function upsertItem(threadId: string, item: ThreadItem, done: boolean) {
+/** What React tells two entries of a list apart by. */
+export const itemKey = (ui: UiItem) => ui.key ?? ui.item.id;
+
+/** Where the newest entry of that id in that turn is, or -1. */
+function newest(list: UiItem[], id: string, turnId: string) {
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].item.id === id && (list[i].turnId ?? "") === turnId) return i;
+  return -1;
+}
+
+/** A key no entry of `list` has yet: the turn and the id, numbered from the second one on. */
+function freshKey(list: UiItem[], id: string, turnId: string) {
+  const base = turnId ? `${turnId}:${id}` : id;
+  const taken = list.filter((x) => (x.turnId ?? "") === turnId && x.item.id === id).length;
+  return taken ? `${base}#${taken + 1}` : base;
+}
+
+function upsertItem(threadId: string, turnId: string, item: ThreadItem, done: boolean) {
   const list = state.items[threadId] ?? EMPTY_ITEMS;
-  const i = list.findIndex((x) => x.item.id === item.id);
+  const i = newest(list, item.id, turnId);
+  const prev = i < 0 ? undefined : list[i];
+  // An item does not start once it is over, and is not completed twice: the same id after
+  // that is another item, whose provider reused the id. Without this the second answer or
+  // command of a session replaced the first one where it stood. A completion that comes
+  // late for an item settled with its thread (`closed` not set) is still its own.
+  const another = prev !== undefined && (done ? prev.closed === true : prev.done);
   const next = list.slice();
   const now = Date.now();
-  if (i < 0) {
-    next.push({ item, stream: "", done, startedAt: item.startedAtMs ?? now, completedAt: done ? (item.completedAtMs ?? now) : null });
+  if (!prev || another) {
+    next.push({
+      item,
+      key: freshKey(list, item.id, turnId),
+      turnId,
+      stream: "",
+      done,
+      closed: done,
+      startedAt: item.startedAtMs ?? now,
+      completedAt: done ? (item.completedAtMs ?? now) : null,
+    });
   } else {
-    const prev = next[i];
-    next[i] = { ...prev, item, done: done || prev.done, completedAt: prev.completedAt ?? (done ? (item.completedAtMs ?? now) : null) };
+    next[i] = {
+      ...prev,
+      item,
+      // A start that comes again for an item still under way (a stream that was retried)
+      // begins its text again: what the first attempt streamed is not part of the second.
+      stream: done ? prev.stream : "",
+      done: done || prev.done,
+      closed: done || prev.closed,
+      completedAt: prev.completedAt ?? (done ? (item.completedAtMs ?? now) : null),
+    };
   }
   set({ items: { ...state.items, [threadId]: next } });
   registerChildren(threadId, item);
@@ -285,10 +350,23 @@ function upsertItem(threadId: string, item: ThreadItem, done: boolean) {
   if (activity) patchThread(threadId, { activity });
 }
 
-function appendStream(threadId: string, itemId: string, delta: string) {
+/**
+ * A thread that has come to rest has nothing in progress. An interrupted command gets no
+ * `item/completed`, so without this it would read "running…" and keep counting for good.
+ * The item keeps the status the server last gave it; `done` is what says it is over.
+ */
+function settleItems(threadId: string) {
+  const list = state.items[threadId];
+  if (!list || list.every((x) => x.done)) return;
+  const now = Date.now();
+  set({ items: { ...state.items, [threadId]: list.map((x) => (x.done ? x : { ...x, done: true, completedAt: x.completedAt ?? now })) } });
+}
+
+function appendStream(threadId: string, turnId: string, itemId: string, delta: string) {
   const list = state.items[threadId];
   if (!list) return;
-  const i = list.findIndex((x) => x.item.id === itemId);
+  // The newest one: of two items with one id, only the later can still be streaming.
+  const i = newest(list, itemId, turnId);
   if (i < 0) return;
   const next = list.slice();
   next[i] = { ...next[i], stream: next[i].stream + delta };
@@ -296,16 +374,63 @@ function appendStream(threadId: string, itemId: string, delta: string) {
 }
 
 function itemsFromTurns(turns: Turn[]): UiItem[] {
-  return turns.flatMap((t) => t.items.map((item) => ({ item, stream: "", done: true, startedAt: item.startedAtMs ?? 0, completedAt: item.completedAtMs ?? null })));
+  const list: UiItem[] = [];
+  for (const t of turns) {
+    // What a turn still under way was doing when it was read gets its completion later.
+    const closed = t.status !== "inProgress";
+    for (const item of t.items) {
+      const key = freshKey(list, item.id, t.id);
+      list.push({ item, key, turnId: t.id, stream: "", done: true, closed, startedAt: item.startedAtMs ?? 0, completedAt: item.completedAtMs ?? null });
+    }
+  }
+  return list;
 }
 
-/** Replace a thread's items with its persisted history, keeping live items not yet persisted. */
+/**
+ * The turns the store has from their first item on: seen starting, or read from the history.
+ * Of any other turn it only has what came after it began to listen.
+ */
+const whole = new Set<string>();
+const turnKey = (threadId: string, turnId: string) => `${threadId}\n${turnId}`;
+
+/**
+ * Fills in, from a thread's persisted history, what the store does not have of it.
+ *
+ * A turn the store has whole is left as it is: it was either read from this history before,
+ * or seen as it happened, with its streamed text and its times. The two cannot be matched item
+ * by item: the history numbers its messages itself (`item-1`, `item-2`), where a live message
+ * has the id its provider gave it, so matching by id showed every message of a session twice
+ * once the session was opened again. Turn ids are the same on both sides.
+ *
+ * A turn the store only has the end of is the history's, followed by what the history does
+ * not have yet.
+ */
 function setHistory(threadId: string, turns: Turn[]) {
-  const history = itemsFromTurns(turns);
-  const seen = new Set(history.map((x) => x.item.id));
-  const live = (state.items[threadId] ?? EMPTY_ITEMS).filter((x) => !seen.has(x.item.id));
-  set({ items: { ...state.items, [threadId]: [...history, ...live] } });
-  for (const x of history) registerChildren(threadId, x.item);
+  const current = state.items[threadId] ?? EMPTY_ITEMS;
+  const here = new Map<string, UiItem[]>();
+  for (const x of current) {
+    const turn = x.turnId ?? "";
+    here.set(turn, [...(here.get(turn) ?? []), x]);
+  }
+  const kept = (t: Turn) => here.has(t.id) && whole.has(turnKey(threadId, t.id));
+  const fresh = itemsFromTurns(turns.filter((t) => !kept(t)));
+  const next: UiItem[] = [];
+  // In the history's order; what it does not have yet is newer, and comes after.
+  for (const t of turns) {
+    const mine = here.get(t.id) ?? [];
+    if (kept(t)) {
+      next.push(...mine);
+      continue;
+    }
+    const theirs = fresh.filter((x) => x.turnId === t.id);
+    const ids = new Set(theirs.map((x) => x.item.id));
+    next.push(...theirs, ...mine.filter((x) => !ids.has(x.item.id)));
+    whole.add(turnKey(threadId, t.id));
+  }
+  const saved = new Set(turns.map((t) => t.id));
+  next.push(...current.filter((x) => !saved.has(x.turnId ?? "")));
+  set({ items: { ...state.items, [threadId]: next } });
+  for (const x of fresh) registerChildren(threadId, x.item);
   patchThread(threadId, { historyLoaded: true });
 }
 
@@ -325,15 +450,20 @@ export function wireStore() {
     const { threadId, status } = p as ThreadStatusChangedNotification;
     ensureThread(threadId);
     const prev = state.threads[threadId];
-    patchThread(threadId, { state: stateFromStatus(status, prev, prev?.parentId != null) });
+    const next = stateFromStatus(status, prev, prev?.parentId != null);
+    patchThread(threadId, { state: next });
+    if (next !== "running" && next !== "waiting") settleItems(threadId);
   });
   rpc.onNotification("thread/closed", (p) => {
     const { threadId } = p as ThreadClosedNotification;
     if (state.threads[threadId]) patchThread(threadId, { state: "closed", turnStartedAt: null });
+    settleItems(threadId);
   });
   rpc.onNotification("turn/started", (p) => {
     const { threadId, turn } = p as TurnStartedNotification;
     ensureThread(threadId);
+    starting.delete(threadId);
+    whole.add(turnKey(threadId, turn.id));
     patchThread(threadId, { state: "running", turnStartedAt: Date.now(), turnId: turn.id });
     const { [threadId]: _dropped, ...errors } = state.errors;
     set({ errors });
@@ -349,6 +479,11 @@ export function wireStore() {
       turnStartedAt: null,
     });
     if (failed) set({ errors: { ...state.errors, [threadId]: turn.error?.message ?? "turn failed" } });
+    settleItems(threadId);
+    // A turn that is over asks nothing any more, whether or not the server said so one by one.
+    if (state.approvals.some((a) => a.threadId === threadId && a.params.turnId === turn.id)) {
+      set({ approvals: state.approvals.filter((a) => !(a.threadId === threadId && a.params.turnId === turn.id)) });
+    }
   });
   rpc.onNotification("turn/plan/updated", (p) => {
     const { threadId, turnId, explanation, plan } = p as TurnPlanUpdatedNotification;
@@ -363,27 +498,40 @@ export function wireStore() {
     set({
       usage: {
         ...state.usage,
-        [threadId]: { used: tokenUsage.last.totalTokens, window: tokenUsage.modelContextWindow },
+        [threadId]: {
+          used: tokenUsage.last.totalTokens,
+          window: tokenUsage.modelContextWindow,
+          last: tokenUsage.last,
+          total: tokenUsage.total,
+        },
       },
     });
   });
   rpc.onNotification("item/started", (p) => {
-    const { threadId, item } = p as ItemStartedNotification;
+    const { threadId, turnId, item } = p as ItemStartedNotification;
     ensureThread(threadId);
-    upsertItem(threadId, item, false);
+    upsertItem(threadId, turnId ?? "", item, false);
   });
   rpc.onNotification("item/completed", (p) => {
-    const { threadId, item } = p as ItemCompletedNotification;
+    const { threadId, turnId, item } = p as ItemCompletedNotification;
     ensureThread(threadId);
-    upsertItem(threadId, item, true);
+    upsertItem(threadId, turnId ?? "", item, true);
   });
   rpc.onNotification("item/agentMessage/delta", (p) => {
-    const { threadId, itemId, delta } = p as AgentMessageDeltaNotification;
-    appendStream(threadId, itemId, delta);
+    const { threadId, turnId, itemId, delta } = p as AgentMessageDeltaNotification;
+    appendStream(threadId, turnId ?? "", itemId, delta);
   });
   rpc.onNotification("item/commandExecution/outputDelta", (p) => {
-    const { threadId, itemId, delta } = p as CommandExecutionOutputDeltaNotification;
-    appendStream(threadId, itemId, delta);
+    const { threadId, turnId, itemId, delta } = p as CommandExecutionOutputDeltaNotification;
+    appendStream(threadId, turnId ?? "", itemId, delta);
+  });
+
+  // The server takes a question back when its turn ends or is stopped, and says so. The card
+  // then goes without an answer: there is nobody left to hear one.
+  rpc.onNotification("serverRequest/resolved", (p) => {
+    const { requestId } = p as ServerRequestResolvedNotification;
+    const key = String(requestId);
+    if (state.approvals.some((a) => a.key === key)) set({ approvals: state.approvals.filter((a) => a.key !== key) });
   });
 
   const ask = (kind: Approval["kind"]) => (params: unknown, id: number | string) =>
@@ -509,18 +657,72 @@ export async function sendTurn(threadId: string, text: string, model: string | n
   };
   patchThread(threadId, { state: "running", turnStartedAt: Date.now() });
   set({ diffs: { ...state.diffs, [threadId]: null } });
+  starting.add(threadId);
   try {
     await rpc.request("turn/start", params);
     return true;
   } catch (e) {
+    starting.delete(threadId);
     patchThread(threadId, { state: "error", turnStartedAt: null });
     set({ errors: { ...state.errors, [threadId]: String(e) } });
     return false;
   }
 }
 
+/** Threads whose turn was asked for and has not been announced: its id is not known yet. */
+const starting = new Set<string>();
+
+/**
+ * Stops the running turn. The server wants the id of the turn it should stop and refuses any
+ * other; an empty id stops a turn that is still starting.
+ */
 export function interrupt(threadId: string) {
-  rpc.request("turn/interrupt", { threadId }).catch(() => {});
+  const turnId = starting.has(threadId) ? "" : (state.threads[threadId]?.turnId ?? "");
+  const params: TurnInterruptParams = { threadId, turnId };
+  rpc.request("turn/interrupt", params).catch(() => {});
+}
+
+/** Whether a turn typed for this thread is taken, as far as the app can tell. */
+export function takesDirectInput(t: ThreadMeta): boolean {
+  // Without the server's word, an agent path marks a sub-agent that its parent owns.
+  return t.directInput ?? !(t.parentId && t.path);
+}
+
+/** How a message for an agent travelled: as a turn of its own, or as mail it reads later. */
+export type Delivery = "turn" | "mail";
+
+/**
+ * Sends `text` to one agent of the session. An agent that takes direct input gets a turn (or
+ * has the running one steered). A sub-agent owned by its parent takes no turn from outside:
+ * it gets mail, which it reads at its next step if it is working, and otherwise when its
+ * parent next wakes it. Rejects with the server's reason.
+ */
+export async function messageAgent(threadId: string, text: string): Promise<Delivery> {
+  const t = state.threads[threadId];
+  if (!t) throw new Error("This agent is not part of the open session.");
+  const input: TurnStartParams["input"] = [{ type: "text", text, text_elements: [] }];
+  if (takesDirectInput(t)) {
+    if (t.state === "running" && t.turnId && !starting.has(threadId)) {
+      const params: TurnSteerParams = { threadId, input, expectedTurnId: t.turnId };
+      await rpc.request("turn/steer", params);
+    } else {
+      const params: TurnStartParams = { threadId, input, model: null };
+      await rpc.request("turn/start", params);
+    }
+    return "turn";
+  }
+  if (!t.path) throw new Error("This agent has no address to send mail to.");
+  const params: ThreadInjectItemsParams = {
+    threadId,
+    items: [{ type: "agent_message", author: "/root", recipient: t.path, content: [{ type: "input_text", text }] }],
+  };
+  await rpc.request("thread/inject_items", params);
+  return "mail";
+}
+
+/** Asks the server to summarise the conversation so far, which frees context. */
+export async function compactThread(threadId: string): Promise<void> {
+  await rpc.request("thread/compact/start", { threadId });
 }
 
 // ---------------------------------------------------------------- selectors

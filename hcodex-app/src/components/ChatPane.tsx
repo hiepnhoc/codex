@@ -3,7 +3,7 @@ import {
   agentLabel,
   displayCommand,
   interrupt,
-  loadHistory,
+  itemKey,
   sendTurn,
   startThread,
   switchProvider,
@@ -29,9 +29,7 @@ import type { Catalog } from "../lib/models";
 import { FileIcon, Icon, Logo } from "./Icon";
 import { Markdown } from "./Markdown";
 import { ModelPicker } from "./ModelPicker";
-
-/** `950`, `1.2k`, `48k`: a token count in little room. One decimal below ten thousand, as long as it does not round up to it. */
-export const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 9950 ? 0 : 1)}k` : String(n));
+import { ContextMeter } from "./ContextMeter";
 
 type Props = {
   kind: SessionKind;
@@ -42,31 +40,29 @@ type Props = {
   onChoice: (c: ModelChoice) => void;
   /** Main thread of the open session; null before the first message. */
   rootId: string | null;
-  /** Thread shown in the transcript: the root, or one of its sub-agents. */
-  viewId: string | null;
   onRootChange: (threadId: string | null) => void;
-  onViewChange: (threadId: string | null) => void;
   onOpenFile: (path: string) => void;
+  /** A sub-agent named in the transcript was clicked. */
+  onOpenAgent: (threadId: string) => void;
   rightOpen: boolean;
   onToggleRight: () => void;
   onShowAgents: () => void;
 };
 
+/** How far from its end, in pixels, the list still counts as being read at the end. */
+const FOLLOW_WITHIN = 48;
+
 /** Centre column: one conversation, with the agent's work shown as compact activity lines. */
 export function ChatPane(props: Props) {
-  const { kind, cwd, choice, rootId, viewId, onRootChange, onViewChange, onOpenFile } = props;
-  const shownId = viewId ?? rootId;
+  const { kind, cwd, choice, rootId, onRootChange, onOpenFile } = props;
   const root = useThread(rootId);
-  const shown = useThread(shownId);
-  const items = useItems(shownId);
-  const rootItems = useItems(rootId);
+  const items = useItems(rootId);
   const rootError = useError(rootId);
-  const shownError = useError(shownId);
   const approvals = useApprovals(rootId);
   const usage = useUsage(rootId);
-  const planRaw = usePlan(shownId);
+  const planRaw = usePlan(rootId);
   // A plan belongs to one turn: show it for the running or last turn only.
-  const plan = planRaw && shown?.turnId && planRaw.turnId === shown.turnId ? planRaw : null;
+  const plan = planRaw && root?.turnId && planRaw.turnId === root.turnId ? planRaw : null;
   const agents = useAgentRows(rootId).filter((r) => r.depth > 0);
   // What is typed and why a send failed belong to one session; this component outlives them all.
   // A session that has no thread yet is keyed by its mode alone.
@@ -79,22 +75,30 @@ export function ChatPane(props: Props) {
   const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const watchingSub = rootId != null && shownId !== rootId;
   const running = root?.state === "running" || root?.state === "waiting" || busy;
   const switching = !!(root && choice.provider && root.provider && choice.provider !== root.provider);
 
+  // The list follows its end while the reader is there, and stops once they scroll up to
+  // read: a turn that streams would otherwise pull them back down with every word.
+  const following = useRef(true);
+  const onListScroll = () => {
+    const el = listRef.current;
+    if (el) following.current = el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_WITHIN;
+  };
+  // A session opens at its end.
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
-  }, [items, shownId]);
-
-  // A sub-agent's task prompt and earlier turns are only in its saved history.
+    following.current = true;
+  }, [rootId]);
+  // A question takes its room from the list, so the step it asks about would slip out of view.
   useEffect(() => {
-    if (watchingSub && shown && !shown.historyLoaded) loadHistory(shown.id);
-  }, [watchingSub, shown]);
+    if (following.current) listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+  }, [items, rootId, approvals.length]);
 
   const send = useCallback(async () => {
     const text = input.trim();
-    if (!text || running || watchingSub) return;
+    if (!text || running) return;
+    // Whoever sends a message wants to see what comes of it.
+    following.current = true;
     // The session the message ends up in: the thread it creates or forks gets a key of its own.
     // (State updaters run later, so each one is given the key as it is now.)
     let key = sessionKey;
@@ -130,7 +134,6 @@ export function ChatPane(props: Props) {
         id = await switchProvider(id, cwd, choice, opts);
         moveTo(id);
       }
-      onViewChange(null);
       // A turn the server refused is the thread's own error; the message still has to come back.
       if (!(await sendTurn(id, text, choice.model))) giveBack();
     } catch (e) {
@@ -140,33 +143,20 @@ export function ChatPane(props: Props) {
     } finally {
       setBusy(false);
     }
-  }, [input, sessionKey, running, watchingSub, rootId, switching, cwd, choice, kind, props.catalog, onRootChange, onViewChange]);
+  }, [input, sessionKey, running, rootId, switching, cwd, choice, kind, props.catalog, onRootChange]);
 
-  const error = localError || shownError || (watchingSub ? "" : rootError);
+  const error = localError || rootError;
   // A thread gets its server-side title after the first turn; until then use the first message.
-  const firstMessage = rootItems.find((x) => x.item.type === "userMessage")?.item;
+  const firstMessage = items.find((x) => x.item.type === "userMessage")?.item;
   const firstText = firstMessage?.type === "userMessage" ? firstMessage.content.map((c) => ("text" in c ? c.text : "")).join("").trim().split("\n")[0] : "";
   const title = root?.title && root.title !== "(untitled)" ? root.title : firstText || (kind === "chat" ? "New chat" : "New session");
   const active = agents.filter((a) => a.state === "running" || a.state === "waiting").length;
   const finished = agents.length - active;
-  const percent = usage?.window ? Math.min(100, Math.round((usage.used / usage.window) * 100)) : null;
-  const shownRunning = watchingSub ? shown?.state === "running" : running;
 
   return (
     <section className="chat">
       <header className="chat-header">
-        {watchingSub && shown ? (
-          <>
-            <button className="ghost" onClick={() => onViewChange(null)} title="Back to the main thread">
-              <Icon name="back" /> Main
-            </button>
-            <span className="chat-title ellipsis">
-              {agentLabel(shown)} <span className="muted">· {shown.model ?? "?"} · watch only</span>
-            </span>
-          </>
-        ) : (
-          <span className="chat-title ellipsis">{title}</span>
-        )}
+        <span className="chat-title ellipsis">{title}</span>
         {agents.length > 0 && (
           <button className={`pill ${active ? "live" : ""}`} onClick={props.onShowAgents} title="Show the agents of this session">
             <Icon name="agent" size={14} />
@@ -182,9 +172,9 @@ export function ChatPane(props: Props) {
         )}
       </header>
 
-      <div className="items" ref={listRef}>
+      <div className="items" ref={listRef} onScroll={onListScroll}>
         <div className="items-inner">
-          {items.length === 0 && !watchingSub && (
+          {items.length === 0 && (
             <div className="welcome">
               <Logo size={40} />
               <div className="welcome-title">{kind === "chat" ? "Ask anything" : "What should we work on?"}</div>
@@ -199,8 +189,7 @@ export function ChatPane(props: Props) {
               </div>
             </div>
           )}
-          {watchingSub && items.length === 0 && <div className="muted small">Nothing from this agent yet.</div>}
-          <Transcript items={items} running={!!shownRunning} plan={plan} onOpenFile={onOpenFile} onOpenAgent={onViewChange} />
+          <Transcript items={items} running={running} plan={plan} onOpenFile={onOpenFile} onOpenAgent={props.onOpenAgent} />
           {error && <div className="error small">{error}</div>}
         </div>
       </div>
@@ -209,12 +198,11 @@ export function ChatPane(props: Props) {
         {approvals.map((a) => (
           <ApprovalView key={a.key} approval={a} />
         ))}
-        <div className={`composer ${watchingSub ? "disabled" : ""}`}>
+        <div className="composer">
           <textarea
             value={input}
-            disabled={watchingSub}
             rows={2}
-            placeholder={watchingSub ? "Watching a sub-agent. Go back to Main to send a message." : kind === "chat" ? "Message hcodex" : "Message or give a task"}
+            placeholder={kind === "chat" ? "Message hcodex" : "Message or give a task"}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               // Enter sends; Shift+Enter adds a line. Ignore Enter while an IME is composing.
@@ -237,7 +225,7 @@ export function ChatPane(props: Props) {
                 <Icon name="stop" size={14} />
               </button>
             ) : (
-              <button className="send" onClick={send} disabled={watchingSub || !input.trim()} title="Send (Enter)" aria-label="Send">
+              <button className="send" onClick={send} disabled={!input.trim()} title="Send (Enter)" aria-label="Send">
                 <Icon name="up" size={14} />
               </button>
             )}
@@ -248,15 +236,7 @@ export function ChatPane(props: Props) {
             {kind === "chat" ? "Read-only: answers without touching your files" : "Edits stay inside the workspace; anything else asks first"}
           </span>
           <span className="grow" />
-          {usage && <span>{compact(usage.used)} tokens</span>}
-          {percent != null && (
-            <>
-              <span className={`meter ${percent >= 80 ? "high" : ""}`} title={`${percent}% of the context window used`}>
-                <i style={{ width: `${percent}%` }} />
-              </span>
-              <span>{percent}%</span>
-            </>
-          )}
+          <ContextMeter usage={usage} threadId={rootId} running={running} />
         </div>
       </div>
     </section>
@@ -291,7 +271,7 @@ const Caret = () => (
   </span>
 );
 
-type ItemProps = { ui: UiItem; time?: string; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+type ItemProps = { ui: UiItem; time?: string; onOpenAgent: (threadId: string) => void };
 
 const Working = () => (
   <div className="working" aria-live="polite">
@@ -322,7 +302,8 @@ export function toBlocks(items: UiItem[]): Block[] {
 
 type TranscriptProps = { items: UiItem[]; running: boolean; plan: Plan | null; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
 
-function Transcript({ items, running, plan, onOpenFile, onOpenAgent }: TranscriptProps) {
+/** A thread as it is read: messages, and between them the work done, folded into blocks. */
+export function Transcript({ items, running, plan, onOpenFile, onOpenAgent }: TranscriptProps) {
   const blocks = useMemo(() => toBlocks(items), [items]);
   let lastUser = -1;
   blocks.forEach((b, i) => {
@@ -335,9 +316,9 @@ function Transcript({ items, running, plan, onOpenFile, onOpenAgent }: Transcrip
     <>
       {blocks.map((b, i) =>
         b.kind === "msg" ? (
-          <ItemView key={b.ui.item.id} ui={b.ui} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+          <ItemView key={itemKey(b.ui)} ui={b.ui} onOpenAgent={onOpenAgent} />
         ) : (
-          <ActivityBlock key={b.items[0].item.id} items={b.items} live={running && i === last} plan={i === planAt ? plan : null} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+          <ActivityBlock key={itemKey(b.items[0])} items={b.items} live={running && i === last} plan={i === planAt ? plan : null} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
         ),
       )}
       {plan && planAt < 0 && <PlanCard plan={plan} />}
@@ -388,9 +369,9 @@ function ActivityBlock({ items, live, plan, onOpenFile, onOpenAgent }: ActivityP
         {plan && <PlanCard plan={plan} />}
         {rows.map((r) =>
           r.kind === "files" ? (
-            <FileGroup key={r.items[0].item.id} items={r.items} onOpenFile={onOpenFile} />
+            <FileGroup key={itemKey(r.items[0])} items={r.items} onOpenFile={onOpenFile} />
           ) : (
-            <ItemView key={r.ui.item.id} ui={r.ui} time={rowTime(r.ui, now)} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+            <ItemView key={itemKey(r.ui)} ui={r.ui} time={rowTime(r.ui, now)} onOpenAgent={onOpenAgent} />
           ),
         )}
         {live && settled && <Working />}
@@ -429,17 +410,18 @@ type Change = { path: string; kind: "add" | "delete" | "update"; diff: string };
 /** Files changed in one go: one group with the total; each file opens its diff in place. */
 function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: string) => void }) {
   const files = useMemo(() => {
-    const out: Array<{ c: Change; file: FileDiff | null }> = [];
+    const out: Array<{ key: string; c: Change; file: FileDiff | null }> = [];
     for (const ui of items) {
       if (ui.item.type !== "fileChange") continue;
-      for (const ch of ui.item.changes) {
+      ui.item.changes.forEach((ch, n) => {
         const c: Change = { path: ch.path, kind: ch.kind.type, diff: ch.diff };
-        out.push({ c, file: parseDiff(changeAsDiff(c.path, c.kind, c.diff))[0] ?? null });
-      }
+        // Not the path: one file is often changed twice in a row.
+        out.push({ key: `${itemKey(ui)}:${n}`, c, file: parseDiff(changeAsDiff(c.path, c.kind, c.diff))[0] ?? null });
+      });
     }
     return out;
   }, [items]);
-  const status = items.some((ui) => ui.item.type === "fileChange" && ui.item.status === "inProgress")
+  const status = items.some((ui) => ui.item.type === "fileChange" && ui.item.status === "inProgress" && !ui.done)
     ? "applying…"
     : items.some((ui) => ui.item.type === "fileChange" && (ui.item.status === "failed" || ui.item.status === "declined"))
       ? "failed"
@@ -448,6 +430,9 @@ function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: str
   if (files.length === 1) return <FileRow c={files[0].c} file={files[0].file} status={status} onOpenFile={onOpenFile} />;
   const kinds = new Set(files.map((f) => f.c.kind));
   const word = kinds.size === 1 ? CHANGE_WORD[files[0].c.kind] : "Changed";
+  // Two changes to one file are one file: the count is of files, and says so when it differs.
+  const paths = new Set(files.map((f) => f.c.path)).size;
+  const count = paths === files.length ? `${paths} files` : `${paths} ${paths === 1 ? "file" : "files"} in ${files.length} changes`;
   const added = files.reduce((n, f) => n + (f.file?.added ?? diffStat(f.c.diff).added), 0);
   const removed = files.reduce((n, f) => n + (f.file?.removed ?? diffStat(f.c.diff).removed), 0);
   return (
@@ -455,7 +440,7 @@ function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: str
       <summary>
         <Icon name="diff" size={14} />
         <span className="name">
-          {word} {files.length} files
+          {word} {count}
         </span>
         {added > 0 && <span className="plus">+{added}</span>}
         {removed > 0 && <span className="minus">-{removed}</span>}
@@ -463,7 +448,7 @@ function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: str
         <Caret />
       </summary>
       {files.map((f) => (
-        <FileRow key={f.c.path} c={f.c} file={f.file} status="" onOpenFile={onOpenFile} />
+        <FileRow key={f.key} c={f.c} file={f.file} status="" onOpenFile={onOpenFile} />
       ))}
     </details>
   );
@@ -517,7 +502,7 @@ export function diffStat(diff: string): { added: number; removed: number } {
 
 const CHANGE_WORD = { add: "Created", delete: "Deleted", update: "Edited" } as const;
 
-function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
+function ItemView({ ui, time, onOpenAgent }: ItemProps) {
   const { item, stream, done } = ui;
   const threads = useThreads();
   const agentName = (id: string) => (threads[id] ? agentLabel(threads[id]) : `agent ${id.slice(-6)}`);
@@ -525,17 +510,21 @@ function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
   switch (item.type) {
     case "userMessage":
       return <div className="msg user">{item.content.map((c) => ("text" in c ? c.text : `[${c.type}]`)).join("")}</div>;
-    case "agentMessage":
+    case "agentMessage": {
+      // The final text once there is one. An answer that was stopped never gets it: what it
+      // had streamed by then is all there is, and stays.
+      const text = done ? item.text || stream : stream;
       return (
         <div className="msg assistant">
-          <Markdown text={done ? item.text : stream} />
-          {done && item.text && (
+          <Markdown text={text} />
+          {done && text && (
             <div className="msg-actions">
-              <CopyButton text={item.text} />
+              <CopyButton text={text} />
             </div>
           )}
         </div>
       );
+    }
     case "reasoning": {
       if (!item.summary.length) return null;
       // The summary's first line says what the agent was thinking about; the rest opens on click.
@@ -565,7 +554,7 @@ function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
             <span className="mono ellipsis" title={item.command}>
               {displayCommand(item.command)}
             </span>
-            {item.status !== "completed" && <span className="muted"> {item.status === "inProgress" ? "running…" : item.status}</span>}
+            {item.status !== "completed" && <span className="muted"> {item.status === "inProgress" ? (done ? "stopped" : "running…") : item.status}</span>}
             <Caret />
             {T}
           </summary>
@@ -573,26 +562,6 @@ function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
         </details>
       );
     }
-    case "fileChange":
-      return (
-        <>
-          {item.changes.map((c) => {
-            const { added, removed } = diffStat(c.diff);
-            return (
-              <div key={c.path} className="file-card" onClick={() => onOpenFile(c.path)} title={`Open ${c.path}`}>
-                <span className="tile">
-                  <FileIcon name={c.path} />
-                </span>
-                <span className="muted">{CHANGE_WORD[c.kind.type]}</span>
-                <span className="name ellipsis">{basename(c.path)}</span>
-                {added > 0 && <span className="plus">+{added}</span>}
-                {removed > 0 && <span className="minus">-{removed}</span>}
-                {item.status !== "completed" && <span className="muted">{item.status === "inProgress" ? "applying…" : item.status}</span>}
-              </div>
-            );
-          })}
-        </>
-      );
     case "plan":
       return (
         <details className="act" open>
@@ -624,7 +593,7 @@ function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
           {item.receiverThreadIds.length === 0 && (
             <div className="act">
               <Icon name="agent" size={14} />
-              {item.tool} <span className="muted">{item.status === "inProgress" ? "…" : item.status}</span>
+              {item.tool} <span className="muted">{item.status === "inProgress" ? (done ? "stopped" : "…") : item.status}</span>
             </div>
           )}
         </>
@@ -651,20 +620,73 @@ function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
   }
 }
 
+/** How many paths a question about a change lists before it only counts the rest. */
+const APPROVAL_FILES = 6;
+
+/** What a question is about: the command as typed, the host to reach, or the files of the change. */
+function ApprovalSubject({ approval, who }: { approval: Approval; who: string }) {
+  const items = useItems(approval.threadId);
+  if (approval.kind === "command") {
+    const net = approval.params.networkApprovalContext;
+    if (net) {
+      return (
+        <>
+          <div className="small">{who} wants to reach:</div>
+          <pre className="mono small">
+            {net.host} ({net.protocol})
+          </pre>
+        </>
+      );
+    }
+    const raw = approval.params.command ?? null;
+    // Without the shell wrapper, as the transcript shows it; the whole line is the tooltip.
+    const shown = raw == null ? "(command)" : displayCommand(raw);
+    return (
+      <>
+        <div className="small">{who} wants to run:</div>
+        <pre className="mono small" title={raw != null && shown !== raw ? raw : undefined}>
+          {shown}
+        </pre>
+      </>
+    );
+  }
+  // The change itself arrived as an item before the question about it.
+  const { itemId, turnId, grantRoot } = approval.params;
+  let paths: string[] = [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const { item } = items[i];
+    if (item.id !== itemId || item.type !== "fileChange" || (items[i].turnId ?? turnId) !== turnId) continue;
+    paths = item.changes.map((c) => c.path);
+    break;
+  }
+  const what = paths.length === 0 ? "files" : paths.length === 1 ? "a file:" : `${paths.length} files:`;
+  return (
+    <>
+      <div className="small">
+        {who} wants to change {what}
+      </div>
+      {paths.length > 0 && (
+        <pre className="mono small">
+          {paths.slice(0, APPROVAL_FILES).join("\n")}
+          {paths.length > APPROVAL_FILES && `\n… and ${paths.length - APPROVAL_FILES} more`}
+        </pre>
+      )}
+      {grantRoot && (
+        <div className="muted small">
+          Allow for session lets it write under <span className="mono">{grantRoot}</span> without asking again.
+        </div>
+      )}
+    </>
+  );
+}
+
 function ApprovalView({ approval }: { approval: Approval }) {
   const { resolve } = approval;
   const thread = useThread(approval.threadId);
   const who = thread && thread.parentId ? agentLabel(thread) : "hcodex";
   return (
     <div className="approval">
-      {approval.kind === "command" ? (
-        <>
-          <div className="small">{who} wants to run:</div>
-          <pre className="mono small">{approval.params.command ?? "(command)"}</pre>
-        </>
-      ) : (
-        <div className="small">{who} wants to change files</div>
-      )}
+      <ApprovalSubject approval={approval} who={who} />
       {approval.params.reason && <div className="muted small">{approval.params.reason}</div>}
       <div className="row">
         <button className="primary" onClick={() => resolve("accept")}>

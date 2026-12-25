@@ -9,7 +9,6 @@ vi.mock("../src/lib/rpc", () => ({
     notify: vi.fn(),
     onNotification: vi.fn(),
     onServerRequest: vi.fn(),
-    onAnyNotification: vi.fn(),
     onLog: vi.fn(),
     onExit: vi.fn(),
     start: vi.fn(),
@@ -62,7 +61,7 @@ const settle = () => act(flush);
 const EMPTY_CATALOG: Catalog = { defaultChoice: { provider: "", model: "" }, providers: [] };
 
 function setup(page: Props["page"], over: Partial<Props> = {}) {
-  const props: Props = { page, cwd: "/work/app", home: "/home/me/.hcodex", catalog: EMPTY_CATALOG, onClose: vi.fn(), ...over };
+  const props: Props = { page, cwd: "/work/app", home: "/home/me/.hcodex", catalog: EMPTY_CATALOG, onCatalogChanged: vi.fn(), onClose: vi.fn(), ...over };
   const view = render(<Pages {...props} />);
   return { props, view };
 }
@@ -135,6 +134,22 @@ describe("Pages: the frame around a page", () => {
     expect(props.onClose).not.toHaveBeenCalled();
   });
 
+  it("has the app list its providers again on Reload of the Providers page", async () => {
+    routes["modelProvider/list"] = () => ({ data: [], defaultProviderId: "", canChangeDefault: true });
+    const { props } = await loaded("providers");
+    expect(props.onCatalogChanged).not.toHaveBeenCalled();
+    reload();
+    await settle();
+    expect(props.onCatalogChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["plugins", "skills", "mcp", "proxies"] as const)("leaves the app's providers alone on Reload of the %s page", async (page) => {
+    const { props } = await loaded(page);
+    reload();
+    await settle();
+    expect(props.onCatalogChanged).not.toHaveBeenCalled();
+  });
+
   it("gives the Hibox page a body without padding, for the frame to fill", async () => {
     await loaded("hibox");
     expect(body().classList.contains("page-frame")).toBe(true);
@@ -160,9 +175,9 @@ describe("Pages: the frame around a page", () => {
   });
 
   it("mounts the Proxies page with the hcodex home, and a fresh one on Reload", async () => {
-    await loaded("proxies", { home: "/Users/hiep/.hcodex" });
+    await loaded("proxies", { home: "/Users/me/.hcodex" });
     const first = screen.getByTestId("proxies-page");
-    expect(first.textContent).toBe("/Users/hiep/.hcodex");
+    expect(first.textContent).toBe("/Users/me/.hcodex");
     reload();
     expect(screen.getByTestId("proxies-page")).not.toBe(first);
     expect(request).not.toHaveBeenCalled();
@@ -179,8 +194,8 @@ const skillsOf = (...lists: SkillMetadata[][]): SkillsListResponse => ({ data: l
 describe("Skills page", () => {
   it("asks for the skills of the session's folder, from the cache", async () => {
     routes["skills/list"] = () => skillsOf([]);
-    await loaded("skills", { cwd: "C:\\Users\\Hiệp\\Dự án" });
-    expect(calls("skills/list")).toEqual([{ cwds: ["C:\\Users\\Hiệp\\Dự án"], forceReload: false }]);
+    await loaded("skills", { cwd: "C:\\Users\\Người Dùng\\Dự án" });
+    expect(calls("skills/list")).toEqual([{ cwds: ["C:\\Users\\Người Dùng\\Dự án"], forceReload: false }]);
   });
 
   it("says Loading until the answer is there", async () => {
@@ -799,24 +814,34 @@ const providersOf = (...data: ModelProviderSummary[]): ModelProviderListResponse
 const catalogOf = (...providers: ProviderModels[]): Catalog => ({ defaultChoice: { provider: providers[0]?.id ?? "", model: providers[0]?.models[0] ?? "" }, providers });
 
 describe("Providers page", () => {
-  const NOTE = "Providers the model picker can use. Add or change them with /provider in the hcodex terminal app, or in ~/.hcodex/config.toml.";
+  const NOTE = "Providers the model picker can use. A new session starts on the default one.";
 
-  it("asks the server for the providers' addresses", async () => {
+  it("asks the server for the providers, and for the config of the session's folder", async () => {
     routes["modelProvider/list"] = () => providersOf();
-    await loaded("providers");
-    expect(request.mock.calls).toEqual([["modelProvider/list", {}]]);
+    await loaded("providers", { cwd: "/work/site" });
+    expect(request.mock.calls).toEqual([
+      ["modelProvider/list", {}],
+      ["config/read", { cwd: "/work/site", excludeOrigins: true }],
+    ]);
   });
 
-  it("says where providers are added and changed", async () => {
+  it("says what the list is, and offers to add a provider", async () => {
     routes["modelProvider/list"] = () => providersOf();
     await loaded("providers");
     expect(document.querySelector(".page-note")?.textContent).toBe(NOTE);
+    expect(screen.getByRole("button", { name: "Add provider" })).not.toBeNull();
   });
 
-  it("shows only that note when the catalog has no provider", async () => {
+  it("shows only that when neither the catalog nor the server has a provider", async () => {
+    routes["modelProvider/list"] = () => providersOf();
+    await loaded("providers", { catalog: EMPTY_CATALOG });
+    expect(body().textContent).toBe(`${NOTE} Add provider`);
+  });
+
+  it("lists a provider the server has before the model picker's catalog does", async () => {
     routes["modelProvider/list"] = () => providersOf(address("hibox", "https://hibox.example.dev/v1"));
     await loaded("providers", { catalog: EMPTY_CATALOG });
-    expect(body().textContent).toBe(NOTE);
+    expect(rowsOf()).toEqual([["hibox", "default", "https://hibox.example.dev/v1"]]);
   });
 
   it("lists the providers of the model picker at once, without waiting for the addresses", async () => {
@@ -856,10 +881,16 @@ describe("Providers page", () => {
     expect(badge("hibox")).toBeNull();
   });
 
-  it("lists only what the model picker has, not every provider the server knows", async () => {
+  it("leaves out the openai provider the server always lists, as the model picker does", async () => {
     routes["modelProvider/list"] = () => providersOf(address("hibox", "https://hibox.example.dev/v1"), address("openai", "https://api.openai.com/v1"));
     await loaded("providers", { catalog: catalogOf(models("hibox", ["gpt-5"])) });
     expect(rowsOf().map(([name]) => name)).toEqual(["hibox"]);
+  });
+
+  it("lists openai when it is the model picker's default", async () => {
+    routes["modelProvider/list"] = () => providersOf(address("openai", "https://api.openai.com/v1"));
+    await loaded("providers", { catalog: catalogOf(models("openai", ["gpt-5"])) });
+    expect(rowsOf()).toEqual([["openai", "default", "1 model · https://api.openai.com/v1"]]);
   });
 
   it("shows why a provider's models could not be listed, as a warning, in place of their count", async () => {
@@ -904,6 +935,54 @@ describe("Providers page", () => {
     ]);
     expect(calls("modelProvider/list")).toHaveLength(1);
   });
+
+  /** A provider the user may change, as the server lists it. */
+  const gateway = (id: string): ModelProviderSummary => ({ id, name: id, canEdit: true, baseUrl: `https://${id}.example.dev/v1`, settings: { type: "customGateway", auth: { mode: "none" } } });
+
+  it("tells the app that the catalog is out of date after a change", async () => {
+    let defaultId = "hibox";
+    routes["modelProvider/list"] = () => ({ data: [gateway("hibox"), gateway("ollama")], defaultProviderId: defaultId, canChangeDefault: true });
+    routes["config/read"] = () => ({ config: { model_provider: defaultId } });
+    routes["modelProvider/default/set"] = ({ providerId }) => ((defaultId = String(providerId)), { status: "ok" });
+    routes["model/list"] = () => ({ data: [{ model: "qwen3" }], nextCursor: null });
+    const { props } = await loaded("providers", { catalog: catalogOf(models("hibox", ["gpt-5"]), models("ollama", ["qwen3"])) });
+    expect(props.onCatalogChanged).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Make default" }));
+    await settle();
+    expect(calls("modelProvider/default/set")).toEqual([{ providerId: "ollama" }]);
+    expect(props.onCatalogChanged).toHaveBeenCalledTimes(1);
+    expect(badge("ollama")?.textContent).toBe("default");
+  });
+
+  it("stores a pasted key under the hcodex home it was given, a Windows one included", async () => {
+    vi.mocked(rpc.start).mockResolvedValue({ codex_bin: "C:\\Users\\Some User\\.hcodex\\bin\\hcodex.exe", codex_home: null, pid: 4242 });
+    const listed: ModelProviderSummary[] = [];
+    routes["modelProvider/list"] = () => ({ data: listed, defaultProviderId: "openai", canChangeDefault: true });
+    routes["config/read"] = () => ({ config: {} });
+    routes["modelProvider/config/write"] = () => (listed.push(gateway("gateway")), { provider: listed[0] });
+    routes["model/list"] = () => ({ data: [], nextCursor: null });
+    for (const method of ["fs/createDirectory", "fs/writeFile", "config/batchWrite"]) routes[method] = () => ({});
+    await loaded("providers", { home: "C:\\Users\\Some User\\.hcodex", catalog: catalogOf(models("local-proxy", ["m1"])) });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Gateway" } });
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://gateway.example.dev/v1" } });
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "paste" } });
+    fireEvent.change(screen.getByLabelText("Key"), { target: { value: "sk-test-123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await settle();
+
+    const file = "C:\\Users\\Some User\\.hcodex/provider-credentials/gateway.token";
+    expect(calls("fs/createDirectory")).toEqual([{ path: "C:\\Users\\Some User\\.hcodex/provider-credentials", recursive: true }]);
+    expect((calls("fs/writeFile") as Array<{ path: string }>).map((p) => p.path)).toEqual([file, file]);
+    // Nothing closes the file to others on Windows: there is no shell step, so `command/exec` has no answer here.
+    expect(calls("command/exec")).toEqual([]);
+    expect((calls("config/batchWrite") as Array<{ edits: Array<{ keyPath: string; value: unknown }> }>)[0].edits.slice(-2)).toEqual([
+      { keyPath: 'model_providers."gateway".auth.command', value: "C:\\Users\\Some User\\.hcodex\\bin\\hcodex.exe", mergeStrategy: "replace" },
+      { keyPath: 'model_providers."gateway".auth.args', value: ["provider-credential", "gateway"], mergeStrategy: "replace" },
+    ]);
+    expect(rowsOf().map(([name]) => name)).toEqual(["local-proxy", "gateway"]);
+  });
 });
 
 // ---------------------------------------------------------------- hibox
@@ -931,7 +1010,7 @@ describe("Hibox page", () => {
   it("explains how to add the provider when none is named hibox", async () => {
     routes["modelProvider/list"] = () => providersOf(address("openrouter", "https://openrouter.ai/api/v1"));
     await loaded("hibox");
-    expect(body().textContent).toBe("No provider named hibox with an http(s) address. Add one with /provider in the hcodex terminal app.");
+    expect(body().textContent).toBe("No provider named hibox with an http(s) address. Add one on the Providers page.");
     expect(frame()).toBeNull();
     expect(body().querySelector(".error")).toBeNull();
   });

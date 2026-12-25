@@ -1,5 +1,6 @@
 /** Thin wrappers over app-server `fs/*` (experimental API). */
 import { rpc } from "./rpc";
+import type { FsGetMetadataResponse } from "../protocol/v2/FsGetMetadataResponse";
 import type { FsReadDirectoryResponse } from "../protocol/v2/FsReadDirectoryResponse";
 import type { FsReadFileResponse } from "../protocol/v2/FsReadFileResponse";
 import type { FsReadDirectoryEntry } from "../protocol/v2/FsReadDirectoryEntry";
@@ -61,6 +62,62 @@ export async function unwatch(watchId: string): Promise<void> {
 export function join(dir: string, name: string) {
   return /[\\/]$/.test(dir) ? dir + name : `${dir}/${name}`;
 }
+
+const WORKSPACE_KEY = "hcodex.workspace";
+
+/** Keeps the workspace for the next start of the app. */
+export function rememberWorkspace(dir: string) {
+  try {
+    localStorage.setItem(WORKSPACE_KEY, dir);
+  } catch {
+    // No storage: the next start falls back to the home folder.
+  }
+}
+
+async function isFolder(path: string): Promise<boolean> {
+  try {
+    return (await rpc.request<FsGetMetadataResponse>("fs/getMetadata", { path })).isDirectory;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The folder the app opens in. `started` is where it was started, when that names a project
+ * (a terminal inside one, `HCODEX_APP_CWD`). A start from the Dock, the Start menu or an
+ * installer's shortcut names none: then it is the workspace of last time, if that folder is
+ * still there, and else the folder the hcodex home is in, which is the user's own.
+ */
+export async function startFolder(started: string, codexHome: string): Promise<string> {
+  if (started) return started;
+  let last: string | null = null;
+  try {
+    last = localStorage.getItem(WORKSPACE_KEY);
+  } catch {
+    // No storage.
+  }
+  if (last && (await isFolder(last))) return last;
+  return dirname(codexHome) || codexHome;
+}
+
+/**
+ * One spelling per folder or file, for comparing two paths and nothing else: the app joins with
+ * `/`, the server answers in the host's own form (`C:\work\src`), and a person types either.
+ * Separators become `/`, one at the end goes (a root keeps its own), and a path with a drive
+ * letter or a `\\host\share` loses its case, as Windows compares them. Open the original path.
+ */
+export function pathKey(p: string) {
+  // The two that start `\\host\share` stay two.
+  const slashed = p.replace(/\\/g, "/").replace(/(?!^)\/+/g, "/");
+  const windows = /^[A-Za-z]:/.test(slashed) || slashed.startsWith("//");
+  const trimmed = slashed.length > 1 ? slashed.replace(/\/$/, "") : slashed;
+  // `C:` alone would be the drive's current folder, not its root.
+  const rooted = /^[A-Za-z]:$/.test(trimmed) ? `${trimmed}/` : trimmed;
+  return windows ? rooted.toLowerCase() : rooted;
+}
+
+/** Whether two paths name the same folder or file, however each is spelled. */
+export const samePath = (a: string, b: string) => pathKey(a) === pathKey(b);
 
 /** Whether a path names its own root: `/x`, `C:\x`, `C:/x` or `\\host\share`. */
 export function isAbsolute(p: string) {

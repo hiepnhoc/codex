@@ -2,9 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn() } }));
 
-import { compact, diffStat, rowTime, toBlocks } from "../src/components/ChatPane";
+import { diffStat, rowTime, toBlocks } from "../src/components/ChatPane";
+import { compact } from "../src/lib/tokens";
 import { commandStatus } from "../src/components/TasksPane";
-import { detail } from "../src/components/AgentTree";
+import { detail } from "../src/components/AgentsPane";
 import type { AgentRow, UiItem } from "../src/lib/store";
 import type { ThreadItem } from "../src/protocol/v2/ThreadItem";
 
@@ -100,10 +101,14 @@ describe("diffStat", () => {
 });
 
 describe("commandStatus (Tasks pane)", () => {
-  const command = (status: string, exitCode: number | null = null) => ui("c1", "commandExecution", { fields: { status, exitCode } });
+  const command = (status: string, exitCode: number | null = null, done = true) => ui("c1", "commandExecution", { fields: { status, exitCode }, done });
 
   it("is running while the command is in progress", () => {
-    expect(commandStatus(command("inProgress"))).toBe("running");
+    expect(commandStatus(command("inProgress", null, false))).toBe("running");
+  });
+
+  it("is over, and no failure, for a command a stopped turn left in progress", () => {
+    expect(commandStatus(command("inProgress", null, true))).toBe("done");
   });
 
   it("is done for a completed command that exited with 0, or whose exit code is unknown", () => {
@@ -143,6 +148,7 @@ describe("detail (agent list)", () => {
     turnId: null,
     lastTurnMs: null,
     activity: "",
+    directInput: null,
     known: true,
     historyLoaded: true,
     depth: 0,
