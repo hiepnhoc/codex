@@ -3,6 +3,8 @@ mod cloud_options;
 mod config_override;
 mod conversation_flag;
 pub(crate) mod format_env_display;
+// hcodex: see `hcodex_help.rs`.
+mod hcodex_help;
 mod legacy_fields;
 mod override_usage;
 mod resume_command;
@@ -18,6 +20,8 @@ pub use config_override::CliConfigOverrides;
 pub use config_override::collect_config_overrides;
 pub use conversation_flag::ConversationFlag;
 pub use format_env_display::format_env_display;
+pub use hcodex_help::HCODEX_BIN;
+pub use hcodex_help::hcodex_brand;
 pub use override_usage::OverrideUsage;
 pub use resume_command::resume_command;
 pub use resume_command::resume_hint;

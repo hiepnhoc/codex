@@ -31,3 +31,7 @@
 # hint after "Failed to find expected lines". The whole crate, because two upstream tests pin
 # the text of that error.
 -p codex-apply-patch
+
+# `--help` and argument errors say `hcodex`. Only that module: the crate's other tests are
+# upstream's.
+-p codex-utils-cli -- hcodex_help

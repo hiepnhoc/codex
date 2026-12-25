@@ -858,11 +858,30 @@ Những chỗ test chỉ ra mà **chưa sửa** (sửa là đổi hành vi, đ�
 
 | Ở đâu | Chuyện gì |
 |---|---|
-| `hcodex --help`, `hcodex plugin --help` | Vẫn in "Codex CLI" và `Usage: codex` |
 | Hook của plugin trên Windows | Lệnh hook chạy trong PowerShell, nên `"đường dẫn" "script"` kiểu sh thoát mã 1; phải viết `& "…" "…"` |
 | `scripts/harness-unit-groups.txt` | `app-server/src/config_manager_hcodex_tests.rs` không nhóm nào chạy (đã thêm nhóm; `SC13` giữ cho chuyện này không lặp lại) |
 
 Mười một dòng về app từng nằm trong bảng này đã sửa ngày 25/12/2026, xem mục ngay dưới.
+
+Dòng `hcodex --help` in "Codex CLI" và `Usage: codex` cũng đã sửa ngày 25/12/2026:
+
+| Việc | Ở đâu |
+|---|---|
+| Đổi tên cây lệnh **sau khi** clap derive dựng xong, một lời gọi ở chỗ parse: mô tả gốc thành "hcodex: a code-agent harness (a fork of the OpenAI Codex CLI)", mọi `Usage:` ở mọi cấp thành `hcodex …` | `utils/cli/src/hcodex_help.rs`: `hcodex_brand`; gọi trong `cli/src/config_override_args.rs` |
+| Usage viết tay của upstream (`override_usage = "codex mcp add …"`) cũng đổi. clap không có getter cho usage viết tay, nên một bản sao của cây được đặt tên dò `hcodex-usage-probe` rồi build: usage nào **không** mang tên dò là usage viết tay | `usages_written_by_hand` |
+| Shell completion sinh ra cho `hcodex`, không phải `codex` | `cli/src/main.rs`: `print_completion` |
+
+Không sửa dòng upstream nào có `bin_name = "codex …"` (hơn chục dòng, lần sync nào cũng có thể
+dịch chỗ). Chỉ từ đầu tiên đúng bằng `codex` mới là tên lệnh: `codex-exec-server` là chương trình
+khác, `--codex-home` là một option. Giữ nguyên: `hcodex --version` vẫn in `codex-cli …` (installer
+đọc dòng đó), và phần mô tả của từng option vẫn là chữ upstream (còn nhắc `~/.codex/config.toml`).
+
+Test: `hcodex_help_tests.rs` (11 test, nhóm `-p codex-utils-cli -- hcodex_help`), suite `ID09`
+(help gốc), `ID10` (lỗi sai tham số chỉ về `hcodex`), `ID11` (đi hết mọi subcommand liệt kê dưới
+`Commands:`, đệ quy, dòng `Usage:` nào cũng phải mở đầu bằng `hcodex`). Chạy trên binary release
+26/12/2026: `ID10`, `ID11` qua ngay; `ID09` đỏ vì chính test cấm chữ "Codex CLI" ở mọi nơi, trong
+khi dòng mô tả cố ý ghi "a fork of the OpenAI Codex CLI". Test được sửa cho đúng ý: help mở đầu
+bằng `hcodex` và không còn dòng "Codex CLI" đứng riêng; chạy lại thì qua.
 
 ### Sửa các lỗi của app mà test đã chỉ ra (25/12/2026)
 
@@ -2251,8 +2270,9 @@ Lần chạy đầu (20/11/2026) bộ test tìm ra:
   định bật), `request_max_retries` / `stream_max_retries` không giới hạn được. Tắt cờ thì lượt
   chạy báo lỗi sau 1 giây (`RT-11`). Với proxy local hay chết, sub-agent sẽ treo theo; cân nhắc
   tắt cờ này trong `config.toml`.
-- `hcodex --version` vẫn in `codex-cli 0.0.0` và `--help` còn nhắc `~/.codex/config.toml` (chữ
-  của upstream, chỉ banner được đổi tên); request gửi provider vẫn mang `originator: codex_exec`
+- `hcodex --version` vẫn in `codex-cli 0.0.0` và phần mô tả option trong `--help` còn nhắc
+  `~/.codex/config.toml` (chữ của upstream; banner, mô tả gốc và mọi dòng `Usage:` đã đổi tên,
+  xem `hcodex_help.rs`); request gửi provider vẫn mang `originator: codex_exec`
   và `user-agent: codex_exec/…`, nên proxy ghi client là "Codex".
 - `web_search` (tool kiểu hosted của OpenAI) vẫn được gửi cho provider không phải OpenAI.
   Chưa thấy proxy nào từ chối vì nó, ghi lại để biết khi gặp.

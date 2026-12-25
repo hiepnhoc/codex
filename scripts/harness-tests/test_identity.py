@@ -27,6 +27,63 @@ class Identity(HarnessTest):
         self.assertEqual(code, 0, output)
         self.assertRegex(output, r"\d+\.\d+\.\d+")
 
+    def test_ID09_help_names_the_binary_the_user_runs(self):
+        """`hcodex --help` and the help of its subcommands write the command as `hcodex`, not `codex`."""
+        code, root = self.sandbox().run("--help")
+        self.assertEqual(code, 0, root)
+        self.assertIn("Usage: hcodex [OPTIONS] [PROMPT]", root)
+        self.assertIn("hcodex [OPTIONS] <COMMAND> [ARGS]", root)
+        # It names itself first. The description credits the Codex CLI it is a fork of, so those
+        # words do appear; what is gone is upstream's heading, "Codex CLI" on a line of its own.
+        self.assertTrue(root.startswith("hcodex"), root[:200])
+        self.assertNotRegex(root, r"(?m)^Codex CLI$", root[:200])
+        for args, usage in (
+            (("exec", "--help"), "Usage: hcodex exec"),
+            (("plugin", "--help"), "Usage: hcodex plugin"),
+            (("plugin", "marketplace", "add", "--help"), "Usage: hcodex plugin marketplace add"),
+            (("mcp", "add", "--help"), "Usage: hcodex mcp add"),
+        ):
+            code, text = self.sandbox().run(*args)
+            self.assertEqual(code, 0, text)
+            self.assertIn(usage, text, f"{' '.join(args)}:\n{text[:400]}")
+            self.assertNotRegex(text, r"(?m)^Usage: codex\b", text[:400])
+
+    def test_ID10_a_wrong_argument_points_at_hcodex(self):
+        """The error for an unknown option names `hcodex` in its usage line and its `--help` hint."""
+        code, text = self.sandbox().run("--no-such-option")
+        self.assertNotEqual(code, 0, text)
+        self.assertIn("Usage: hcodex", text)
+        self.assertNotRegex(text, r"(?m)^Usage: codex\b", text)
+
+    def test_ID11_no_subcommand_help_still_says_codex(self):
+        """Every subcommand `--help` lists, at every depth, writes its usage with `hcodex`."""
+        box = self.sandbox()
+        seen, queue = [], [()]
+        while queue:
+            path = queue.pop()
+            code, text = box.run(*path, "--help")
+            where = " ".join(("hcodex",) + path + ("--help",))
+            self.assertEqual(code, 0, f"{where}:\n{text[:400]}")
+            seen.append(path)
+            lines = text.splitlines()
+            starts = [n for n, line in enumerate(lines) if line.startswith("Usage:")]
+            self.assertTrue(starts, f"{where} has no usage line:\n{text[:400]}")
+            for line in lines[starts[0]:]:
+                if not line.strip():
+                    break
+                words = line.removeprefix("Usage:").split()
+                self.assertEqual(words[:1], ["hcodex"], f"{where}: {line!r}")
+            if "Commands:" in lines and len(path) < 6:
+                for line in lines[lines.index("Commands:") + 1:]:
+                    if not line.strip():
+                        break
+                    # A wrapped description continues further in; a command starts at two spaces.
+                    if line.startswith("  ") and not line.startswith("   "):
+                        name = line.split()[0]
+                        if name != "help":
+                            queue.append(path + (name,))
+        self.assertGreater(len(seen), 20, seen)
+
     @unittest.skipIf(WINDOWS, NO_FAKE_HOME)
     def test_ID02_default_home_is_dot_hcodex(self):
         """Without CODEX_HOME the state goes to ~/.hcodex and ~/.codex is never created."""

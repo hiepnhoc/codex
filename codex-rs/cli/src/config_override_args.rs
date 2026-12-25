@@ -13,7 +13,8 @@ pub(super) fn try_parse_from(
     args: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> Result<MultitoolCli, clap::Error> {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let mut command = MultitoolCli::command();
+    // hcodex: help and errors name the binary people run; see `hcodex_help.rs`.
+    let mut command = codex_utils_cli::hcodex_brand(MultitoolCli::command());
     // A retired command can otherwise become a prompt, even in `cloud exec work`.
     // Let clap distinguish root prompts from option values and subcommand arguments.
     for (index, arg) in args

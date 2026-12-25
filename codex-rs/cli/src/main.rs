@@ -2923,8 +2923,9 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: Tui
 }
 
 fn print_completion(cmd: CompletionCommand) {
-    let mut app = MultitoolCli::command();
-    let name = "codex";
+    // hcodex: the script completes `hcodex`, the binary on PATH.
+    let mut app = codex_utils_cli::hcodex_brand(MultitoolCli::command());
+    let name = codex_utils_cli::HCODEX_BIN;
     generate(cmd.shell, &mut app, name, &mut std::io::stdout());
 }
 
