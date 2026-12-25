@@ -2409,11 +2409,11 @@ y hệt phiên đóng bình thường (chỉ phiên chết **giữa một lượ
 sát).
 
 Nên mỗi hcodex đang chạy giữ một file `~/.hcodex/open-sessions/<pid>.json` ghi thread id nó đang
-hiện, và **giữ khoá** file đó suốt đời tiến trình.
+hiện, và **giữ khoá** file `<pid>.lock` nằm cạnh nó suốt đời tiến trình.
 
 | Kết thúc kiểu gì | File | Picker hiện |
 |---|---|---|
-| `/quit`, Ctrl+C thoát bình thường | bị xoá | không dấu |
+| `/quit`, Ctrl+C thoát bình thường | cả hai bị xoá | không dấu |
 | Crash, `kill`, đóng terminal / IDE không thoát hcodex | còn, khoá đã nhả | `[bị ngắt] ` trước dòng |
 | Tiến trình còn sống ở terminal khác | còn, khoá đang giữ | `[đang mở] ` trước dòng |
 
@@ -2432,9 +2432,26 @@ Giới hạn: đóng tab terminal bằng nút X mà không `/quit` cũng tính l
 phân biệt được với IDE crash). Picker không xếp lại thứ tự; phiên bị ngắt nằm gần đầu vì xếp theo
 giờ cập nhật. Chỉ áp dụng cho TUI; `hcodex exec` và app không ghi sổ.
 
-Đã thử bằng tiến trình thật trong pty (home riêng): đóng pty và `kill -9` để lại file, `/quit` xoá
-file, picker hiện `[bị ngắt]` trên các phiên có file không khoá. Test `hcodex_open_sessions`
-(8 test), có trong `scripts/harness-unit-groups.txt`.
+Đã thử bằng tiến trình thật trong pty (home riêng, macOS): đóng pty và `kill -9` để lại file,
+`/quit` xoá file, picker hiện `[bị ngắt]` trên các phiên có file không khoá.
+
+**Khoá nằm ở file riêng, không ở chính file ghi (sửa 25/12/2026).** Bản đầu khoá luôn `<pid>.json`.
+Trên Unix khoá chỉ là lời khuyên nên chạy được; trên Windows khoá (`LockFileEx`) là **bắt buộc**:
+trong lúc một handle giữ khoá độc quyền, không handle nào khác đọc hay ghi được file đó, kể cả
+trong cùng tiến trình (lỗi hệ điều hành 33). Hậu quả trên Windows: hcodex không ghi nổi thread id
+vào file nó vừa khoá, và tiến trình khác không đọc được file của một phiên đang sống, tức tính
+năng này chưa từng chạy ở đó. Lộ ra khi nhóm test TUI lần đầu chạy được trên Windows (7 trong 118
+test đỏ, đều lỗi 33).
+
+Giờ `<pid>.json` chỉ được ghi và đọc bình thường, còn khoá đặt lên `<pid>.lock` (file rỗng). File
+của bản cũ (khoá ngay trên `.json`, không có `.lock`) vẫn được hiểu: không có `.lock` thì thử khoá
+chính `.json` như trước. Dọn: thoát bình thường xoá cả hai; resume một phiên bị ngắt xoá cả hai
+file của nó; file chết quá 7 ngày bị xoá kể cả khi không đọc được nội dung.
+
+Test `hcodex_open_sessions` (12 test, 1 chỉ chạy trên Unix), có trong
+`scripts/harness-unit-groups.txt`. Nhóm TUI giờ chạy `-p codex-tui --lib`: target test của binary
+`codex-tui` làm rustc sập trên Windows (`STATUS_STACK_BUFFER_OVERRUN`), còn các test harness đều
+nằm trong lib.
 
 ### Skill `$review-code`: chấm một thay đổi theo từng tiêu chí (24/12/2026)
 

@@ -17,8 +17,10 @@
 # spawn `sh` with a 5 s timeout and flake on a loaded machine.
 -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -p codex-client -p codex-utils-home-dir -- --skip credential_export --skip credential_files_scope_token
 
-# TUI: /provider, the merged /model picker, the live sub-agents block, update checks, branding.
--p codex-tui -- provider_setup command_popup provider_models agents_live update_versions update_action each_picker_status hcodex_tests hcodex_resume_last_message hcodex_open_sessions
+# TUI: /provider, the merged /model picker, the live sub-agents block, update checks, branding,
+# the sessions left open. `--lib`: every one of these lives in the library, and the test
+# builds of the binary and of tests/ cost some gigabytes of disk for nothing.
+-p codex-tui --lib -- provider_setup command_popup provider_models agents_live update_versions update_action each_picker_status hcodex_tests hcodex_resume_last_message hcodex_open_sessions
 
 # Memories on a provider that is not OpenAI's, and on Windows: the model of the background
 # jobs, the skip when the consolidation agent cannot act, a summary written with a BOM.

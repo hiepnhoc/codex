@@ -2,14 +2,19 @@
 //!
 //! When an IDE crashes it takes every terminal with it, and the session files do not say which
 //! sessions were open at that moment: a session idle at its prompt looks the same as one that
-//! was quit. So each running hcodex keeps one small file under `<home>/open-sessions/`, named
-//! after its process id, holding the session it shows, and holds a lock on that file for as
-//! long as it lives. A normal exit removes the file. After a crash, a kill, or a terminal
-//! closed without quitting, the file stays and its lock is gone: that session was interrupted.
-//! A file whose lock is still held belongs to a session open in another terminal.
+//! was quit. So each running hcodex keeps two small files under `<home>/open-sessions/`, named
+//! after its process id: `<pid>.json` holds the session it shows, and `<pid>.lock` is held
+//! locked for as long as the process lives. A normal exit removes both. After a crash, a kill,
+//! or a terminal closed without quitting, the files stay and the lock is gone: that session
+//! was interrupted. A record whose lock is still held belongs to a session open in another
+//! terminal.
 //!
 //! The lock, not the process id, says whether the owner is alive, so a process id that the
 //! system reuses after a restart cannot make a dead session look open.
+//!
+//! The lock has a file of its own because a lock on Windows is not advisory: while one handle
+//! holds it, no other handle reads or writes the locked file, the owner's second handle
+//! included. With the lock on the record itself, no record was ever written there.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -47,11 +52,15 @@ struct Record {
     thread_id: String,
 }
 
-/// The file of one running process. Dropping it releases the lock and leaves the file, which
-/// is what a crash does; `close` removes it.
+/// The files of one running process. Dropping it releases the lock and leaves the files, which
+/// is what a crash does; `close` removes them.
 pub(crate) struct OpenSession {
     path: PathBuf,
-    file: File,
+    lock: File,
+}
+
+fn lock_path(record: &Path) -> PathBuf {
+    record.with_extension("lock")
 }
 
 impl OpenSession {
@@ -60,15 +69,15 @@ impl OpenSession {
     pub(crate) fn open(dir: &Path, pid: u32, thread_id: ThreadId) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("{pid}.json"));
-        let file = OpenOptions::new()
+        let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(&path)?;
-        // A file left by a dead process with the same id is taken over; one held by a live
+            .open(lock_path(&path))?;
+        // Files left by a dead process with the same id are taken over; ones held by a live
         // process cannot exist, since the id is ours.
-        file.try_lock().map_err(std::io::Error::other)?;
-        let mut session = Self { path, file };
+        lock.try_lock().map_err(std::io::Error::other)?;
+        let mut session = Self { path, lock };
         session.show(thread_id)?;
         forget(dir, pid, Some(thread_id));
         Ok(session)
@@ -79,20 +88,16 @@ impl OpenSession {
         let record = serde_json::to_vec(&Record {
             thread_id: thread_id.to_string(),
         })?;
-        // Written through a second handle so that the locked one never has to seek.
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&self.path)?;
+        let mut writer = File::create(&self.path)?;
         writer.write_all(&record)?;
         writer.flush()
     }
 
     /// A normal exit: the session was closed on purpose.
     pub(crate) fn close(self) {
-        let Self { path, file } = self;
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        let Self { path, lock } = self;
+        drop(lock);
+        remove(&path);
     }
 }
 
@@ -116,24 +121,26 @@ pub(crate) fn open_states(dir: &Path, own_pid: u32) -> HashMap<ThreadId, OpenSta
 }
 
 /// Removes dead records that are too old to matter and, with `resumed`, dead records of that
-/// session.
+/// session. A dead record that cannot be read names no session, so only its age removes it.
 fn forget(dir: &Path, own_pid: u32, resumed: Option<ThreadId>) {
     for (path, pid) in record_files(dir) {
-        if pid == own_pid {
+        if pid == own_pid || owner_state(&path) != Some(OpenState::Interrupted) {
             continue;
         }
-        let Some((thread_id, OpenState::Interrupted)) = read_record(&path) else {
-            continue;
-        };
         let old = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age > FORGET_AFTER);
-        if old || resumed == Some(thread_id) {
-            let _ = std::fs::remove_file(path);
+        if old || (resumed.is_some() && recorded_session(&path) == resumed) {
+            remove(&path);
         }
     }
+}
+
+fn remove(record: &Path) {
+    let _ = std::fs::remove_file(record);
+    let _ = std::fs::remove_file(lock_path(record));
 }
 
 fn record_files(dir: &Path) -> Vec<(PathBuf, u32)> {
@@ -156,17 +163,28 @@ fn record_files(dir: &Path) -> Vec<(PathBuf, u32)> {
 }
 
 fn read_record(path: &Path) -> Option<(ThreadId, OpenState)> {
-    let file = File::open(path).ok()?;
+    let state = owner_state(path)?;
+    Some((recorded_session(path)?, state))
+}
+
+/// Whether the process that wrote the record at `path` still runs.
+fn owner_state(path: &Path) -> Option<OpenState> {
+    // A record written before the lock had a file of its own is locked itself.
+    let lock = File::open(lock_path(path))
+        .or_else(|_| File::open(path))
+        .ok()?;
     // A shared lock is refused only while the owner holds its exclusive one, and two readers
     // never get in each other's way.
-    let state = match file.try_lock_shared() {
-        Ok(()) => OpenState::Interrupted,
-        Err(std::fs::TryLockError::WouldBlock) => OpenState::OpenElsewhere,
-        Err(std::fs::TryLockError::Error(_)) => return None,
-    };
+    match lock.try_lock_shared() {
+        Ok(()) => Some(OpenState::Interrupted),
+        Err(std::fs::TryLockError::WouldBlock) => Some(OpenState::OpenElsewhere),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
+}
+
+fn recorded_session(path: &Path) -> Option<ThreadId> {
     let record: Record = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let thread_id = ThreadId::from_string(&record.thread_id).ok()?;
-    Some((thread_id, state))
+    ThreadId::from_string(&record.thread_id).ok()
 }
 
 /// What the picker puts in front of a session's line.
