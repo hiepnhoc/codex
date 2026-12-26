@@ -213,8 +213,8 @@ impl ProviderSetupView {
                 .map(|line| Line::from(vec![gutter(), style(line.into_owned())]))
                 .collect::<Vec<_>>()
         };
-        let mut lines = wrapped(&title, |text| text.bold());
-        lines.extend(wrapped(step.help(), |text| text.dim()));
+        let mut lines = wrapped(&title, Stylize::bold);
+        lines.extend(wrapped(step.help(), Stylize::dim));
         if self.idx > 0 || self.steps.len() == 1 {
             let mut so_far = Vec::new();
             if !self.draft.id.is_empty() {
@@ -227,11 +227,11 @@ impl ProviderSetupView {
                 so_far.push("key=<set>".to_string());
             }
             if !so_far.is_empty() {
-                lines.extend(wrapped(&so_far.join("  "), |text| text.dim()));
+                lines.extend(wrapped(&so_far.join("  "), Stylize::dim));
             }
         }
         if let Some(err) = &self.error {
-            lines.extend(wrapped(err, |text| text.red()));
+            lines.extend(wrapped(err, Stylize::red));
         }
         lines
     }

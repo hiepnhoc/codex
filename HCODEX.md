@@ -1226,19 +1226,21 @@ Máy bàn Windows, trên đúng source của lần commit này:
 | Fusebox | JS 221, Python 59 (trên Linux), Rust 1114 đậu |
 | **Cả** test thư viện của lõi (`codex-core --lib`, 3409 ca) | 3384 đậu, 21 đỏ; đúng 21 ca đó cũng đỏ trên bản trước đợt này |
 | **Cả** test thư viện của TUI (`codex-tui --lib`, 7316 ca) | 7048 đậu, 264 đỏ: 255 đỏ sẵn trên bản trước (tên hcodex trong ảnh chụp, màn hình trạng thái, `/model` gộp), 6 chỉ đỏ khi chạy song song, 2 đã vá trong đợt này, 1 đỏ có chủ ý (`recap_generation…`: yêu cầu tóm tắt giờ cũng có `apply_patch`) |
+| **Cả** test tích hợp của lõi (`codex-core --test all`, 3307 ca, lần đầu chạy trọn trên Windows) | 2613 đậu, 591 đỏ, 103 bỏ qua. Chạy lại đúng các ca đỏ trên bản dựng từ source trước đợt này: **đỏ y hệt**, không ca nào hỏng vì đợt này. Lý do đỏ: hơn nửa vì chưa build binary phụ (`test_stdio_server`, `codex-code-mode-host`); còn lại vì server MCP giả chạy qua file `.cmd`, PowerShell ghi UTF-16, provider mặc định là `local-proxy`, code mode tắt với provider ngoài, và nudge gửi thêm một request |
+| CI trên GitHub (`173ca39990`) | Linux: nhóm Rust 906 đậu, suite 354 đậu và 1 lỗ hổng đã biết, Fusebox Rust 1118 và Python 59 đậu; Windows: app 2644, vỏ Tauri 78, build được app |
 | App chạy thật | giao diện trong trình duyệt, app-server là binary mới, home tạm, provider giả: Allow và Deny, ghi file, sửa rồi đóng tab, sub-agent, task list, mở lại phiên cũ, Chat, trang Providers. Ba dòng cuối của bảng App lòi ra ở lượt này, unit test không thấy |
 
 Mỗi test mới đều được xem **đỏ** khi bỏ bản sửa của nó.
 
 **Chưa kiểm được**
 
-- **macOS**: chưa build và chưa chạy gì trên máy Mac với code này. Job `app-shell` của CI chạy phần vỏ trên macOS lần
-  đầu ở lần push này.
+- **macOS**: chưa build và chưa chạy gì trên máy Mac với code này. Job `app-shell` trên macOS ở lần push đầu bị bỏ vì
+  GitHub không cấp được máy Mac trong 15 phút; các job còn lại của lượt đó đều xanh.
 - Cửa sổ Tauri chưa mở lại với code của đợt này, installer của app chưa đóng lại.
 - Fusebox chưa thử với tài khoản thật: chuyển tài khoản giữa chừng mới có test với server giả.
 - Chưa đo lại bằng bench với model thật: các bản vá `apply_patch` và nudge mới có unit test và suite, **chưa có số
   trước/sau**.
-- `cargo clippy` chưa chạy.
+- `cargo clippy` mới chạy cho lib và bin của các crate harness có sửa (trừ Fusebox và app): không còn lỗi; chưa chạy cho code test.
 
 ## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
 

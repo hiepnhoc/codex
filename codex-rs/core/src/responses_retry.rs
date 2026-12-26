@@ -108,12 +108,12 @@ pub(crate) fn is_transient_provider_capacity_error(
         return false;
     }
 
-    match err.details() {
+    matches!(
+        err.details(),
         CodexErrorDetails::ServerOverloaded
-        | CodexErrorDetails::RateLimitExceeded(_)
-        | CodexErrorDetails::UsageLimitReached(_) => true,
-        _ => false,
-    }
+            | CodexErrorDetails::RateLimitExceeded(_)
+            | CodexErrorDetails::UsageLimitReached(_)
+    )
 }
 
 impl Default for ResponsesStreamRetryState {

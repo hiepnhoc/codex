@@ -43,12 +43,12 @@ pub(super) struct AgentGlance {
 pub(super) fn agent_timing(thread_id: ThreadId) -> (Option<Instant>, Option<Instant>) {
     let started = STARTED_AT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .and_then(|map| map.get(&thread_id).copied());
     let stopped = STOPPED_AT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .and_then(|map| map.get(&thread_id).copied());
     (started, stopped)
@@ -138,9 +138,13 @@ impl App {
     pub(super) fn refresh_agents_live_block(&mut self) {
         let primary = self.root_thread_id();
         let threads = self.agents().ordered_path_backed_subagent_threads(primary);
-        let mut started_guard = STARTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut started_guard = STARTED_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let started = started_guard.get_or_insert_with(HashMap::new);
-        let mut stopped_guard = STOPPED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stopped_guard = STOPPED_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stopped = stopped_guard.get_or_insert_with(HashMap::new);
 
         let ids: Vec<ThreadId> = threads.iter().map(|(thread_id, _)| *thread_id).collect();
