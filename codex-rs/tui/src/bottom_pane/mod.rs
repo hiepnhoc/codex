@@ -1789,6 +1789,21 @@ impl BottomPane {
 
         let replaces_active_view = index + 1 == self.view_stack.len();
         self.apply_standard_popup_hint(&mut params);
+        // hcodex: rows can arrive while someone is typing; that must not erase their filter.
+        // Filtered from the start: set afterwards, the view would keep the scroll position of
+        // the whole list and hide the first matches above it.
+        if params.is_searchable
+            && params.initial_search_query.is_none()
+            && let Some(query) = self.view_stack[index]
+                .search_query()
+                .filter(|query| !query.is_empty())
+        {
+            params.initial_search_query = Some(query.to_string());
+            if !params.search_items.is_empty() {
+                // The index is one of `items`, and the filter goes over the other list.
+                params.initial_selected_idx = None;
+            }
+        }
         let mut view = list_selection_view::ListSelectionView::new(
             params,
             self.app_event_tx.clone(),
@@ -1886,6 +1901,13 @@ impl BottomPane {
         {
             view.complete_selection_toggle(index);
         }
+    }
+
+    /// hcodex: whether the view is open, also while its filter leaves no row to select.
+    pub(crate) fn has_present_view(&self, view_id: &'static str) -> bool {
+        self.view_stack
+            .iter()
+            .any(|view| view.view_id() == Some(view_id))
     }
 
     pub(crate) fn selected_index_for_present_view(&self, view_id: &'static str) -> Option<usize> {

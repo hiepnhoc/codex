@@ -1,9 +1,5 @@
 #[cfg(any(not(debug_assertions), test))]
 use codex_install_context::InstallContext;
-#[cfg(any(not(debug_assertions), test))]
-use codex_install_context::InstallMethod;
-#[cfg(any(not(debug_assertions), test))]
-use codex_install_context::StandalonePlatform;
 
 /// Update action the CLI should perform after the TUI exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,26 +24,10 @@ pub enum UpdateAction {
 
 impl UpdateAction {
     #[cfg(any(not(debug_assertions), test))]
-    pub(crate) fn from_install_context(context: &InstallContext) -> Option<Self> {
-        match &context.method {
-            InstallMethod::Npm => Some(UpdateAction::NpmGlobalLatest),
-            InstallMethod::Bun => Some(UpdateAction::BunGlobalLatest),
-            InstallMethod::VitePlus => Some(UpdateAction::VitePlusGlobalLatest),
-            InstallMethod::Pnpm => Some(UpdateAction::PnpmGlobalLatest),
-            InstallMethod::Brew => Some(UpdateAction::BrewUpgrade),
-            InstallMethod::Standalone { platform, .. } => Some(match platform {
-                StandalonePlatform::Unix => UpdateAction::StandaloneUnix,
-                StandalonePlatform::Windows => UpdateAction::StandaloneWindows,
-            }),
-            // hcodex is installed by scripts/install/hcodex-install.{sh,ps1} into
-            // ~/.hcodex/bin, which upstream classifies as `Other`; re-running that
-            // installer is the update.
-            InstallMethod::Other => Some(if cfg!(windows) {
-                UpdateAction::StandaloneWindows
-            } else {
-                UpdateAction::StandaloneUnix
-            }),
-        }
+    pub(crate) fn from_install_context(_context: &InstallContext) -> Option<Self> {
+        // hcodex: how the binary was started says nothing here. npm, brew and the others carry
+        // upstream's codex, and their variables are inherited by an hcodex started from it.
+        Self::installer_for(std::env::consts::OS, std::env::consts::ARCH)
     }
 
     /// Returns the list of command-line arguments for invoking the update.
@@ -94,6 +74,8 @@ pub fn get_update_action() -> Option<UpdateAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codex_install_context::InstallMethod;
+    use codex_install_context::StandalonePlatform;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
 
@@ -103,74 +85,35 @@ mod tests {
             AbsolutePathBuf::from_absolute_path(std::env::temp_dir().join("native-release"))
                 .expect("temp dir path should be absolute");
 
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Other,
+        let standalone = |platform| InstallMethod::Standalone {
+            platform,
+            release_dir: native_release_dir.clone(),
+            resources_dir: Some(native_release_dir.join("codex-resources")),
+        };
+
+        // hcodex: every way to start it is updated by the hcodex installer, or not at all.
+        let expected = UpdateAction::installer_for(std::env::consts::OS, std::env::consts::ARCH);
+        for method in [
+            InstallMethod::Other,
+            InstallMethod::Npm,
+            InstallMethod::Bun,
+            InstallMethod::VitePlus,
+            InstallMethod::Pnpm,
+            InstallMethod::Brew,
+            standalone(StandalonePlatform::Unix),
+            standalone(StandalonePlatform::Windows),
+        ] {
+            let context = InstallContext {
+                method,
                 package_layout: None,
                 executable_stamp: None,
-            }),
-            Some(if cfg!(windows) {
-                UpdateAction::StandaloneWindows
-            } else {
-                UpdateAction::StandaloneUnix
-            })
-        );
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Npm,
-                package_layout: None,
-                executable_stamp: None,
-            }),
-            Some(UpdateAction::NpmGlobalLatest)
-        );
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Bun,
-                package_layout: None,
-                executable_stamp: None,
-            }),
-            Some(UpdateAction::BunGlobalLatest)
-        );
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Pnpm,
-                package_layout: None,
-                executable_stamp: None,
-            }),
-            Some(UpdateAction::PnpmGlobalLatest)
-        );
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Brew,
-                package_layout: None,
-                executable_stamp: None,
-            }),
-            Some(UpdateAction::BrewUpgrade)
-        );
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Standalone {
-                    platform: StandalonePlatform::Unix,
-                    release_dir: native_release_dir.clone(),
-                    resources_dir: Some(native_release_dir.join("codex-resources")),
-                },
-                package_layout: None,
-                executable_stamp: None,
-            }),
-            Some(UpdateAction::StandaloneUnix)
-        );
-        assert_eq!(
-            UpdateAction::from_install_context(&InstallContext {
-                method: InstallMethod::Standalone {
-                    platform: StandalonePlatform::Windows,
-                    release_dir: native_release_dir.clone(),
-                    resources_dir: Some(native_release_dir.join("codex-resources")),
-                },
-                package_layout: None,
-                executable_stamp: None,
-            }),
-            Some(UpdateAction::StandaloneWindows)
-        );
+            };
+            assert_eq!(
+                UpdateAction::from_install_context(&context),
+                expected,
+                "{context:?}"
+            );
+        }
     }
 
     #[test]

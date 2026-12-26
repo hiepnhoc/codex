@@ -15,6 +15,15 @@ fn user(text: &str) -> String {
     .to_string()
 }
 
+/// A user message whose content parts are these, the way attachments are stored.
+fn user_parts(parts: serde_json::Value) -> String {
+    serde_json::json!({
+        "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": parts},
+    })
+    .to_string()
+}
+
 fn assistant(text: &str) -> String {
     serde_json::json!({
         "type": "response_item",
@@ -82,6 +91,52 @@ fn messages_the_harness_wrote_are_skipped() {
         user("<turn_aborted>\nThe user interrupted.\n</turn_aborted>"),
         user("[hcodex] Your last reply was empty."),
         user("# AGENTS.md instructions for /tmp"),
+    ]);
+    assert_eq!(
+        last_user_message(file.path()),
+        Some("rename the config key in all three files".to_string())
+    );
+}
+
+#[test]
+fn a_message_with_an_attachment_shows_what_was_typed_without_the_media_tags() {
+    let media = [
+        (
+            codex_protocol::models::local_image_open_tag_text_with_path(
+                /*label_number*/ 1,
+                std::path::Path::new("/tmp/shot.png"),
+            ),
+            "</image>",
+        ),
+        ("<image>".to_string(), "</image>"),
+        ("<audio name=[Audio #1]>".to_string(), "</audio>"),
+        ("<audio>".to_string(), "</audio>"),
+    ];
+    for (open, close) in media {
+        let file = rollout(&[
+            user("an older message that must not be shown instead"),
+            user_parts(serde_json::json!([
+                {"type": "input_text", "text": open},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "input_text", "text": close},
+                {"type": "input_text", "text": "why is this button cut off on the right side"},
+            ])),
+        ]);
+        assert_eq!(
+            last_user_message(file.path()),
+            Some("why is this button cut off on the right side".to_string()),
+            "{open}"
+        );
+    }
+
+    // An attachment sent without a word says nothing about the session.
+    let file = rollout(&[
+        user("rename the config key in all three files"),
+        user_parts(serde_json::json!([
+            {"type": "input_text", "text": "<image>"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            {"type": "input_text", "text": "</image>"},
+        ])),
     ]);
     assert_eq!(
         last_user_message(file.path()),

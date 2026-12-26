@@ -226,6 +226,8 @@ fn next_goal_draft(
     }
 }
 
+#[path = "tests/agents_live_hcodex_tests.rs"]
+mod agents_live_hcodex_tests;
 mod app_server;
 mod approval_requests;
 #[path = "tests/backend_banners_tests.rs"]
@@ -270,8 +272,6 @@ mod misalignment_policy;
 mod model_display_name_tests;
 #[path = "tests/model_picker_tests.rs"]
 mod model_picker_tests;
-#[path = "tests/provider_models_hcodex_tests.rs"]
-mod provider_models_hcodex_tests;
 #[path = "tests/permission_picker_tests.rs"]
 mod permission_picker_tests;
 #[path = "tests/permission_shortcuts_tests.rs"]
@@ -283,6 +283,10 @@ mod plugin_catalog;
 mod popups_and_settings;
 #[path = "tests/program_status.rs"]
 mod program_status;
+#[path = "tests/provider_models_hcodex_tests.rs"]
+mod provider_models_hcodex_tests;
+#[path = "tests/provider_setup_hcodex_tests.rs"]
+mod provider_setup_hcodex_tests;
 #[path = "tests/rate_limit_recovery_tests.rs"]
 mod rate_limit_recovery_tests;
 #[path = "tests/reasoning_status_tests.rs"]

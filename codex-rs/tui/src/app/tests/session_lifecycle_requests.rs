@@ -11246,9 +11246,10 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                       Subagents
                       Select an agent to watch. ⌥← previous, ⌥→ next.
 
+                      Type to filter agents…
 
-                    › 1. • Main [default] (current)  idle · claude-sonnet-5.5
-                      2. • /root/worker              idle
+                    › • Main [default] (current)  idle · claude-sonnet-5.5
+                      • /root/worker              idle
 
                       enter select · esc back
                     "###
@@ -11324,6 +11325,15 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                     ),
                     Some(1)
                 );
+                // hcodex: the picker takes typing (its filter), so a question that comes within a
+                // second of a key waits until the picker is left and the keys have been still.
+                assert!(
+                    !render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("echo hello")
+                );
+                app.chat_widget
+                    .handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                tokio::time::sleep(Duration::from_millis(1_050)).await;
+                app.chat_widget.pre_draw_tick();
                 assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("echo hello"));
                 assert!(
                     app.agents()

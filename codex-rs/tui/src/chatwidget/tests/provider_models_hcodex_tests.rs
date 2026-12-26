@@ -49,6 +49,14 @@ fn entry(provider_id: &str, models: &[&str]) -> OtherProviderModels {
     }
 }
 
+fn failed(provider_id: &str) -> OtherProviderModels {
+    OtherProviderModels {
+        provider_id: provider_id.to_string(),
+        models: Vec::new(),
+        error: Some("connection refused".to_string()),
+    }
+}
+
 #[tokio::test]
 async fn every_configured_provider_but_the_active_one_is_listed_in_id_order() {
     let chat = chat_with(
@@ -363,7 +371,165 @@ async fn a_fresh_listing_is_reused_instead_of_asked_for_again() {
     assert_eq!(chat.other_provider_models_request_id, None);
 }
 
+/// A widget whose only listable provider is one that refuses every connection.
+async fn chat_with_unreachable_provider() -> ChatWidget {
+    let mut unreachable = provider("offline");
+    unreachable.base_url = Some("http://127.0.0.1:9/v1".to_string());
+    let mut chat = chat_with("hibox", &[("offline", unreachable)]).await;
+    chat.local_settings.tui.model_picker_providers = Some(vec!["offline".to_string()]);
+    chat
+}
+
+#[tokio::test]
+async fn a_provider_that_could_not_be_listed_is_asked_again_on_the_next_open() {
+    let mut chat = chat_with_unreachable_provider().await;
+    chat.other_provider_models = vec![entry("openrouter", &["model-a"]), failed("offline")];
+    chat.other_provider_models_fetched_at = Some(std::time::Instant::now());
+    chat.refresh_other_provider_models();
+    assert!(chat.other_provider_models_request_id.is_some());
+    // What is known stays on screen until the new answer is there.
+    assert_eq!(chat.other_provider_models.len(), 2);
+}
+
+#[tokio::test]
+async fn a_listing_older_than_five_minutes_is_asked_for_again() {
+    let mut chat = chat_with_unreachable_provider().await;
+    chat.other_provider_models = vec![entry("openrouter", &["model-a"])];
+    chat.other_provider_models_fetched_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(/*secs*/ 301));
+    assert!(
+        chat.other_provider_models_fetched_at.is_some(),
+        "the machine has been up for less than five minutes"
+    );
+    chat.refresh_other_provider_models();
+    assert!(chat.other_provider_models_request_id.is_some());
+}
+
+#[tokio::test]
+async fn a_saved_provider_is_listed_at_once_and_older_answers_no_longer_count() {
+    let mut chat = chat_with("hibox", &[]).await;
+    chat.other_provider_models_fetched_at = Some(std::time::Instant::now());
+    let asked_before = uuid::Uuid::new_v4();
+    chat.other_provider_models_request_id = Some(asked_before);
+    assert!(!listed(&chat).iter().any(|id| id == "openrouter"));
+
+    let mut providers = chat.config.model_providers.clone();
+    providers.insert("openrouter".to_string(), provider("openrouter"));
+    chat.set_model_providers(providers);
+    assert!(listed(&chat).iter().any(|id| id == "openrouter"));
+    // Neither the cache nor a reply that was asked for without it may hide it.
+    assert!(chat.other_provider_models_fetched_at.is_none());
+    chat.on_other_provider_models_fetched(asked_before, vec![entry("alpha", &["x"])]);
+    assert!(chat.other_provider_models_fetched_at.is_none());
+}
+
 // ------------------------------------------------------------------ the picker on screen
+
+/// The models `Enter` asks to switch to, as `provider:model`.
+fn enter_switches_to(
+    chat: &mut ChatWidget,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) -> Vec<String> {
+    while rx.try_recv().is_ok() {}
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::ProviderSwitch { provider_id, model } => {
+                Some(format!("{provider_id}:{}", model.unwrap_or_default()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_list_that_arrives_while_typing_keeps_the_filter_and_the_selected_row() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    let request = uuid::Uuid::new_v4();
+    chat.other_provider_models = vec![entry("openrouter", &["zz-one", "zz-two", "zz-three"])];
+    chat.other_provider_models_request_id = Some(request);
+    chat.open_all_models_popup();
+    type_text(&mut chat, "zz-");
+    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    let selected = ["zz-one", "zz-two", "zz-three"]
+        .into_iter()
+        .find(|model| {
+            popup
+                .lines()
+                .any(|line| line.contains('›') && line.contains(model))
+        })
+        .expect("a row is selected");
+
+    chat.on_other_provider_models_fetched(
+        request,
+        vec![
+            entry("alpha", &["zz-zero", "other-model"]),
+            entry("openrouter", &["zz-one", "zz-two", "zz-three"]),
+        ],
+    );
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert!(popup.contains("zz-zero"), "the new list is shown: {popup}");
+    assert!(!popup.contains("other-model"), "still filtered: {popup}");
+    assert_eq!(
+        enter_switches_to(&mut chat, &mut rx),
+        vec![format!("openrouter:{selected}")]
+    );
+}
+
+#[tokio::test]
+async fn a_list_reaches_a_picker_whose_filter_matches_nothing_yet() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    let request = uuid::Uuid::new_v4();
+    chat.other_provider_models = vec![entry("openrouter", &["model-a"])];
+    chat.other_provider_models_request_id = Some(request);
+    chat.open_all_models_popup();
+    type_text(&mut chat, "zz-");
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert!(!popup.contains("model-a"), "{popup}");
+
+    chat.on_other_provider_models_fetched(
+        request,
+        vec![entry("openrouter", &["model-a", "zz-late"])],
+    );
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert!(popup.contains("zz-late"), "{popup}");
+    assert!(!popup.contains("model-a"), "still filtered: {popup}");
+    assert_eq!(
+        enter_switches_to(&mut chat, &mut rx),
+        vec!["openrouter:zz-late".to_string()]
+    );
+    assert!(
+        chat.no_modal_or_popup_active(),
+        "the list was refreshed in place, not opened a second time"
+    );
+}
+
+#[tokio::test]
+async fn rows_about_the_listing_itself_stay_while_filtering() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    let request = uuid::Uuid::new_v4();
+    chat.other_provider_models_request_id = Some(request);
+    chat.open_all_models_popup();
+    type_text(&mut chat, "zz-");
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert!(popup.contains("Listing other providers…"), "{popup}");
+
+    chat.on_other_provider_models_fetched(
+        request,
+        vec![entry("openrouter", &["zz-one"]), failed("offline")],
+    );
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    assert!(!popup.contains("Listing other providers…"), "{popup}");
+    assert!(popup.contains("zz-one"), "{popup}");
+    assert!(popup.contains("offline unavailable"), "{popup}");
+    assert!(popup.contains("connection refused"), "{popup}");
+    // Such a row reports something; it is never the one Enter takes.
+    assert_eq!(
+        enter_switches_to(&mut chat, &mut rx),
+        vec!["openrouter:zz-one".to_string()]
+    );
+}
 
 fn type_text(chat: &mut ChatWidget, text: &str) {
     for c in text.chars() {

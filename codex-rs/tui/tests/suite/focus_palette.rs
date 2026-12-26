@@ -904,7 +904,8 @@ fn no_daemon_skips_startup_and_discovery() -> Result<()> {
             config,
             contents.replace(
                 "features.daemon_auto_start = false\n",
-                "tui.status_line = ['thread-id', 'run-state']\n",
+                // hcodex: off by default here, and `--no-daemon` must win over an explicit yes.
+                "features.daemon_auto_start = true\ntui.status_line = ['thread-id', 'run-state']\n",
             ),
         )?;
         let socket_path = codex_app_server_client::app_server_control_socket_path(home.path())?;
@@ -976,7 +977,10 @@ fn auto_daemon_start_failure_exits_with_manual_fallback_hint() -> Result<()> {
     let contents = std::fs::read_to_string(&config)?;
     std::fs::write(
         config,
-        contents.replace("features.daemon_auto_start = false\n", ""),
+        contents.replace(
+            "features.daemon_auto_start = false\n",
+            "features.daemon_auto_start = true\n",
+        ),
     )?;
     // An incomplete selected package must fail without installing a replacement.
     std::fs::create_dir_all(home.path().join("packages/app-server-daemon/current"))?;

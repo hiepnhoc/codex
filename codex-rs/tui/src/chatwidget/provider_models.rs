@@ -21,6 +21,14 @@ impl ChatWidget {
         self.model_catalog = catalog;
     }
 
+    /// hcodex: take over the configured providers after one was saved, so the `/model` picker
+    /// lists the new one without a restart. A listing under way was asked for with the old set.
+    pub(crate) fn set_model_providers(&mut self, providers: HashMap<String, ModelProviderInfo>) {
+        self.config.model_providers = providers;
+        self.other_provider_models_fetched_at = None;
+        self.other_provider_models_request_id = None;
+    }
+
     /// Providers other than the active one whose `/models` can be listed
     /// without an OpenAI/AWS login. `[tui] model_picker_providers` whitelists
     /// ids; unset means every provider except the upstream built-ins.
@@ -59,14 +67,20 @@ impl ChatWidget {
 
     /// Refreshes the other providers' catalogs in the background (5-minute
     /// cache, 3-second timeout per provider). The open picker is updated when
-    /// the reply arrives.
+    /// the reply arrives. A provider that could not be listed is asked again
+    /// each time, so starting it is enough to get its models.
     pub(crate) fn refresh_other_provider_models(&mut self) {
         if self.other_provider_models_request_id.is_some() {
             return;
         }
-        if self
-            .other_provider_models_fetched_at
-            .is_some_and(|at| at.elapsed() < OTHER_PROVIDER_MODELS_TTL)
+        let failed = self
+            .other_provider_models
+            .iter()
+            .any(|entry| entry.error.is_some());
+        if !failed
+            && self
+                .other_provider_models_fetched_at
+                .is_some_and(|at| at.elapsed() < OTHER_PROVIDER_MODELS_TTL)
         {
             return;
         }
@@ -152,6 +166,7 @@ impl ChatWidget {
                     name: format!("{} unavailable", entry.provider_id),
                     description: Some(error.clone()),
                     is_disabled: true,
+                    shown_while_filtering: true,
                     ..Default::default()
                 });
                 continue;
@@ -184,6 +199,7 @@ impl ChatWidget {
             items.push(SelectionItem {
                 name: "Listing other providers…".to_string(),
                 is_disabled: true,
+                shown_while_filtering: true,
                 ..Default::default()
             });
         }

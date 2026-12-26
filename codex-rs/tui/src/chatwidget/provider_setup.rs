@@ -5,6 +5,7 @@ use super::*;
 use crate::app_event::ProviderSetupDraft;
 use crate::bottom_pane::ProviderSetupView;
 use crate::bottom_pane::provider_setup_view::normalize_base_url;
+use crate::bottom_pane::provider_setup_view::provider_id_conflict;
 use crate::bottom_pane::provider_setup_view::sanitize_provider_id;
 
 pub(crate) const PROVIDER_USAGE: &str = "Usage: /provider                      open the setup wizard (id, base URL, masked API key)\n       /provider <id> <https://base/url/v1>   add a provider inline\n       /provider use <id> [model]      continue this conversation on a configured provider";
@@ -85,6 +86,10 @@ impl ChatWidget {
                 self.request_redraw();
             }
             ProviderCommand::Setup { id, base_url } => {
+                if let Some(conflict) = provider_id_conflict(&id) {
+                    self.add_error_message(conflict);
+                    return;
+                }
                 self.app_event_tx.send(AppEvent::ProviderSetupSubmitted {
                     draft: ProviderSetupDraft {
                         id,

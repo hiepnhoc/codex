@@ -19,6 +19,12 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use codex_protocol::ThreadId;
+use codex_protocol::models::is_audio_close_tag_text;
+use codex_protocol::models::is_audio_open_tag_text;
+use codex_protocol::models::is_image_close_tag_text;
+use codex_protocol::models::is_image_open_tag_text;
+use codex_protocol::models::is_local_audio_open_tag_text;
+use codex_protocol::models::is_local_image_open_tag_text;
 
 /// How much of the end of a rollout is read, in turn. One long turn of tool output can push
 /// the user's message far from the end, so a miss is tried again with a larger tail.
@@ -121,7 +127,7 @@ fn user_message_of_line(line: &str) -> Option<String> {
             continue;
         }
         let text = item.get("text").and_then(|text| text.as_str())?.trim();
-        if text.is_empty() {
+        if text.is_empty() || labels_a_media_part(text) {
             continue;
         }
         if is_written_by_the_harness(text) {
@@ -142,6 +148,17 @@ fn cut(message: String) -> String {
         Some((end, _)) => format!("{}…", &message[..end]),
         None => message,
     }
+}
+
+/// The `<image …>`/`<audio …>` tags around an attachment. They sit in the message the user
+/// typed, so they are left out instead of making the whole message look like a context block.
+fn labels_a_media_part(text: &str) -> bool {
+    is_local_image_open_tag_text(text)
+        || is_image_open_tag_text(text)
+        || is_image_close_tag_text(text)
+        || is_local_audio_open_tag_text(text)
+        || is_audio_open_tag_text(text)
+        || is_audio_close_tag_text(text)
 }
 
 /// User-role messages the harness writes itself: context blocks in a tag

@@ -201,6 +201,9 @@ pub(crate) struct SelectionItem {
     pub require_explicit_confirmation: bool,
     pub dismiss_parent_on_child_accept: bool,
     pub search_value: Option<String>,
+    /// hcodex: a row that reports on the list itself (still loading, failed) stays on screen
+    /// whatever the filter says; hidden, it would read as "there is nothing else".
+    pub shown_while_filtering: bool,
     pub disabled_reason: Option<String>,
     /// Optional marker rendered in place of the number for a disabled row.
     pub disabled_gutter_marker: Option<&'static str>,
@@ -714,9 +717,11 @@ impl ListSelectionView {
                 .active_items()
                 .iter()
                 .positions(|item| {
-                    item.search_value
-                        .as_ref()
-                        .is_some_and(|v| v.to_lowercase().contains(&query_lower))
+                    item.shown_while_filtering
+                        || item
+                            .search_value
+                            .as_ref()
+                            .is_some_and(|v| v.to_lowercase().contains(&query_lower))
                 })
                 .collect();
         } else {

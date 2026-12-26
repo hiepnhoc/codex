@@ -1453,6 +1453,8 @@ impl App {
         let is_turn_started = matches!(notification, ServerNotification::TurnStarted(_));
         let is_thread_closed = matches!(notification, ServerNotification::ThreadClosed(_));
         let notification_status_change = SideParentStatusChange::for_notification(&notification);
+        // hcodex: asked here because a background thread's notification moves into its store below.
+        let refreshes_agents_live = Self::notification_affects_agents_live_block(&notification);
         let store = Arc::clone(&self.ensure_thread_channel(thread_id).store);
         let (mut notification, previous_pending_status, pending_status, turn_stopped) = {
             let mut guard = store.lock().await;
@@ -1525,10 +1527,7 @@ impl App {
             self.agents_mut().mark_stopped(thread_id);
         }
         // hcodex: keep the live sub-agents block under the status row current.
-        if notification
-            .as_ref()
-            .is_none_or(Self::notification_affects_agents_live_block)
-        {
+        if refreshes_agents_live {
             self.refresh_agents_live_block();
         }
 

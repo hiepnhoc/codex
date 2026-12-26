@@ -87,6 +87,10 @@ mod sources;
 mod color_tests;
 
 #[cfg(test)]
+#[path = "resume_picker_hcodex_tests.rs"]
+mod hcodex_tests;
+
+#[cfg(test)]
 #[path = "resume_picker_pagination_error_tests.rs"]
 mod pagination_error_tests;
 

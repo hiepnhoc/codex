@@ -22,14 +22,17 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(not(test))]
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::SystemTime;
 
 use codex_protocol::ThreadId;
 use serde::Deserialize;
 use serde::Serialize;
+
+use crate::app::AppExitInfo;
+use crate::app::ExitReason;
 
 const DIR_NAME: &str = "open-sessions";
 
@@ -202,43 +205,59 @@ struct Current {
     session: Option<OpenSession>,
 }
 
-fn current() -> &'static Mutex<Option<Current>> {
-    static CURRENT: OnceLock<Mutex<Option<Current>>> = OnceLock::new();
-    CURRENT.get_or_init(|| Mutex::new(None))
+#[cfg(not(test))]
+fn with_current<T>(f: impl FnOnce(&mut Option<Current>) -> T) -> Option<T> {
+    static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+    CURRENT.lock().ok().map(|mut current| f(&mut current))
+}
+
+/// The tests run many apps in one process, each with a home of its own on its own thread.
+#[cfg(test)]
+fn with_current<T>(f: impl FnOnce(&mut Option<Current>) -> T) -> Option<T> {
+    thread_local! {
+        static CURRENT: std::cell::RefCell<Option<Current>> = const { std::cell::RefCell::new(None) };
+    }
+    CURRENT.with_borrow_mut(|current| Some(f(current)))
 }
 
 /// Called when this process starts showing a session. Failing to record it only costs the
 /// mark, so errors are dropped.
 pub(crate) fn showing(codex_home: &Path, thread_id: ThreadId) {
-    let Ok(mut current) = current().lock() else {
-        return;
-    };
     let dir = codex_home.join(DIR_NAME);
-    let reuse = current
-        .as_ref()
-        .is_some_and(|current| current.dir == dir && current.session.is_some());
-    if reuse {
-        if let Some(session) = current
-            .as_mut()
-            .and_then(|current| current.session.as_mut())
+    let pid = std::process::id();
+    with_current(|current| {
+        if let Some(Current {
+            dir: known,
+            session: Some(session),
+        }) = current
+            && *known == dir
         {
             let _ = session.show(thread_id);
-            forget(&dir, std::process::id(), Some(thread_id));
+            forget(&dir, pid, Some(thread_id));
+            return;
         }
-        return;
-    }
-    let session = OpenSession::open(&dir, std::process::id(), thread_id).ok();
-    *current = Some(Current { dir, session });
+        let session = OpenSession::open(&dir, pid, thread_id).ok();
+        *current = Some(Current { dir, session });
+    });
 }
 
-/// Called when this process exits the way the user asked it to.
-pub(crate) fn closed_normally() {
-    let Ok(mut current) = current().lock() else {
-        return;
-    };
-    if let Some(session) = current.as_mut().and_then(|current| current.session.take()) {
-        session.close();
+/// Called with how the TUI ended. Only an exit the user asked for closes the session: after a
+/// fatal error it is as interrupted as after a crash.
+pub(crate) fn exited(result: &std::io::Result<AppExitInfo>) {
+    if result
+        .as_ref()
+        .is_ok_and(|info| !matches!(info.exit_reason, ExitReason::Fatal(_)))
+    {
+        closed_normally();
     }
+}
+
+fn closed_normally() {
+    with_current(|current| {
+        if let Some(session) = current.as_mut().and_then(|current| current.session.take()) {
+            session.close();
+        }
+    });
 }
 
 /// Puts the mark of an interrupted or elsewhere-open session in front of each row's text.
@@ -246,10 +265,8 @@ pub(crate) fn closed_normally() {
 pub(crate) fn mark_rows<'a>(
     rows: impl Iterator<Item = (Option<ThreadId>, &'a mut String, &'a mut Option<String>)>,
 ) {
-    let dir = current()
-        .lock()
-        .ok()
-        .and_then(|current| current.as_ref().map(|current| current.dir.clone()))
+    let dir = with_current(|current| current.as_ref().map(|current| current.dir.clone()))
+        .flatten()
         .or_else(|| {
             codex_utils_home_dir::find_codex_home()
                 .ok()

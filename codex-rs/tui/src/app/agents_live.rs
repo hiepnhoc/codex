@@ -137,14 +137,13 @@ impl App {
     /// run on every sub-agent item/turn notification.
     pub(super) fn refresh_agents_live_block(&mut self) {
         let primary = self.root_thread_id();
-        let threads = self
-            .agents()
-            .ordered_path_backed_subagent_threads(primary);
+        let threads = self.agents().ordered_path_backed_subagent_threads(primary);
         let mut started_guard = STARTED_AT.lock().unwrap_or_else(|e| e.into_inner());
         let started = started_guard.get_or_insert_with(HashMap::new);
         let mut stopped_guard = STOPPED_AT.lock().unwrap_or_else(|e| e.into_inner());
         let stopped = stopped_guard.get_or_insert_with(HashMap::new);
 
+        let ids: Vec<ThreadId> = threads.iter().map(|(thread_id, _)| *thread_id).collect();
         let mut running_rows: Vec<Line<'static>> = Vec::new();
         let mut done_rows: Vec<Line<'static>> = Vec::new();
         for (thread_id, entry) in threads {
@@ -200,8 +199,9 @@ impl App {
         }
         let lines = if running_rows.is_empty() {
             // Nothing running: drop the block (and forget start times) so a finished
-            // batch does not linger under the next unrelated turn.
-            started.clear();
+            // batch does not linger under the next unrelated turn. The map is shared with
+            // the other open chats, whose agents may still be running.
+            started.retain(|thread_id, _| !ids.contains(thread_id));
             Vec::new()
         } else {
             let mut lines = Vec::with_capacity(running_rows.len() + done_rows.len() + 1);

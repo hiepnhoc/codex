@@ -7,16 +7,18 @@ Archived:
   Subagents
   Select an agent to watch. ⌥← previous, ⌥→ next.
 
+  Type to filter agents…
 
-› 1. • Main [default] (current)  idle · gpt-5.6-sol
+› • Main [default] (current)  idle · gpt-5.6-sol
 
   enter select · esc back
 Unarchived:
   Subagents
   Select an agent to watch. ⌥← previous, ⌥→ next.
 
+  Type to filter agents…
 
-› 1. • Main [default] (current)  idle · gpt-5.6-sol
-  2. • Missed archive [worker]   idle
+› • Main [default] (current)  idle · gpt-5.6-sol
+  • Missed archive [worker]   idle
 
   enter select · esc back

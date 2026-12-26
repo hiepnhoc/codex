@@ -22,8 +22,8 @@ use crate::app_server_session::thread_blocks_direct_input;
 use crate::bottom_pane::MentionBinding;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::chatwidget::UserMessage;
-use crate::multi_agents::SubAgentActivityDisplay;
 use crate::multi_agents::AgentPickerThreadEntry;
+use crate::multi_agents::SubAgentActivityDisplay;
 use crate::startup_draft::StartupDraftPump;
 use crate::text_formatting::truncate_text;
 use codex_app_server_protocol::SkillScope;
@@ -272,6 +272,9 @@ impl App {
             subtitle: Some(AgentNavigationState::picker_subtitle()),
             footer_hint: Some(standard_popup_hint_line()),
             items,
+            // hcodex: with many agents, typing finds one by name, id or status.
+            is_searchable: true,
+            search_placeholder: Some("Type to filter agents…".to_string()),
             initial_selected_idx,
             ..SelectionViewParams::picker()
         }

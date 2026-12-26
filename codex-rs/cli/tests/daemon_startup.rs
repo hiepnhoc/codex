@@ -291,6 +291,8 @@ async fn daemon_startup(command: &str) -> Result<()> {
     } else {
         None
     };
+    // hcodex: off by default in this fork, so every case that starts the daemon asks for it.
+    let daemon_auto_start = command != "discovered";
     fs::write(
         home.path().join("config.toml"),
         format!(
@@ -298,6 +300,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
          cli_auth_credentials_store = \"file\"\n\
          suppress_unstable_features_warning = true\nanalytics.enabled = false\n\
          windows.sandbox = \"unelevated\"\n\
+         features.daemon_auto_start = {daemon_auto_start}\n\
          tui.disable_paste_burst = true\n\
          {}\n\
          notice.model_migrations.\"gpt-5.6-terra\" = \"gpt-6-sol\"\n\
@@ -321,7 +324,6 @@ async fn daemon_startup(command: &str) -> Result<()> {
             } else if let Some(model) = &model {
                 format!(
                     r#"tui.status_line = ["model", "thread-id", "thread-name"]
-features.daemon_auto_start = false
 otel.metrics_exporter = "none"
 check_for_update_on_startup = false
 web_search = "disabled"

@@ -169,6 +169,7 @@ mod goal_display;
 mod goal_files;
 mod hcodex_open_sessions;
 mod hcodex_resume_last_message;
+mod hcodex_update_action;
 mod history_cell;
 mod hooks_rpc;
 mod ide_context;
@@ -1229,9 +1230,7 @@ pub async fn run_main(
         // A canceled picker or a switch to Agents can skip chat entirely.
         startup_recovery::print_migration_hint();
         // hcodex: only an exit the user asked for clears the mark of an open session.
-        if matches!(&result, Ok(info) if !matches!(&info.exit_reason, ExitReason::Fatal(_))) {
-            hcodex_open_sessions::closed_normally();
-        }
+        hcodex_open_sessions::exited(&result);
         result
     })
     .await

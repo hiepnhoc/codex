@@ -884,7 +884,7 @@ fn resolve_windows_update_command_from_path(
         std::env::join_paths(std::env::split_paths(path_env).filter(|path| path.is_absolute()))?;
     if path_env.is_empty() {
         anyhow::bail!(
-            "Could not find an absolute update command `{command}` on PATH. Please update manually: https://developers.openai.com/codex/cli/"
+            "Could not find an absolute update command `{command}` on PATH. Please update manually: https://github.com/hiepnhoc/codex"
         );
     }
     which::which_in_global(command, Some(&path_env))?
@@ -904,9 +904,11 @@ async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyho
     #[cfg(not(debug_assertions))]
     {
         let Some(action) = codex_tui::get_update_action() else {
-            anyhow::bail!(
-                "Could not detect the Codex installation method. Please update manually: https://developers.openai.com/codex/cli/"
-            );
+            // hcodex: the only reason is a platform its installer refuses.
+            anyhow::bail!(UpdateAction::manual_update_hint(
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
         };
         update_cli_and_daemon(action, root_config_overrides).await
     }
@@ -2991,7 +2993,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Could not find an absolute update command `{command}` on PATH. Please update manually: https://developers.openai.com/codex/cli/"
+                "Could not find an absolute update command `{command}` on PATH. Please update manually: https://github.com/hiepnhoc/codex"
             )
         );
     }

@@ -33,7 +33,8 @@ use super::network;
 const MAX_VERSION_RESPONSE_BYTES: usize = 1024 * 1024;
 
 const VERSION_FILE_NAME: &str = "version.json";
-const GITHUB_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/hiepnhoc/codex/releases/latest";
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/hiepnhoc/codex/releases/latest";
 const HOMEBREW_CASK_API_URL: &str = "https://formulae.brew.sh/api/cask/codex.json";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const DESKTOP_UPDATE_URL: &str = "https://persistent.oaistatic.com/codex-app-prod/appcast-x64.xml";
@@ -52,7 +53,7 @@ const DESKTOP_UPDATE_URL: &str =
 /// support context but should not mask more direct install/config failures.
 pub(super) async fn updates_check(config: &Config) -> DoctorCheck {
     let current_exe = std::env::current_exe().ok();
-    let install_context = doctor_install_context(current_exe.as_deref());
+    let install_context = hcodex_update_context(doctor_install_context(current_exe.as_deref()));
     let mut details = vec![
         format!(
             "check for update on startup: {}",
@@ -387,6 +388,22 @@ fn push_cached_version_details(details: &mut Vec<String>, version_file: &Path) {
     }
 }
 
+/// hcodex: its updates come from its own installer however it was started; npm, brew and the
+/// others carry upstream's codex and that package's versions.
+fn hcodex_update_context(context: InstallContext) -> InstallContext {
+    InstallContext {
+        method: InstallMethod::Other,
+        ..context
+    }
+}
+
+fn hcodex_update_label(os: &str, arch: &str) -> &'static str {
+    match codex_tui::UpdateAction::installer_for(os, arch) {
+        Some(_) => "hcodex installer (`hcodex update`)",
+        None => "none (no hcodex release for this platform, build from source)",
+    }
+}
+
 fn update_action_label(context: &InstallContext) -> &'static str {
     match &context.method {
         InstallMethod::Npm => "npm install -g @openai/codex",
@@ -395,7 +412,7 @@ fn update_action_label(context: &InstallContext) -> &'static str {
         InstallMethod::Pnpm => "pnpm add -g @openai/codex",
         InstallMethod::Brew => "brew upgrade --cask codex",
         InstallMethod::Standalone { .. } => "standalone installer",
-        InstallMethod::Other => "manual or unknown",
+        InstallMethod::Other => hcodex_update_label(std::env::consts::OS, std::env::consts::ARCH),
     }
 }
 
@@ -709,7 +726,32 @@ mod tests {
                 package_layout: None,
                 executable_stamp: None,
             }),
-            "manual or unknown"
+            hcodex_update_label(std::env::consts::OS, std::env::consts::ARCH)
         );
+    }
+
+    #[test]
+    fn hcodex_doctor_never_names_an_upstream_package() {
+        for method in [
+            InstallMethod::Npm,
+            InstallMethod::Bun,
+            InstallMethod::VitePlus,
+            InstallMethod::Pnpm,
+            InstallMethod::Brew,
+            InstallMethod::Other,
+        ] {
+            let context = hcodex_update_context(InstallContext {
+                method,
+                package_layout: None,
+                executable_stamp: None,
+            });
+            // The latest version is asked from the same place, see `fetch_latest_version`.
+            assert_eq!(context.method, InstallMethod::Other);
+            let label = update_action_label(&context);
+            assert!(label.contains("hcodex"), "{label}");
+            assert!(!label.contains("@openai/codex"), "{label}");
+        }
+        assert!(hcodex_update_label("windows", "x86_64").contains("`hcodex update`"));
+        assert!(hcodex_update_label("linux", "x86_64").contains("build from source"));
     }
 }

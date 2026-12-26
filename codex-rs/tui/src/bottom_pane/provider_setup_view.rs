@@ -18,6 +18,8 @@ use ratatui::widgets::StatefulWidgetRef;
 use ratatui::widgets::Widget;
 use std::cell::RefCell;
 
+use codex_model_provider_info::LOCAL_PROXY_PROVIDER_ID;
+
 use crate::app_event::AppEvent;
 use crate::app_event::ProviderSetupDraft;
 use crate::app_event_sender::AppEventSender;
@@ -56,7 +58,7 @@ impl Step {
                 "OpenAI-compatible Responses API root, e.g. https://openrouter.ai/api/v1"
             }
             Step::ApiKey => {
-                "masked while typing and stored in an owner-only credential file; leave empty if not needed"
+                "masked while typing and stored in an owner-only credential file; leave empty if not needed, or to keep the key already stored for this URL"
             }
             Step::ModelName => {
                 "listing models failed, so type the model id to use with this provider"
@@ -140,6 +142,10 @@ impl ProviderSetupView {
                     self.error = Some("Provider id cannot be empty.".to_string());
                     return;
                 }
+                if let Some(conflict) = provider_id_conflict(&id) {
+                    self.error = Some(conflict);
+                    return;
+                }
                 self.draft.id = id;
             }
             Step::BaseUrl => match normalize_base_url(&raw) {
@@ -183,7 +189,9 @@ impl ProviderSetupView {
         text_height.saturating_add(1).min(5)
     }
 
-    fn intro_lines(&self, _width: u16) -> Vec<Line<'static>> {
+    /// Lines above the input, wrapped: a refusal says at its end what to do instead, which a
+    /// narrow terminal would otherwise cut off.
+    fn intro_lines(&self, width: u16) -> Vec<Line<'static>> {
         let step = self.step();
         let title = if self.steps.len() > 1 {
             format!(
@@ -195,10 +203,18 @@ impl ProviderSetupView {
         } else {
             format!("Add provider `{}` — {}", self.draft.id, step.label())
         };
-        let mut lines = vec![
-            Line::from(vec![gutter(), title.bold()]),
-            Line::from(vec![gutter(), step.help().dim()]),
-        ];
+        // Break at spaces only, so a command or an id is shown in one piece.
+        let options = textwrap::Options::new(usize::from(width.saturating_sub(2)).max(1))
+            .word_separator(textwrap::WordSeparator::AsciiSpace)
+            .word_splitter(textwrap::WordSplitter::NoHyphenation);
+        let wrapped = |text: &str, style: fn(String) -> Span<'static>| {
+            textwrap::wrap(text, &options)
+                .into_iter()
+                .map(|line| Line::from(vec![gutter(), style(line.into_owned())]))
+                .collect::<Vec<_>>()
+        };
+        let mut lines = wrapped(&title, |text| text.bold());
+        lines.extend(wrapped(step.help(), |text| text.dim()));
         if self.idx > 0 || self.steps.len() == 1 {
             let mut so_far = Vec::new();
             if !self.draft.id.is_empty() {
@@ -211,11 +227,11 @@ impl ProviderSetupView {
                 so_far.push("key=<set>".to_string());
             }
             if !so_far.is_empty() {
-                lines.push(Line::from(vec![gutter(), so_far.join("  ").dim()]));
+                lines.extend(wrapped(&so_far.join("  "), |text| text.dim()));
             }
         }
         if let Some(err) = &self.error {
-            lines.push(Line::from(vec![gutter(), err.clone().red()]));
+            lines.extend(wrapped(err, |text| text.red()));
         }
         lines
     }
@@ -252,12 +268,20 @@ impl BottomPaneView for ProviderSetupView {
     }
 
     fn handle_paste(&mut self, pasted: String) -> bool {
-        if pasted.is_empty() {
+        // A URL or key holds no whitespace, so a line break copied from a wrapped line is
+        // never part of it. A name keeps one space between its words.
+        let separator = match self.step() {
+            Step::BaseUrl | Step::ApiKey => "",
+            Step::Id | Step::ModelName => " ",
+        };
+        let text = pasted
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(separator);
+        if text.is_empty() {
             return false;
         }
-        // Keys/URLs are single-line; collapse whitespace so a trailing newline
-        // from the clipboard does not submit or corrupt the value.
-        self.textarea.insert_str(pasted.trim());
+        self.textarea.insert_str(&text);
         true
     }
 }
@@ -410,6 +434,24 @@ pub(crate) fn sanitize_provider_id(raw: &str) -> String {
         .to_string()
 }
 
+/// Why `id` cannot be added, with a way out, or `None` when it is free to use. hcodex already
+/// has a provider under these ids: config.toml with a second one either stops loading or, for
+/// `local-proxy`, is read and then ignored.
+pub(crate) fn provider_id_conflict(id: &str) -> Option<String> {
+    if id == LOCAL_PROXY_PROVIDER_ID {
+        return Some(format!(
+            "`{id}` is the built-in local proxy, so a `[model_providers.{id}]` entry would have no effect. Set HCODEX_PROXY_URL before starting hcodex to change its address, or pick another id, for example `my-proxy`."
+        ));
+    }
+    codex_model_provider_info::built_in_model_providers(/*openai_base_url*/ None)
+        .contains_key(id)
+        .then(|| {
+            format!(
+                "`{id}` is a built-in provider, and config.toml cannot define it again. Use it as it is with `/provider use {id}`, or pick another id, for example `my-{id}`."
+            )
+        })
+}
+
 /// Require an http(s) scheme and drop trailing slashes so `{base_url}/models`
 /// and `{base_url}/responses` compose cleanly.
 pub(crate) fn normalize_base_url(raw: &str) -> Option<String> {
@@ -422,6 +464,10 @@ pub(crate) fn normalize_base_url(raw: &str) -> Option<String> {
         .or_else(|| lower.strip_prefix("http://"))?;
     (!host.is_empty()).then(|| trimmed.to_string())
 }
+
+#[cfg(test)]
+#[path = "provider_setup_view_hcodex_tests.rs"]
+mod hcodex_tests;
 
 #[cfg(test)]
 mod tests {
