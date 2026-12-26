@@ -544,16 +544,18 @@ async fn procs(Query(q): Query<ProcsQuery>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct SignalBody {
+    /// What the page lists the processes under: `kind:pid`, `kind:pid/child` or `other:name`.
+    key: String,
     action: crate::procs::Action,
     pids: Vec<i32>,
 }
 
-/// Pauses, resumes, ends or kills a process tree, given its pids root first.
+/// Pauses, resumes, ends or kills a process tree, given its key and its pids root first.
 async fn procs_signal(Json(b): Json<SignalBody>) -> Response {
     if b.pids.is_empty() {
         return err(StatusCode::BAD_REQUEST, "no processes named");
     }
-    match crate::procs::signal(b.action, &b.pids) {
+    match crate::procs::signal_tree(&b.key, b.action, &b.pids).await {
         Ok(sent) => Json(json!({ "ok": true, "sent": sent })).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -1527,7 +1529,8 @@ async fn set_account_models(
     }
     let mut found = false;
     let resp = edit_config(&app, |doc| found = crate::compat::set_models(doc, &group, &models));
-    if !found {
+    // A file that couldn't be read or parsed was never searched, and says so itself.
+    if !found && resp.status().is_success() {
         return err(StatusCode::NOT_FOUND, format!("config.yaml has no openai-compatibility group named {group}"));
     }
     resp
@@ -2983,6 +2986,56 @@ mod tests {
         assert_eq!(cfg.claude_api_key.len(), 2);
         assert_eq!(cfg.claude_api_key[0].headers["X-Team"], "core");
         assert_eq!(std::fs::read_to_string(dir.join("config.yaml.bak")).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_accounts_model_list_is_saved_and_served_at_once() {
+        let dir = std::env::temp_dir().join(format!("fusebox-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let original = format!(
+            "auth-dir: {}\nclaude-api-key:\n  - api-key: other\nopenai-compatibility:\n  - name: compatible\n    base-url: http://127.0.0.1:1/v1\n    api-keys:\n      - first\n    models:\n      - name: k1\n",
+            dir.display()
+        );
+        std::fs::write(&path, &original).unwrap();
+        let app = App::new(Config::parse(&original).unwrap(), path.clone());
+        let id = |provider: Provider| app.pool.all().iter().find(|a| a.provider == provider).unwrap().id.clone();
+        let (compat, claude) = (id(Provider::Compat), id(Provider::Claude));
+        let put = |id: String, models: Value| {
+            let app = app.clone();
+            async move {
+                let body: AccountModelsBody = serde_json::from_value(json!({ "models": models })).unwrap();
+                let resp = set_account_models(State(app), Path(id), Json(body)).await;
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let list = json!([{ "name": " k3 ", "alias": "fast" }, { "name": "k3", "alias": " " }, { "name": "" }]);
+        assert_eq!(put(compat.clone(), list).await.0, StatusCode::OK);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let models = Config::parse(&saved).unwrap().openai_compatibility[0].models.clone();
+        let models: Vec<_> = models.iter().map(|m| (m.name.as_str(), m.alias.as_deref())).collect();
+        assert_eq!(models, [("k3", Some("fast")), ("k3", None)]);
+        let served = app.pool.get(&compat).expect("the account keeps its id").public_models();
+        assert!(served.contains(&"fast".to_string()) && served.contains(&"k3".to_string()), "{served:?}");
+        assert!(!served.contains(&"k1".to_string()), "{served:?}");
+
+        assert_eq!(put(compat.clone(), json!([{ "name": " " }])).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(put(claude, json!([{ "name": "k4" }])).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(put("nobody".into(), json!([{ "name": "k4" }])).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved, "a refused list changes nothing");
+
+        // The file says what is wrong with it; the group is not what is missing.
+        std::fs::write(&path, "openai-compatibility: [").unwrap();
+        let (status, body) = put(compat.clone(), json!([{ "name": "k4" }])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("doesn't parse"), "{body}");
+        std::fs::write(&path, format!("auth-dir: {}\n", dir.display())).unwrap();
+        let (status, body) = put(compat, json!([{ "name": "k4" }])).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("group named compatible"), "{body}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

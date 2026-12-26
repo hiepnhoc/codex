@@ -524,7 +524,68 @@ mod tests {
         o.completeness = "complete".into();
         let s = c.price(&o);
         assert_eq!(s.cost_nanos, Some(5_800_000_000), "$1.40 in + $4.40 out: {s:?}");
-        assert_eq!(s.basis, "current_rate_equivalent");
+        assert_eq!(s.basis, "t3_current_rate_equivalent", "the bundled catalogue's calculation");
         assert_eq!(base.price(&o).basis, "unknown_model");
+    }
+
+    #[test]
+    fn only_providers_with_published_prices_are_synced() {
+        use crate::config::{CompatEntry, Config, KeyEntry};
+        let dir = std::env::temp_dir().join(format!("fusebox-sync-targets-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for kind in ["kiro", "devin", "antigravity"] {
+            let file = json!({ "type": kind, "access_token": "FAKE" });
+            std::fs::write(dir.join(format!("{kind}-a.json")), file.to_string()).unwrap();
+        }
+        let key = || vec![KeyEntry { api_key: "FAKE".into(), ..Default::default() }];
+        let compat = |name: &str, base_url: &str| CompatEntry {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_keys: vec!["FAKE_A".into(), "FAKE_B".into()],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&Config {
+            auth_dir: dir.to_string_lossy().into(),
+            claude_api_key: key(),
+            codex_api_key: key(),
+            gemini_api_key: key(),
+            vertex_api_key: key(),
+            kimi_api_key: key(),
+            xai_api_key: key(),
+            meta_api_key: key(),
+            openai_compatibility: vec![
+                compat("mine", "https://opencode.ai/inference/openai/v1"),
+                compat("local", "http://localhost:11434/v1"),
+            ],
+            ..Default::default()
+        });
+        let accounts = pool.all();
+        for provider in [Provider::Kiro, Provider::Devin, Provider::Antigravity] {
+            assert!(accounts.iter().any(|a| a.provider == provider), "{provider:?}");
+        }
+        let mut api = api();
+        for source in ["anthropic", "google", "google-vertex", "moonshotai", "xai", "meta"] {
+            api[source] = json!({ "models": {} });
+        }
+        let pairs = |api: &Value| {
+            let mut pairs: Vec<_> = targets(&accounts, api).into_iter().map(|t| (t.provider, t.source)).collect();
+            pairs.sort();
+            pairs
+        };
+        let expected = [
+            ("anthropic", "anthropic"),
+            ("gemini", "google"),
+            ("kimi", "moonshotai"),
+            ("meta", "meta"),
+            ("openai", "openai"),
+            ("openai-compat", "opencode"),
+            ("vertex", "google-vertex"),
+            ("xai", "xai"),
+        ];
+        assert_eq!(pairs(&api), expected.map(|(p, s)| (p.to_string(), s.to_string())), "two keys are one target");
+        api["xai"] = Value::Null;
+        assert!(pairs(&api).iter().all(|(p, _)| p != "xai"), "a provider models.dev doesn't list is left out");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

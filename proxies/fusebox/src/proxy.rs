@@ -772,50 +772,64 @@ pub fn quota_exhausted(acct: &Account, model: &str, status: u16, body: &str) -> 
 }
 
 /// A pay-as-you-go key that its provider says has no money left: a 402, or a refusal
-/// about credit, balance or billing. Only API keys: a subscription's "quota" is its
-/// allowance, handled by `quota_exhausted`. Retrying would fail on every account the
-/// same way, so the key sits out for `CREDIT_PAUSE` while other accounts answer.
-pub fn out_of_credit(acct: &Account, status: u16, body: &str) -> bool {
+/// that names the credit, balance or billing. Only API keys: a subscription's "quota" is
+/// its allowance, handled by `quota_exhausted`. Retrying would fail the same way, so the
+/// key sits out for `CREDIT_PAUSE` while other accounts answer.
+///
+/// A 429 that names a wait is a rate limit whatever else it says: Google words a spent
+/// minute "you exceeded your current quota, please check your plan and billing details",
+/// as OpenAI words an empty balance, so that sentence decides nothing.
+pub fn out_of_credit(acct: &Account, status: u16, headers: &reqwest::header::HeaderMap, body: &str) -> bool {
     if acct.is_oauth() {
         return false;
     }
     if status == 402 {
         return true;
     }
-    if !matches!(status, 400 | 401 | 403 | 429) {
+    if !matches!(status, 400 | 401 | 403 | 429) || (status == 429 && names_a_wait(headers, body)) {
+        return false;
+    }
+    // Anthropic's 400 is read by `credit_exhausted`, which an error quoting a prompt can't fool.
+    if status == 400 && acct.provider == Provider::Claude {
         return false;
     }
     let b = body.to_ascii_lowercase();
     [
         "credit balance is too low",
-        "insufficient credits",
-        "insufficient_credits",
+        "insufficient_quota",
+        "exceeded_current_quota", // Moonshot's error type for an empty balance.
+        "insufficient credit",
+        "insufficient_credit",
         "insufficient balance",
         "insufficient_balance",
         "insufficient funds",
-        "insufficient_quota",
-        "exceeded your current quota",
         "out of credits",
-        "credits exhausted",
-        "no credits",
-        "not enough credits",
-        "add credits",
-        "top up",
-        "payment required",
+        "used all available credits",
         "billing hard limit",
-        "balance is insufficient",
-        "prepaid balance",
+        "billing_hard_limit",
+        "payment required",
     ]
     .iter()
     .any(|s| b.contains(s))
+}
+
+/// Whether a 429 says when to come back, or counts by the second, minute, hour or day
+/// (`GenerateRequestsPerDayPerProject`, "tokens per min"): a limit that time lifts.
+fn names_a_wait(headers: &reqwest::header::HeaderMap, body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    let letters: String = b.chars().filter(char::is_ascii_alphanumeric).collect();
+    reset_after(headers, body).is_some()
+        || ["retry in ", "try again in "].iter().any(|s| b.contains(s))
+        || ["persecond", "permin", "perhour", "perday"].iter().any(|s| letters.contains(s))
 }
 
 /// How long an out-of-credit key sits out before it is tried again, in case the
 /// account has been topped up since.
 const CREDIT_PAUSE: Duration = Duration::hours(1);
 
-pub fn mark_out_of_credit(acct: &Account, body: &str) {
-    acct.out_of_credit(Utc::now() + CREDIT_PAUSE, &format!("out of credit: {}", error_message(body)));
+pub fn mark_out_of_credit(acct: &Account, status: u16, body: &str) {
+    let message = error_message(body);
+    acct.out_of_credit(Utc::now() + CREDIT_PAUSE, &format!("out of credit: {message}"), status, &message);
 }
 
 /// Codex answers "Codex is at capacity, please try again later" with a 429 when OpenAI
@@ -2529,10 +2543,19 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 tracker.finish(status, &Usage::default(), Some(msg));
                 return Reply::Error(status, client_body);
             }
-            if out_of_credit(&acct, status, &text) {
+            // Anthropic's own refusal first: its pause and message are its own.
+            if credit_exhausted(&acct, status, &msg) {
+                let reason = format!("API credit balance too low: {msg}");
+                acct.refuse(Utc::now() + Duration::minutes(30), &reason, status, &msg);
+                app.broadcast("accounts", Value::Null);
+                tried.push(acct.id.clone());
+                last_error = Some((status, client_body));
+                continue;
+            }
+            if out_of_credit(&acct, status, &headers, &text) {
                 tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                     status, "the key is out of credit; trying another account");
-                mark_out_of_credit(&acct, &text);
+                mark_out_of_credit(&acct, status, &text);
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
@@ -2545,14 +2568,6 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                 {
                     acct.name_limit(&model, until, claim, resets);
                 }
-                app.broadcast("accounts", Value::Null);
-                tried.push(acct.id.clone());
-                last_error = Some((status, client_body));
-                continue;
-            }
-            if credit_exhausted(&acct, status, &msg) {
-                let reason = format!("API credit balance too low: {msg}");
-                acct.refuse(Utc::now() + Duration::minutes(30), &reason, status, &msg);
                 app.broadcast("accounts", Value::Null);
                 tried.push(acct.id.clone());
                 last_error = Some((status, client_body));
@@ -2674,17 +2689,34 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
         // A stream is held back until it shows content, so an overload or rate limit
         // that arrives inside a 200 still goes to another account (see `bootstrap`).
         let mut body: Option<ByteStream> = None;
-        if is_sse && !custom {
+        // Kiro's module decodes its own frames, so what is held back there is its events.
+        let mut kiro_events: Option<EventStream> = None;
+        if kiro || (is_sse && !custom) {
             // A wait the provider names for a failure inside the stream is in these headers.
             let stream_headers = resp.as_ref().map(|r| r.headers().clone()).unwrap_or_default();
-            let stream: ByteStream = Box::pin(resp.take().expect("response").bytes_stream());
             let first_event = first_token
                 .into_iter()
                 .chain(absolute_deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now())))
                 .min();
             let mut first_error = None;
-            let boot =
-                bootstrap(stream, native, first_event, &cfg.stream_limits, &upstream_model, &mut first_error).await;
+            let boot = if kiro {
+                let thinking =
+                    memo.parsed.as_ref().is_some_and(|req| crate::kiro::wants_thinking(req, &upstream_model));
+                let resp = resp.take().expect("response");
+                let events = crate::kiro::event_stream(resp, names.clone(), upstream_model.clone(), thinking);
+                match bootstrap_events(events, first_event).await {
+                    Ok(events) => {
+                        kiro_events = Some(events);
+                        None
+                    }
+                    Err(boot) => Some(boot),
+                }
+            } else {
+                let stream: ByteStream = Box::pin(resp.take().expect("response").bytes_stream());
+                Some(
+                    bootstrap(stream, native, first_event, &cfg.stream_limits, &upstream_model, &mut first_error).await,
+                )
+            };
             if provider == Provider::Codex
                 && let Some(error) = &first_error
             {
@@ -2692,11 +2724,12 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     error_code = %error.code, error_type = %error.kind, "codex stream opened with an error");
             }
             match boot {
-                Boot::Ready(stream, reasoning_at) => {
+                None => {}
+                Some(Boot::Ready(stream, reasoning_at)) => {
                     tracker.held_reasoning_at = reasoning_at.map(|at| at.into_std());
                     body = Some(stream);
                 }
-                Boot::Failed { status, message, held } => {
+                Some(Boot::Failed { status, message, held }) => {
                     tracing::warn!(request_id = tracker.log.id, account = ?crate::diagnostics::fingerprint(Some(&acct.id)),
                         status, "upstream failed before its first token; trying another account");
                     // What it reported before failing still counts for this attempt.
@@ -2723,8 +2756,11 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     // The error's code tells a capacity shortage too, whatever its message says.
                     let capacity = at_capacity(status, &message)
                         || first_error.as_ref().is_some_and(|e| at_capacity(status, &e.raw));
-                    if out_of_credit(&acct, status, &message) {
-                        mark_out_of_credit(&acct, &message);
+                    // The whole error: its code can say more than its message.
+                    let error =
+                        first_error.as_ref().map_or_else(|| message.clone(), |e| format!("{{\"error\":{}}}", e.raw));
+                    if out_of_credit(&acct, status, &stream_headers, &error) {
+                        mark_out_of_credit(&acct, status, &message);
                     } else if status == 429 && quota_exhausted(&acct, &model, status, &message) {
                         mark_quota_exhausted(&acct, &model, &reqwest::header::HeaderMap::new(), &message);
                     } else if status == 429 && !capacity {
@@ -2747,8 +2783,6 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     let body = formats::error_body(call.format, status, &message);
                     // A capacity shortage passes its wait on, as over plain HTTP, should no
                     // other account answer.
-                    let error =
-                        first_error.as_ref().map_or_else(|| message.clone(), |e| format!("{{\"error\":{}}}", e.raw));
                     let body = match capacity_retry_after(status, &stream_headers, &error) {
                         Some(wait) => with_retry_after(body, wait),
                         None => body,
@@ -2756,7 +2790,7 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
                     last_error = Some((status, body));
                     continue;
                 }
-                Boot::Stalled => {
+                Some(Boot::Stalled) => {
                     if absolute_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         let msg = "upstream pre-output deadline exceeded; inference may still be running";
                         tracker.finish(504, &Usage::default(), Some(msg.into()));
@@ -2845,8 +2879,8 @@ async fn execute_inner(app: Arc<App>, call: Call, budget: &mut RetryBudget) -> R
 
         let events = if devin {
             crate::devin::event_stream(resp.take().expect("response"), names)
-        } else if kiro {
-            crate::kiro::event_stream(resp.take().expect("response"), names, upstream_model.clone())
+        } else if let Some(events) = kiro_events {
+            events
         } else if let Some(body) = body {
             sse_events(
                 body,
@@ -3054,6 +3088,44 @@ async fn bootstrap(
             return ready(held, body, reasoning_at);
         }
     }
+}
+
+/// `bootstrap` for a provider whose module decodes its own stream (Kiro): its events are
+/// held back the same way. `Err` is a stream that failed (`Boot::Failed`) or stayed silent
+/// (`Boot::Stalled`) before the client saw anything, so another account can answer. An
+/// empty answer is let through: Kiro ends a turn it refuses that way, and would refuse it
+/// on the next account too.
+async fn bootstrap_events(
+    mut events: EventStream,
+    first_event: Option<std::time::Duration>,
+) -> Result<EventStream, Boot> {
+    let failed = |status, message| Err(Boot::Failed { status, message, held: Vec::new() });
+    let start = tokio::time::Instant::now();
+    let stall_at = first_event.map(|d| start + d);
+    let mut release_at = stall_at.is_none().then(|| start + BOOT_HOLD);
+    let mut held: Vec<Event> = Vec::new();
+    while let Some(deadline) = release_at.or(stall_at) {
+        let event = match tokio::time::timeout_at(deadline, events.next()).await {
+            Ok(Some(event)) => event,
+            Ok(None) => return failed(502, PREMATURE_END.into()),
+            Err(_) if release_at.is_none() => return Err(Boot::Stalled),
+            Err(_) => break,
+        };
+        release_at.get_or_insert_with(|| tokio::time::Instant::now() + BOOT_HOLD);
+        let opens = is_content(&event) || matches!(event, Event::Error { .. } | Event::Finish(_));
+        match event {
+            Event::Error { status, message }
+                if matches!(status, 429 | 500 | 502 | 503 | 504 | 529) && message != crate::kiro::EMPTY_ANSWER =>
+            {
+                return failed(status, message);
+            }
+            event => held.push(event),
+        }
+        if opens {
+            break;
+        }
+    }
+    Ok(Box::pin(futures::stream::iter(held).chain(events)))
 }
 
 /// Decodes a complete (non-streamed) upstream body into IR events.
@@ -3849,6 +3921,120 @@ mod tests {
         key.state.lock().cooldowns.clear();
         assert_eq!(key.refusal(), None, "the refusal ends with its pause");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Which refusals mean an API key has no money left, and which are only a rate limit.
+    #[test]
+    fn a_key_is_out_of_credit_only_when_its_provider_says_so() {
+        let directory = std::env::temp_dir().join(format!("fusebox-broke-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("signed-in.json"),
+            json!({"type":"claude","access_token":"token","email":"owner@example.com"}).to_string(),
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            auth_dir: directory.to_string_lossy().into(),
+            claude_api_key: vec![crate::config::KeyEntry { api_key: "claude".into(), ..Default::default() }],
+            gemini_api_key: vec![crate::config::KeyEntry { api_key: "gemini".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let find = |provider: Provider, oauth: bool| {
+            pool.all().into_iter().find(|a| a.provider == provider && a.is_oauth() == oauth).unwrap()
+        };
+        let (claude, key, subscription) =
+            (find(Provider::Claude, false), find(Provider::Gemini, false), find(Provider::Claude, true));
+        let none = HeaderMap::new();
+        let mut retry_after = HeaderMap::new();
+        retry_after.insert("retry-after", "20".parse().unwrap());
+        // OpenAI and Google use the same sentence, for an empty balance and for a busy minute.
+        let sentence = "You exceeded your current quota, please check your plan and billing details.";
+        let openai = json!({"error":{"message":sentence,"type":"insufficient_quota","code":"insufficient_quota"}});
+        let google = json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED",
+            "message":format!("{sentence} Please retry in 12.5s."),
+            "details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12s"}]}});
+        let daily = json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":sentence,
+            "details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}});
+        let minute = "Rate limit reached for tokens per min (TPM). Insufficient credits raise it slower.";
+        for (what, status, headers, body, broke) in [
+            ("any 402", 402, &none, String::new(), true),
+            ("a 402 with a wait", 402, &retry_after, "Insufficient credits".into(), true),
+            ("a named credit balance", 400, &none, "Your credit balance is too low".into(), true),
+            ("OpenAI's empty balance", 429, &none, openai.to_string(), true),
+            ("OpenAI's spending cap", 400, &none, "Billing hard limit has been reached".into(), true),
+            (
+                "Moonshot's empty balance",
+                429,
+                &none,
+                r#"{"error":{"type":"exceeded_current_quota_error"}}"#.into(),
+                true,
+            ),
+            ("DeepSeek's empty balance", 403, &none, "Insufficient Balance".into(), true),
+            ("a 429 with a wait", 429, &retry_after, openai.to_string(), false),
+            ("Google's busy minute", 429, &none, google.to_string(), false),
+            ("Google's spent day", 429, &none, daily.to_string(), false),
+            ("the shared sentence alone", 429, &none, sentence.into(), false),
+            ("a limit by the minute", 429, &none, minute.into(), false),
+            ("a wait in words", 429, &none, "insufficient_quota: please try again in 6s".into(), false),
+            ("a bad key", 401, &none, "Invalid API key".into(), false),
+            ("advice to pay", 403, &none, "Model not found. Top up or add credits for more models.".into(), false),
+            ("a provider's fault", 500, &none, "insufficient credits".into(), false),
+        ] {
+            assert_eq!(out_of_credit(&key, status, headers, &body), broke, "{what}: {body}");
+            assert!(!out_of_credit(&subscription, status, headers, &body), "{what}: a subscription has no balance");
+        }
+        // A Claude error quoting the prompt says nothing about the key.
+        assert!(!out_of_credit(&claude, 400, &none, "prompt is too long: your credit balance is too low"));
+        assert!(out_of_credit(&claude, 402, &none, ""));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    fn sent(events: Vec<Event>) -> EventStream {
+        Box::pin(futures::stream::iter(events))
+    }
+
+    /// A Kiro stream that fails before its first content goes to another account; once
+    /// anything could have reached the client it is let through as it is.
+    #[tokio::test]
+    async fn a_decoded_stream_fails_over_only_before_its_first_content() {
+        let start = || Event::Start { id: None, model: None };
+        let error = |status, message: &str| Event::Error { status, message: message.into() };
+        for status in [429, 500, 502, 503, 504, 529] {
+            let boot = bootstrap_events(sent(vec![start(), error(status, "busy")]), None).await;
+            let Err(Boot::Failed { status: failed, message, .. }) = boot else { panic!("{status} should fail over") };
+            assert_eq!((failed, message.as_str()), (status, "busy"));
+        }
+        let Err(Boot::Failed { status, message, .. }) = bootstrap_events(sent(vec![start()]), None).await else {
+            panic!("an end without an answer fails over")
+        };
+        assert_eq!((status, message.as_str()), (502, PREMATURE_END));
+
+        // After content, an error stays in the stream, behind everything held.
+        let events = vec![start(), Event::Text("Hel".into()), error(429, "busy")];
+        let Ok(stream) = bootstrap_events(sent(events), None).await else { panic!("content was seen") };
+        let seen: Vec<Event> = stream.collect().await;
+        assert!(
+            matches!(&seen[..], [Event::Start { .. }, Event::Text(t), Event::Error { status: 429, .. }] if t == "Hel"),
+            "{seen:?}"
+        );
+        // So do a refusal of the request itself, and the empty answer of a refused turn.
+        for refusal in [error(400, "invalid"), error(502, crate::kiro::EMPTY_ANSWER)] {
+            let Ok(stream) = bootstrap_events(sent(vec![refusal]), None).await else { panic!("no failover") };
+            assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_decoded_stream_stalls_and_a_slow_one_is_released() {
+        let limit = Some(std::time::Duration::from_millis(50));
+        let silent: EventStream = Box::pin(futures::stream::pending());
+        assert!(matches!(bootstrap_events(silent, limit).await, Err(Boot::Stalled)));
+        // One that answered at all has not stalled: it is let through after the hold.
+        let slow = sent(vec![Event::Start { id: None, model: None }]).chain(futures::stream::pending());
+        let Ok(mut stream) = bootstrap_events(Box::pin(slow), limit).await else { panic!("it had started") };
+        assert!(matches!(stream.next().await, Some(Event::Start { .. })));
     }
 
     #[test]

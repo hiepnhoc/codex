@@ -1597,6 +1597,46 @@ async fn a_claude_key_out_of_credit_sits_out_and_its_refusal_is_repeated() {
     assert_eq!(calls.lock()[3..], ["b"], "the empty key sits out");
 }
 
+/// Any other provider's key without credit: its 402 is the answer as long as the key sits
+/// out, in the client's own format, and never a rate limit with a time to come back.
+#[tokio::test]
+async fn a_key_out_of_credit_repeats_its_providers_refusal_and_names_no_wait() {
+    let fixture = Fixture::new(Routing::FillFirst, false).await;
+    let empty = "Insufficient credits. Add more using the credits page.";
+    let (provider, calls) = scripted(move |account| {
+        if account == "a" {
+            let error = json!({"error":{"message":empty,"code":402}});
+            return (StatusCode::PAYMENT_REQUIRED, Json(error)).into_response();
+        }
+        Json(json!({"id":"resp_1","object":"response","status":"completed","model":"gpt-6.1-sol",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":account}]}],
+            "usage":{"input_tokens":1,"output_tokens":1}}))
+        .into_response()
+    })
+    .await;
+    codex_keys_at(&fixture, &provider, 1);
+    for task in [Some("task"), Some("task"), None] {
+        let (status, body, retry_after) = ask(&fixture, task, prompt()).await;
+        assert_eq!((status, retry_after), (402, None), "{body}");
+        assert_eq!(body["error"]["message"], empty, "{body}");
+        assert!(body["error"].get("resets_at").is_none(), "{body}");
+    }
+    let (status, headers, body) = ask_claude(&fixture, "gpt-6.1-sol").await;
+    assert_eq!((status, body["error"]["message"].as_str()), (402, Some(empty)), "{body}");
+    assert!(headers.get("retry-after").is_none());
+    assert_eq!(*calls.lock(), ["a"], "a key out of credit is not called again");
+    let key = fixture.app.pool.all().into_iter().next().unwrap();
+    assert_eq!(key.snapshot()["cooldown_kinds"]["*"], "credit");
+
+    // A second key takes over, and the session stays with it.
+    codex_keys_at(&fixture, &provider, 2);
+    for _ in 0..2 {
+        let (status, body, _) = ask(&fixture, Some("task"), prompt()).await;
+        assert_eq!((status, answer(&body)), (200, "b"));
+    }
+    assert_eq!(*calls.lock(), ["a", "b", "b"]);
+}
+
 #[tokio::test]
 async fn kimi_and_meta_sit_out_codex_compaction() {
     let fixture = Fixture::new(Routing::FillFirst, false).await;

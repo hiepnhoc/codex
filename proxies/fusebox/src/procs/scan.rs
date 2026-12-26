@@ -32,13 +32,14 @@ pub struct Proc {
 
 impl Proc {
     /// A compact command description: the program's basename and its arguments, trimmed.
+    /// Secrets given on the command line are masked.
     pub fn short(&self, max: usize) -> String {
         let mut s = self.name.clone();
         if self.args.len() > 1 {
             s.push(' ');
-            s.push_str(&self.args[1..].join(" "));
+            s.push_str(&masked(&self.args[1..]));
         } else if s.is_empty() {
-            s = self.args.join(" ");
+            s = masked(&self.args);
         }
         let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
         let chars: Vec<char> = s.chars().collect();
@@ -50,6 +51,67 @@ impl Proc {
             s
         }
     }
+}
+
+/// What a secret on a command line is shown as.
+const MASK: &str = "***";
+
+/// Arguments as one line, without the value of any flag, variable or header that names a
+/// secret: `--api-key X`, `--token=X`, `OPENAI_API_KEY=X`, `Authorization: Bearer X`. An
+/// argument can be a whole command itself (`sh -c "..."`), so its words are read too.
+fn masked(args: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    // What comes next is the value of a secret: a whole argument, or a word inside one.
+    let mut next = false;
+    let is_value = |s: &str| !s.starts_with("--") && !["bearer", "basic"].iter().any(|k| s.eq_ignore_ascii_case(k));
+    for arg in args {
+        if next && is_value(arg) {
+            out.push(MASK.into());
+            next = false;
+            continue;
+        }
+        for word in arg.split_whitespace() {
+            let bare = word.trim_matches(['\'', '"']);
+            if next && is_value(bare) {
+                out.push(MASK.into());
+                next = false;
+                continue;
+            }
+            // `--authorization Bearer X`: the value is still to come.
+            next = next && !bare.starts_with("--");
+            match bare.match_indices(['=', ':']).map(|(at, _)| at + 1).find(|at| names_a_secret(&bare[..*at])) {
+                Some(at) if at < bare.len() => out.push(format!("{}{MASK}", &bare[..at])),
+                named => {
+                    next |= named.is_some() || (bare.starts_with('-') && names_a_secret(bare));
+                    out.push(word.into());
+                }
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// `--api-key`, `--github-token`, `DB_PASSWORD=`, `x-api-key:`; not `--max-tokens` or
+/// `--tokenizer`.
+fn names_a_secret(name: &str) -> bool {
+    let name = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    [
+        "apikey",
+        "apikeys",
+        "accesskey",
+        "privatekey",
+        "secretkey",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "authorization",
+    ]
+    .iter()
+    .any(|word| name.ends_with(word))
 }
 
 /// One scan of the process table, with the tree linked.
@@ -633,6 +695,46 @@ mod tests {
         assert_eq!(own, Subtree { cpu: 96.0, rss: 1110, pids: vec![10, 11, 12] }, "a nested agent is its own tree");
         assert_eq!(t.ancestors(12).iter().map(|q| q.pid).collect::<Vec<_>>(), vec![11, 10, 1]);
         assert_eq!(t.children(10), &[11, 13]);
+    }
+
+    #[test]
+    fn a_short_command_never_shows_a_secret() {
+        let short = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            Proc { name: args[0].clone(), args, ..Default::default() }.short(200)
+        };
+        assert_eq!(short(&["claude", "--api-key", "sk-1", "-p", "hi"]), "claude --api-key *** -p hi");
+        assert_eq!(short(&["codex", "--token=sk-1", "exec"]), "codex --token=*** exec");
+        assert_eq!(
+            short(&["mcp", "--github-token", "a b", "--auth-token", "-x"]),
+            "mcp --github-token *** --auth-token ***"
+        );
+        assert_eq!(
+            short(&["env", "OPENAI_API_KEY=sk-1", "PATH=/bin", "aider"]),
+            "env OPENAI_API_KEY=*** PATH=/bin aider"
+        );
+        assert_eq!(
+            short(&["curl", "-H", "Authorization: Bearer sk-1", "-H", "x-api-key: sk-2", "https://host/v1"]),
+            "curl -H Authorization: Bearer *** -H x-api-key: *** https://host/v1"
+        );
+        assert_eq!(short(&["mcp", "--authorization", "Bearer", "sk-1", "run"]), "mcp --authorization Bearer *** run");
+        assert_eq!(
+            short(&["sh", "-c", "DB_PASSWORD='sk-1' claude --api-key \"sk-2\" -p hi"]),
+            "sh -c DB_PASSWORD=*** claude --api-key *** -p hi"
+        );
+        assert_eq!(
+            short(&["git", "clone", "https://x-access-token:ghp-1@host/a"]),
+            "git clone https://x-access-token:***"
+        );
+        assert_eq!(short(&["curl", "https://host/v1?api_key=sk-1"]), "curl https://host/v1?api_key=***");
+        // Names that only look alike, and a flag without a value.
+        for same in [
+            &["claude", "--max-tokens", "4096", "--tokenizer=cl100k", "--model", "opus"][..],
+            &["mcp", "--api-key", "--verbose", "serve"],
+            &["fusebox", "--config", "C:/a/config.yaml"],
+        ] {
+            assert_eq!(short(same), same.join(" "));
+        }
     }
 
     #[test]

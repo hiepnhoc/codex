@@ -75,14 +75,14 @@ test('the list header and loading state render', () => {
 function loadAcct(M) {
   const context = { S: { modelEdit: M }, ICON: {} };
   vm.createContext(context);
-  const code = [piece('const esc = (v) =>'), piece('const acctModelUniverse = (M) =>'), piece('function acctModelChipsHTML(M) {'),
-    piece('const acctModelEntries = (M) =>')].join('\n');
+  const code = [piece('const esc = (v) =>'), piece('const acctModelUniverse = (M) =>'), piece('const acctModelAliases = (M, name) =>'),
+    piece('function acctModelChipsHTML(M) {'), piece('const acctModelEntries = (M) =>'), piece('function pickAccountModel(name) {')].join('\n');
   vm.runInContext(code, context);
   return (s) => vm.runInContext(s, context);
 }
 
 test('the account picker shows configured models the server dropped, marked, and keeps aliases on save', () => {
-  const M = { id: 'x', status: 'done', list: ['mercury-2', 'mercury-3'], picked: ['test', 'mercury-2'], aliases: { 'mercury-2': 'fast' }, host: 'h', filter: '' };
+  const M = { id: 'x', status: 'done', list: ['mercury-2', 'mercury-3'], current: [{ name: 'test' }, { name: 'mercury-2', alias: 'fast' }], picked: ['test', 'mercury-2'], host: 'h', filter: '' };
   const run = loadAcct(M);
   const html = run('acctModelChipsHTML(S.modelEdit)');
   assert.match(html, /data-id="test" aria-pressed="true"[^>]*>test<span class="tag">not listed<\/span>/);
@@ -91,4 +91,31 @@ test('the account picker shows configured models the server dropped, marked, and
   assert.deepEqual(JSON.parse(JSON.stringify(run('acctModelEntries(S.modelEdit)'))), [{ name: 'test' }, { name: 'mercury-2', alias: 'fast' }]);
   run('S.modelEdit.filter = "fast"');
   assert.equal((run('acctModelChipsHTML(S.modelEdit)').match(/data-act="acct-pick-model"/g) || []).length, 1, 'the filter also matches aliases');
+});
+
+test('a model listed under several names keeps them all when another model is added', async () => {
+  const current = [{ name: 'k3', alias: 'fast' }, { name: 'glm' }, { name: 'k3', alias: 'smart' }, { name: 'k3' }];
+  const context = {
+    S: { route: 'accounts', sub: 'x', modelEdit: null },
+    accountById: () => ({ id: 'x', base_url: 'https://api.example/v1', model_map: current }),
+    api: async () => ({ models: ['glm', 'k3', 'k4'] }),
+    storedIn: () => 'config.yaml', patch: () => {}, detailBodyHTML: () => '', URL,
+  };
+  vm.createContext(context);
+  const fetchModels = app.slice(app.indexOf('async function fetchAccountModels(id) {'), app.indexOf('function pickAccountModel(name) {'));
+  vm.runInContext([piece('const esc = (v) =>'), piece('const acctModelUniverse = (M) =>'), piece('const acctModelAliases = (M, name) =>'),
+    piece('function acctModelChipsHTML(M) {'), piece('const acctModelEntries = (M) =>'), piece('function pickAccountModel(name) {'), fetchModels].join('\n'), context);
+  const run = (s) => vm.runInContext(s, context);
+  const entries = () => JSON.parse(JSON.stringify(run('acctModelEntries(S.modelEdit)')));
+  await run('fetchAccountModels("x")');
+  assert.deepEqual(entries(), current, 'nothing picked, nothing changed');
+  const html = run('acctModelChipsHTML(S.modelEdit)');
+  assert.equal((html.match(/data-id="k3"/g) || []).length, 1, 'one chip per model');
+  assert.match(html, /data-id="k3" aria-pressed="true"[^>]*><span class="pfx">fast, smart=<\/span>k3/);
+  run('pickAccountModel("k4")');
+  assert.deepEqual(entries(), [...current, { name: 'k4' }]);
+  run('pickAccountModel("k3")');
+  assert.deepEqual(entries(), [{ name: 'glm' }, { name: 'k4' }], 'unpicking the model drops every name it had');
+  run('pickAccountModel("k3")');
+  assert.deepEqual(entries(), [...current, { name: 'k4' }], 'and picking it again brings them back');
 });

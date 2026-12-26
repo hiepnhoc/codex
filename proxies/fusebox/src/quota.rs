@@ -887,11 +887,24 @@ async fn poll_account(app: &Arc<App>, acct: Arc<Account>) -> bool {
         if !acct.is_oauth() || acct.state.lock().disabled {
             return changed;
         }
+        let http = app.http.control(acct.proxy_url.as_deref());
+        // The sign-in may have ended before its profile could be found.
+        if crate::kiro::profile_lookup_due(&acct)
+            && crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_ok()
+        {
+            match crate::kiro::find_missing_profile(&http, &acct).await {
+                Ok(true) => {
+                    tracing::info!(account = %acct.label, "found the Kiro profile its sign-in had missed");
+                    changed = true;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(account = %acct.label, "kiro profile lookup failed: {e:#}"),
+            }
+        }
         if acct.discovered.read().is_empty()
             && crate::oauth::ensure_fresh(app, &acct, chrono::Duration::minutes(5), false).await.is_ok()
             && let Some((token, profile, region, machine)) = crate::kiro::account_creds(&acct)
         {
-            let http = app.http.control(acct.proxy_url.as_deref());
             match crate::kiro::fetch_models(&http, &token, profile.as_deref(), &region, &machine).await {
                 Ok(models) if !models.is_empty() => {
                     *acct.discovered.write() = models;

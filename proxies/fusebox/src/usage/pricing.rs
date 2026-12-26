@@ -541,13 +541,7 @@ impl Catalogue {
             "unsupported_rate_or_overflow"
         }
         .into();
-        if snapshot.cost_nanos.is_some()
-            && ["estimated_input_tokens", "estimated_output_tokens"]
-                .iter()
-                .any(|k| o.numeric_metadata.get(*k).is_some_and(|n| *n > 0))
-        {
-            snapshot.basis = "estimated_tokens".into();
-        }
+        label_estimated_tokens(o, &mut snapshot);
         add_server_tool_fees(o, &mut snapshot);
         if self.local_override {
             snapshot.basis = format!("local_override:{}", snapshot.basis);
@@ -628,6 +622,7 @@ impl Catalogue {
             "unsupported_rate_or_overflow"
         }
         .into();
+        label_estimated_tokens(o, &mut snapshot);
         add_server_tool_fees(o, &mut snapshot);
         if self.local_override {
             snapshot.basis = format!("local_override:{}", snapshot.basis);
@@ -638,6 +633,17 @@ impl Catalogue {
     #[cfg(test)]
     pub(crate) fn provider_fixture() -> Self {
         serde_json::from_str(include_str!("rates.json")).unwrap()
+    }
+}
+
+/// Tokens Fusebox counted itself, because the provider reported none, are priced like
+/// reported ones; the basis says what the price rests on.
+fn label_estimated_tokens(o: &Observation, snapshot: &mut Snapshot) {
+    let estimated = ["estimated_input_tokens", "estimated_output_tokens"]
+        .iter()
+        .any(|k| o.numeric_metadata.get(*k).is_some_and(|n| *n > 0));
+    if estimated && snapshot.cost_nanos.is_some() {
+        snapshot.basis = "estimated_tokens".into();
     }
 }
 
@@ -798,14 +804,25 @@ mod tier_tests {
     use crate::usage::types::Tokens;
     #[test]
     fn locally_estimated_tokens_are_priced_but_labelled() {
-        let c = Catalogue::load(None).unwrap();
-        let mut o = event("openai", "gpt-6.1-sol");
-        o.completeness = "partial".into();
-        o.numeric_metadata.insert("estimated_input_tokens".into(), 1000);
-        o.numeric_metadata.insert("estimated_output_tokens".into(), 100);
-        let p = c.price(&o);
-        assert!(p.cost_nanos.is_some_and(|n| n > 0));
-        assert_eq!(p.basis, "estimated_tokens");
+        // Both calculations: the bundled catalogue uses T3's, an organization's the provider's.
+        for c in [Catalogue::load(None).unwrap(), Catalogue::provider_fixture()] {
+            let mut o = event("openai", "gpt-6.1-sol");
+            let reported = c.price(&o);
+            assert_ne!(reported.basis, "estimated_tokens");
+            o.completeness = "partial".into();
+            o.numeric_metadata.insert("estimated_input_tokens".into(), 1000);
+            o.numeric_metadata.insert("estimated_output_tokens".into(), 100);
+            let p = c.price(&o);
+            assert!(p.cost_nanos.is_some_and(|n| n > 0));
+            assert_eq!(p.cost_nanos, reported.cost_nanos);
+            assert_eq!(p.basis, "estimated_tokens", "{:?}", c.calculation);
+            assert!(p.partial);
+            // Without a price there is nothing to label.
+            o.tokens.output = None;
+            let unpriced = c.price(&o);
+            assert_eq!(unpriced.cost_nanos, None);
+            assert_ne!(unpriced.basis, "estimated_tokens");
+        }
     }
     fn event(provider: &str, model: &str) -> Observation {
         let mut o = Observation::new("proxy", "pricing-test".into(), provider, date_ms("2026-10-07").unwrap());

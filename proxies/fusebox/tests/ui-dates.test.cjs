@@ -12,6 +12,11 @@ function piece(start, end) {
   assert.ok(at >= 0 && to > at);
   return app.slice(at, to);
 }
+// A Node process of its own, for an environment of its own. The script goes in by stdin:
+// it holds usage.js, which is longer than a Windows command line may be.
+function runNode(script, env) {
+  execFileSync(process.execPath, ['-'], { input: script, env: { ...process.env, ...env }, encoding: 'utf8' });
+}
 const code = usage + '\n' + piece('const clock =', '// Within a day') + '\n'
   + piece('const dayLabel =', '// One row per client') + '\n'
   + piece('const minuteLabels =', 'function barHTML(');
@@ -40,7 +45,7 @@ test('shared local date formats retain native output across locales, DST and inv
     }
   `;
   for (const locale of ['en_US.UTF-8', 'en_GB.UTF-8', 'nl_NL.UTF-8', 'zh_CN.UTF-8']) {
-    execFileSync(process.execPath, ['-e', script], { env: { ...process.env, LANG: locale, LC_ALL: locale, TZ: 'UTC' }, encoding: 'utf8' });
+    runNode(script, { LANG: locale, LC_ALL: locale, TZ: 'UTC' });
   }
 });
 
@@ -75,5 +80,5 @@ test('timezone boundary checks invalidate local formatter and minute-label cache
       assert.equal(run('clock(' + minute * 60000 + ')'), new Date(minute * 60000).toLocaleTimeString('en-GB', { hour12: false }));
     }
   `;
-  execFileSync(process.execPath, ['-e', script], { env: { ...process.env, TZ: 'UTC' }, encoding: 'utf8' });
+  runNode(script, { TZ: 'UTC' });
 });

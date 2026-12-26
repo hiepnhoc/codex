@@ -82,7 +82,10 @@ test('Codex confirmation names the reset that expires first', () => {
   run(`var a=${JSON.stringify(codex)}; S.resets.demo={dialog:{action:'redeem',grant:'soon',inventory:a.banked_resets.inventory}}`);
   const html = run('bankedResetsHTML(a)');
   assert.match(html, /Uses the reset that expires first/);
-  assert.match(html, /Expires 29 Oct 2026|Expires Oct 29, 2026/);
+  // As the page writes it in this machine's time zone and language.
+  const expires = (at) => `Expires ${run(`resetDate('${at}')`)}`;
+  assert.ok(html.includes(expires('2026-10-29T19:03:30Z')), html);
+  assert.ok(!html.includes(expires('2026-11-06T23:31:00Z')), 'the later one is not the one it names');
   assert.doesNotMatch(html, /Codex chooses the reset/);
   assert.doesNotMatch(html, /<select/);
   run('S.resets.demo.dialog.grant=""');

@@ -225,6 +225,31 @@ case ":$PATH:" in
 esac
 
 # --------------------------------------------------------------- codex ----
+# toml_top_level <key> <file>: the value, as written, of a top-level key, one before the
+# first [table].
+toml_top_level() {
+  [[ -f "$2" ]] || return 0
+  sed -n -e '/^[[:space:]]*\[.*\][[:space:]]*$/q' -e '/^[[:space:]]*\[.*\][[:space:]]*#/q' \
+    -e "s/^[[:space:]]*[\"']\{0,1\}$1[\"']\{0,1\}[[:space:]]*=[[:space:]]*//p" "$2"
+}
+
+uses_fusebox() { [[ "$(toml_top_level model_provider "$1")" == [\"\']fusebox[\"\']* ]]; }
+
+# Codex's config.toml with the fusebox provider added. Top-level keys must come before any
+# [table]: new ones first, then the existing file, then the provider table at the end. A
+# provider chosen already stays, and then the model is that provider's business.
+with_fusebox_provider() {
+  local provider
+  provider="$(toml_top_level model_provider "$1")"
+  [[ -n "$provider" ]] || printf 'model_provider = "fusebox"\n'
+  if [[ -z "$provider" ]] || uses_fusebox "$1"; then
+    [[ -n "$(toml_top_level model "$1")" ]] || printf 'model = "gpt-6-astra"\n'
+  fi
+  # A last line without its newline would swallow the table that follows.
+  if [[ -s "$1" ]]; then cat "$1"; printf '\n'; fi
+  printf '\n[model_providers.fusebox]\nname = "Fusebox"\nbase_url = "http://127.0.0.1:%s/v1"\nwire_api = "responses"\n' "$PORT"
+}
+
 CODEX_DONE="or rerun this script with --codex"
 if [[ $WITH_CODEX -eq 1 ]]; then
   CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
@@ -234,18 +259,16 @@ if [[ $WITH_CODEX -eq 1 ]]; then
   else
     KEPT=""
     if [[ -f "$CODEX_CFG" ]]; then cp "$CODEX_CFG" "$CODEX_CFG.bak"; KEPT="; previous file kept as config.toml.bak"; fi
-    {
-      # Top-level keys must come before any [table]: new ones first, then the
-      # existing file, then the provider table at the end.
-      grep -q '^model_provider *=' "$CODEX_CFG" 2>/dev/null || printf 'model_provider = "fusebox"\n'
-      grep -q '^model *=' "$CODEX_CFG" 2>/dev/null || printf 'model = "gpt-6-astra"\n'
-      [[ -f "$CODEX_CFG" ]] && cat "$CODEX_CFG"
-      printf '\n[model_providers.fusebox]\nname = "Fusebox"\nbase_url = "http://127.0.0.1:%s/v1"\nwire_api = "responses"\n' "$PORT"
-    } > "$CODEX_CFG.new"
+    with_fusebox_provider "$CODEX_CFG" > "$CODEX_CFG.new"
     mv "$CODEX_CFG.new" "$CODEX_CFG"
-    say "Codex now uses Fusebox ($CODEX_CFG$KEPT)"
+    say "Codex now has Fusebox as a provider ($CODEX_CFG$KEPT)"
   fi
-  CODEX_DONE="already done"
+  if uses_fusebox "$CODEX_CFG"; then
+    CODEX_DONE="already done"
+  else
+    CODEX_DONE="the provider is there; set model_provider to use it"
+    warn "Codex does not use Fusebox yet: set model_provider = \"fusebox\" at the top of $CODEX_CFG"
+  fi
 fi
 
 cat <<NEXT

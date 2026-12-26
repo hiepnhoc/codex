@@ -644,6 +644,7 @@ mod tests {
         assert_eq!(m.procs[0].name, "crashpad");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_tick_lists_agents_others_and_marks_the_system_and_this_server() {
         // The live table on this machine: whatever runs, the collector must not panic,
@@ -667,8 +668,16 @@ mod tests {
                 assert!(o.system, "{}", o.exe);
             }
         }
-        assert!(fmt_bytes(3 * (1 << 30) / 2).starts_with("1.5G"));
+    }
+
+    #[test]
+    fn sizes_and_durations_read_short() {
+        assert_eq!(fmt_bytes(3 * (1 << 30) / 2), "1.5G");
+        assert_eq!(fmt_bytes(5 << 20), "5M");
+        assert_eq!(fmt_bytes(2048), "2K");
         assert_eq!(fmt_dur(Duration::seconds(3700)), "1h01m");
+        assert_eq!(fmt_dur(Duration::seconds(65)), "1m05s");
+        assert_eq!(fmt_dur(Duration::seconds(-3)), "0s");
     }
 
     #[test]

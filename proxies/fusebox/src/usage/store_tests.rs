@@ -1402,6 +1402,42 @@ async fn startup_reprice_prices_old_unpriced_rows_once_and_keeps_priced_rows() {
 }
 
 #[tokio::test]
+async fn synced_prices_reach_earlier_unpriced_calls_once_and_later_ones_at_once() {
+    let p = path("price-sync");
+    let store = Store::open(&p, 8, 3650, None).unwrap();
+    let mut glm = event("proxy", "glm");
+    glm.provider = "openai-compat".into();
+    glm.actual_model = Some("glm-5.3".into());
+    let mut later = glm.clone();
+    later.source_event_id = "later".into();
+    let priced = event("proxy", "priced");
+    store.call(move |c| insert_batch(c, &[glm, priced])).await.unwrap();
+    assert_eq!(store.reference_summary(all()).await.unwrap()["proxy"]["unpriced"], 1);
+    let mut catalogue = Catalogue::load(None).unwrap();
+    let cost = json!({ "input": 1.4, "output": 4.4, "cache_read": 0.26 });
+    catalogue.rates.push(super::super::sync::rate_from("openai-compat", "glm-5.3", &cost).unwrap());
+    catalogue.version += "+models.dev-test";
+    assert_eq!(store.replace_catalogue(catalogue.clone()).await.unwrap(), 1);
+    assert_eq!(store.replace_catalogue(catalogue).await.unwrap(), 0, "a second sync finds nothing left to price");
+    store.call(move |c| insert_batch(c, &[later])).await.unwrap();
+    let costs = store
+        .call(|c| {
+            let costs = c
+                .prepare(
+                    "SELECT cost_nanos FROM usage_observations WHERE source_event_id IN ('glm','later') ORDER BY id",
+                )?
+                .query_map([], |r| r.get::<_, Option<i64>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(costs)
+        })
+        .await
+        .unwrap();
+    assert_eq!(costs, [Some(1_000 * 1_400 + 100 * 260 + 100 * 4_400); 2]);
+    assert_eq!(store.reference_summary(all()).await.unwrap()["proxy"]["unpriced"], 0);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn startup_repairs_unpriced_claude_regions_and_preserves_priced_snapshots() {
     let p = path("region-reprice");
     let store = Store::start(&p, 8, (3650, 0), Catalogue::provider_fixture(), None).unwrap();

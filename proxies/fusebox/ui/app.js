@@ -2773,19 +2773,23 @@ function acctModelPickerHTML(M) {
 // Every model worth a chip: what the server lists, plus configured ones it no longer lists.
 const acctModelUniverse = (M) => [...M.list, ...M.picked.filter((n) => !M.list.includes(n))];
 
+// The names clients use for a configured model, which can be listed under several.
+const acctModelAliases = (M, name) => M.current.filter((m) => m.name === name && m.alias).map((m) => m.alias).join(', ');
+
 function acctModelChipsHTML(M) {
   const q = (M.filter || '').trim().toLowerCase();
-  const shown = acctModelUniverse(M).filter((n) => !q || n.toLowerCase().includes(q) || (M.aliases[n] || '').toLowerCase().includes(q));
+  const shown = acctModelUniverse(M).filter((n) => !q || n.toLowerCase().includes(q) || acctModelAliases(M, n).toLowerCase().includes(q));
   if (!shown.length) return '<span class="msg">No model matches.</span>';
   return shown.map((n) => {
-    const alias = M.aliases[n];
+    const alias = acctModelAliases(M, n);
     const missing = !M.list.includes(n);
     return `<button class="idchip" type="button" data-act="acct-pick-model" data-id="${esc(n)}" aria-pressed="${M.picked.includes(n)}" title="${missing ? 'Configured, but the server does not list it' : ''}">${alias ? `<span class="pfx">${esc(alias)}=</span>` : ''}${esc(n)}${missing ? '<span class="tag">not listed</span>' : ''}</button>`;
   }).join('');
 }
 
-// The entries to save: picked models in order, each with the alias it had.
-const acctModelEntries = (M) => M.picked.map((name) => (M.aliases[name] ? { name, alias: M.aliases[name] } : { name }));
+// The entries to save: the configured ones that are still picked, as they were, then the
+// newly picked models.
+const acctModelEntries = (M) => [...M.current.filter((m) => M.picked.includes(m.name)), ...M.picked.filter((n) => !M.current.some((m) => m.name === n)).map((name) => ({ name }))];
 
 async function fetchAccountModels(id) {
   const a = accountById(id);
@@ -2797,8 +2801,8 @@ async function fetchAccountModels(id) {
     const r = await api(`/accounts/${encodeURIComponent(id)}/models/fetch`, { method: 'POST' });
     let host = storedIn(a);
     try { host = new URL(a.base_url || '').host || host; } catch {}
-    const aliases = Object.fromEntries(current.filter((m) => m.alias).map((m) => [m.name, m.alias]));
-    S.modelEdit = { id, status: 'done', list: r.models, picked: current.map((m) => m.name), aliases, host, filter: '' };
+    const picked = [...new Set(current.map((m) => m.name))];
+    S.modelEdit = { id, status: 'done', list: r.models, current, picked, host, filter: '' };
   } catch (e) {
     S.modelEdit = { id, status: 'error', message: e.message };
   }

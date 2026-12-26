@@ -1309,7 +1309,12 @@ mod tests {
         let sessions = Sessions::memory();
         let pick = || sessions.pick_with_reason(&pool, &cfg, "gpt-6.1-sol", Some("task"), &[], None).unwrap();
         let first = pick();
-        first.account.out_of_credit(Utc::now() + Duration::hours(1), "out of credit: Insufficient credits");
+        first.account.out_of_credit(
+            Utc::now() + Duration::hours(1),
+            "out of credit: Insufficient credits",
+            402,
+            "Insufficient credits",
+        );
         let moved = pick();
         assert_eq!(moved.reason, "out_of_credit");
         assert_eq!(moved.previous_account.as_deref(), Some(first.account.id.as_str()));

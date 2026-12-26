@@ -36,12 +36,14 @@ say() { printf '\n== %s\n' "$*"; }
 meta() { sed -n "s/^$1=//p" "$META"; }
 version_of() { [[ -x "$1" ]] && "$1" --version 2>/dev/null | head -1 || echo "(none)"; }
 
-# HTTP status and model count of GET /v1/models, e.g. "200 59". The key never leaves this function.
+# HTTP status and model count of GET /v1/models, e.g. "200 59". The key never leaves this function:
+# curl reads it from stdin, since every user of the machine can see a program's arguments.
 models() {
   local key body status
   key="$(hcodex provider-credential "$PROVIDER" 2>/dev/null || true)"
   body="$(mktemp)"
-  status="$(curl -s -m 8 -o "$body" -w '%{http_code}' ${key:+-H "Authorization: Bearer $key"} "$URL/v1/models" || true)"
+  status="$({ [[ -z "$key" ]] || printf 'header = "Authorization: Bearer %s"\n' "$key"; } \
+    | curl -s -m 8 -K - -o "$body" -w '%{http_code}' "$URL/v1/models" || true)"
   echo "${status:-000} $(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1])).get('data', [])))" "$body" 2>/dev/null || echo 0)"
   rm -f "$body"
 }
@@ -125,12 +127,18 @@ sync() {
     echo "proxies/fusebox has uncommitted changes; commit or stash them first"; exit 1
   fi
   say "apply upstream $ref..$new to proxies/fusebox"
-  local rc=0
+  local rc=0 conflicts
   git diff --binary "$base" "$target" | git apply --3way --directory=proxies/fusebox || rc=$?
-  sed -i '' -e "s/^ref=.*/ref=$new/" -e "s/^commit=.*/commit=$target/" "$META"
+  conflicts="$(git diff --name-only --diff-filter=U -- proxies/fusebox)"
+  if [[ $rc -ne 0 && -z "$conflicts" ]]; then
+    echo "the changes did not apply and nothing was changed; proxies/fusebox is still based on $ref"; exit 1
+  fi
+  # Applied, with or without conflicts to resolve: the commit that follows is based on $new.
+  sed -e "s/^ref=.*/ref=$new/" -e "s/^commit=.*/commit=$target/" "$META" > "$META.new"
+  mv "$META.new" "$META"
   git add "$META"
   if [[ $rc -ne 0 ]]; then
-    echo "conflicts with our own changes, marked in these files:"; git diff --name-only --diff-filter=U
+    echo "conflicts with our own changes, marked in these files:"; echo "$conflicts"
     echo "resolve them, then: scripts/fusebox.sh build && (cd proxies/fusebox && cargo test) && git commit"
     exit 2
   fi

@@ -1253,6 +1253,8 @@ mod tests {
                             .find(|(token, ..)| {
                                 form.contains(&format!("refresh_token={token}&"))
                                     || form.ends_with(&format!("refresh_token={token}"))
+                                    // AWS takes JSON.
+                                    || form.contains(&format!("\"refreshToken\":\"{token}\""))
                             })
                             .map(|(_, status, body)| (*status, body.clone()))
                             .unwrap_or((400, json!({"error":"invalid_grant"})));
@@ -1287,6 +1289,87 @@ mod tests {
         let cfg =
             Config { auth_dir: directory.0.to_string_lossy().into(), proxy_url: "direct".into(), ..Default::default() };
         App::new(cfg, directory.0.join("config.yaml"))
+    }
+
+    /// A Kiro sign-in, whose OIDC client is AWS's and whose access token has expired.
+    fn kiro_signed_in(directory: &Directory, endpoint: &TokenEndpoint, refresh: &str) -> Arc<App> {
+        std::fs::write(
+            directory.0.join("account.json"),
+            json!({"type":"kiro", "access_token":"FAKE_ACCESS", "refresh_token":refresh,
+                "expired": (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(), "auth_method":"idc",
+                "client_id":"FAKE_CLIENT_ID", "client_secret":"FAKE_CLIENT_SECRET", "token_endpoint":endpoint.url})
+            .to_string(),
+        )
+        .unwrap();
+        let cfg =
+            Config { auth_dir: directory.0.to_string_lossy().into(), proxy_url: "direct".into(), ..Default::default() };
+        App::new(cfg, directory.0.join("config.yaml"))
+    }
+
+    fn tokens(account: &Account) -> (String, String) {
+        let Credential::OAuth(o) = account.cred.read().clone() else { unreachable!() };
+        (o.access_token, o.refresh_token)
+    }
+
+    /// AWS words its answers its own way; what they mean for the account is the same.
+    #[tokio::test]
+    async fn a_kiro_refresh_is_held_retried_or_rotated_like_any_other() {
+        let margin = chrono::Duration::minutes(5);
+        let secret = |code: &str| json!({"error":code, "error_description":"FAKE_SECRET_MARKER"});
+        let endpoint = TokenEndpoint::new(vec![
+            ("FAKE_REFUSED", 400, secret("invalid_grant")),
+            ("FAKE_CLIENT", 401, secret("invalid_client")),
+            ("FAKE_UNAVAILABLE", 503, json!({"message":"FAKE_SECRET_MARKER"})),
+            ("FAKE_ROTATED", 200, json!({"accessToken":"FAKE_RENEWED", "refreshToken":"FAKE_NEXT", "expiresIn":3600})),
+            ("FAKE_KEPT", 200, json!({"accessToken":"FAKE_RENEWED", "expiresIn":3600})),
+        ])
+        .await;
+        // How many of two tries ask AWS, and whether the token is then held.
+        for (refresh, asked, held) in
+            [("FAKE_REFUSED", 1, true), ("FAKE_CLIENT", 1, false), ("FAKE_UNAVAILABLE", 2, false)]
+        {
+            let directory = Directory::new();
+            let app = kiro_signed_in(&directory, &endpoint, refresh);
+            let account = app.pool.all().pop().unwrap();
+            assert_eq!(account.provider, Provider::Kiro);
+            let before = endpoint.calls();
+            for _ in 0..2 {
+                let error = ensure_fresh(&app, &account, margin, false).await.unwrap_err();
+                let state = format!("{:?}", *account.state.lock());
+                for text in [format!("{error:#}"), format!("{error:?}"), account.snapshot().to_string(), state] {
+                    for private in ["FAKE_SECRET_MARKER", "FAKE_CLIENT_SECRET", refresh] {
+                        assert!(!text.contains(private), "{refresh}: {text}");
+                    }
+                }
+            }
+            assert_eq!(endpoint.calls() - before, asked, "{refresh}");
+            assert_eq!(account.held_out(), held, "{refresh}");
+            let st = account.state.lock();
+            assert_eq!(st.refresh_hold.is_some(), held, "{refresh}");
+            assert_eq!(st.refresh_backoff.is_some(), refresh == "FAKE_CLIENT", "{refresh}");
+            let shown = st.last_error(Utc::now()).unwrap();
+            assert_eq!(shown.contains("sign in again"), held, "{refresh}: {shown}");
+        }
+        // A new refresh token replaces the old one, which stays when AWS sends none.
+        for (refresh, next) in [("FAKE_ROTATED", "FAKE_NEXT"), ("FAKE_KEPT", "FAKE_KEPT")] {
+            let directory = Directory::new();
+            let app = kiro_signed_in(&directory, &endpoint, refresh);
+            let account = app.pool.all().pop().unwrap();
+            ensure_fresh(&app, &account, margin, false).await.unwrap();
+            assert_eq!(tokens(&account), ("FAKE_RENEWED".into(), next.into()));
+            let saved: Value =
+                serde_json::from_slice(&std::fs::read(directory.0.join("account.json")).unwrap()).unwrap();
+            assert_eq!((&saved["access_token"], &saved["refresh_token"]), (&json!("FAKE_RENEWED"), &json!(next)));
+        }
+        // Another program rotated the token on disk before the refusal: its token is used.
+        let directory = Directory::new();
+        let app = kiro_signed_in(&directory, &endpoint, "FAKE_REFUSED");
+        let account = app.pool.all().pop().unwrap();
+        let file = directory.0.join("account.json");
+        crate::accounts::set_file_field(&file, "refresh_token", Some(json!("FAKE_ROTATED"))).unwrap();
+        ensure_fresh(&app, &account, margin, false).await.unwrap();
+        assert_eq!(tokens(&account), ("FAKE_RENEWED".into(), "FAKE_NEXT".into()));
+        assert!(!account.held_out());
     }
 
     #[tokio::test]
@@ -1432,7 +1515,14 @@ mod tests {
             "refresh_token_invalidated",
             "token_revoked",
         ] {
-            for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity, Provider::Kimi, Provider::Xai] {
+            for provider in [
+                Provider::Claude,
+                Provider::Codex,
+                Provider::Antigravity,
+                Provider::Kimi,
+                Provider::Xai,
+                Provider::Kiro,
+            ] {
                 assert!(final_refresh_answer(provider, &failure(400, Some(code))), "{provider:?} {code}");
             }
             // A JWT mint (clock skew) and a self-minted key are never held.

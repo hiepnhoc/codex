@@ -63,25 +63,42 @@ function Stop-Fusebox {
   }
 }
 
-function Install-Service {
-  New-Item -ItemType Directory -Force -Path $FuseboxHome | Out-Null
-  # A small launcher runs fusebox.exe without a console window and writes its
-  # output to ~/.fusebox/fusebox.log. The task runs this launcher at logon.
+# A small launcher runs fusebox.exe without a console window and writes its
+# output to ~/.fusebox/fusebox.log. The task runs this launcher at logon.
+function Get-LauncherText([string]$Folder) {
+  $quoted = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Folder)
   @"
+param([int]`$RestartAfter = 60)
 `$ErrorActionPreference = 'Stop'
 `$exe    = Join-Path `$PSScriptRoot 'fusebox.exe'
-`$fbHome = '$FuseboxHome'
+`$fbHome = '$quoted'
 `$cfg    = Join-Path `$fbHome 'config.yaml'
 `$log    = Join-Path `$fbHome 'fusebox.log'
 `$err    = Join-Path `$fbHome 'fusebox.err.log'
 New-Item -ItemType Directory -Force -Path `$fbHome | Out-Null
-foreach (`$f in @(`$log, `$err)) {
-  if ((Test-Path `$f) -and (Get-Item `$f).Length -gt 10MB) { Move-Item -Force `$f "`$f.1" }
-}
 `$env:FUSEBOX_CONFIG = `$cfg
-Start-Process -FilePath `$exe -ArgumentList @('--config', ('"' + `$cfg + '"')) -WorkingDirectory `$fbHome ``
-  -WindowStyle Hidden -RedirectStandardOutput `$log -RedirectStandardError `$err -Wait
-"@ | ForEach-Object { [IO.File]::WriteAllText($Launcher, $_, (New-Object Text.UTF8Encoding $false)) }
+# The task's own restarts are for a task that could not start; a Fusebox that ends with an
+# error is started again here, three times in a row at most.
+for (`$run = 1; ; `$run++) {
+  # Each run writes its logs anew, so those of the run before are kept as .1
+  foreach (`$f in @(`$log, `$err)) {
+    if ((Test-Path `$f) -and (Get-Item `$f).Length -gt 0) { Move-Item -Force `$f "`$f.1" }
+  }
+  `$since = Get-Date
+  `$p = Start-Process -FilePath `$exe -ArgumentList @('--config', ('"' + `$cfg + '"')) -WorkingDirectory `$fbHome ``
+    -WindowStyle Hidden -RedirectStandardOutput `$log -RedirectStandardError `$err -Wait -PassThru
+  if (((Get-Date) - `$since).TotalMinutes -ge 10) { `$run = 1 }
+  if (`$p.ExitCode -eq 0 -or `$run -gt 3) { exit `$p.ExitCode }
+  Start-Sleep -Seconds `$RestartAfter
+}
+"@
+}
+
+function Install-Service {
+  New-Item -ItemType Directory -Force -Path $FuseboxHome | Out-Null
+  # With a BOM: Windows PowerShell 5.1 reads a script without one in the old code page, and
+  # the folder can have any name.
+  [IO.File]::WriteAllText($Launcher, (Get-LauncherText $FuseboxHome), (New-Object Text.UTF8Encoding $true))
 
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Launcher`"" `
@@ -204,30 +221,53 @@ if (-not $NoPath) {
 }
 
 # --------------------------------------------------------------- codex ----
+# The value, as written, of a top-level key of a TOML file: one before its first [table].
+function Get-TomlTopLevel([string]$Text, [string]$Key) {
+  $top = ($Text -split '(?m)^[ \t]*\[[^\r\n]*\][ \t]*(?:#[^\r\n]*)?\r?$', 2)[0]
+  if ($top -match ('(?m)^[ \t]*["'']?' + $Key + '["'']?[ \t]*=[ \t]*([^\r\n]*)')) { $Matches[1].Trim() }
+}
+
+function Test-UsesFusebox([string]$Text) {
+  (Get-TomlTopLevel $Text 'model_provider') -match '^["'']fusebox["'']'
+}
+
+# Codex's config.toml with the fusebox provider added. Top-level keys must come before any
+# [table]: new ones first, then the existing file, then the provider table at the end. A
+# provider chosen already stays, and then the model is that provider's business.
+function Add-FuseboxProvider([string]$Text) {
+  $head = ''
+  if (-not (Get-TomlTopLevel $Text 'model_provider')) { $head = "model_provider = `"fusebox`"`n" }
+  if ((Test-UsesFusebox ($head + $Text)) -and -not (Get-TomlTopLevel $Text 'model')) { $head += "model = `"gpt-6-astra`"`n" }
+  if ($Text) { $head += $Text.TrimEnd() + "`n" }
+  $head + "`n[model_providers.fusebox]`nname = `"Fusebox`"`nbase_url = `"http://127.0.0.1:$Port/v1`"`nwire_api = `"responses`"`n"
+}
+
 $codexDone = 'or rerun this script with -Codex'
 if ($Codex) {
   $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
   $codexCfg = Join-Path $codexHome 'config.toml'
   New-Item -ItemType Directory -Force -Path $codexHome | Out-Null
-  $existing = if (Test-Path $codexCfg) { Get-Content $codexCfg -Raw } else { '' }
-  if ($existing -match '(?m)^\[model_providers\.fusebox\]') {
+  # Read and written as UTF-8 without a BOM, which is what TOML is: on Windows PowerShell
+  # 5.1 Get-Content reads the old code page and Set-Content -Encoding UTF8 adds a BOM.
+  $toml = if (Test-Path $codexCfg) { [IO.File]::ReadAllText($codexCfg) } else { '' }
+  if ($toml -match '(?m)^\[model_providers\.fusebox\]') {
     Say "Codex already has [model_providers.fusebox] in $codexCfg; left as is"
   } else {
-    if ($existing) { Copy-Item -Force $codexCfg "$codexCfg.bak" }
-    # Top-level keys must come before any [table]: new ones first, then the
-    # existing file, then the provider table at the end.
-    $head = ''
-    if ($existing -notmatch '(?m)^model_provider\s*=') { $head += "model_provider = `"fusebox`"`n" }
-    if ($existing -notmatch '(?m)^model\s*=') { $head += "model = `"gpt-6-astra`"`n" }
-    $tail = "`n[model_providers.fusebox]`nname = `"Fusebox`"`nbase_url = `"http://127.0.0.1:$Port/v1`"`nwire_api = `"responses`"`n"
-    # WriteAllText with an explicit encoding: Set-Content -Encoding UTF8 adds a BOM
-    # on Windows PowerShell 5.1, which TOML parsers reject.
-    $body = if ($existing) { $head + $existing.TrimEnd() + "`n" + $tail } else { $head + $tail }
-    [IO.File]::WriteAllText($codexCfg, $body, (New-Object Text.UTF8Encoding $false))
-    $kept = if ($existing) { '; previous file kept as config.toml.bak' } else { '' }
-    Say "Codex now uses Fusebox ($codexCfg$kept)"
+    $kept = ''
+    if ($toml) {
+      Copy-Item -Force $codexCfg "$codexCfg.bak"
+      $kept = '; previous file kept as config.toml.bak'
+    }
+    $toml = Add-FuseboxProvider $toml
+    [IO.File]::WriteAllText($codexCfg, $toml, (New-Object Text.UTF8Encoding $false))
+    Say "Codex now has Fusebox as a provider ($codexCfg$kept)"
   }
-  $codexDone = 'already done'
+  if (Test-UsesFusebox $toml) {
+    $codexDone = 'already done'
+  } else {
+    $codexDone = 'the provider is there; set model_provider to use it'
+    Warn "Codex does not use Fusebox yet: set model_provider = `"fusebox`" at the top of $codexCfg"
+  }
 }
 
 Write-Host @"

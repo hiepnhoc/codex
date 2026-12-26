@@ -1371,6 +1371,32 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_base_url_may_end_in_v1() {
+        for (base, host) in [
+            ("https://gateway.example.invalid", "https://gateway.example.invalid"),
+            ("https://gateway.example.invalid/", "https://gateway.example.invalid"),
+            ("https://gateway.example.invalid/v1", "https://gateway.example.invalid"),
+            ("https://gateway.example.invalid/v1/", "https://gateway.example.invalid"),
+            ("https://gateway.example.invalid/claude/v1", "https://gateway.example.invalid/claude"),
+            ("\"\"", CLAUDE_API),
+        ] {
+            let cfg = Config::parse(&format!(
+                "auth-dir: /nonexistent\nclaude-api-key:\n  - api-key: synthetic-claude\n    base-url: {base}\n"
+            ))
+            .unwrap();
+            let pool = crate::accounts::Pool::default();
+            pool.reload(&cfg);
+            let acct = pool.all().remove(0);
+            let headers = HeaderMap::new();
+            let mut target = test_target(&acct, &cfg, &headers);
+            let body = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":16});
+            assert_eq!(prepare(&target, body.clone()).url, format!("{host}/v1/messages"), "{base}");
+            target.count_tokens = true;
+            assert_eq!(prepare(&target, body).url, format!("{host}/v1/messages/count_tokens"), "{base}");
+        }
+    }
+
+    #[test]
     fn claude_header_policy_applies_to_native_cloaked_and_api_key_requests() {
         let dangerous = [
             "authorization",

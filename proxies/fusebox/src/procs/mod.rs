@@ -89,8 +89,52 @@ impl Action {
     }
 }
 
+/// The non-agent groups looked through for one that is to be signalled: more than any page
+/// shows.
+const ALL_OTHERS: usize = 1000;
+
+/// Signals the processes a page asked for, of the tree or group its `key` names. The table
+/// the page was drawn from may be old: a pid that ended since can already be somebody
+/// else's, so only what a scan of this moment still lists under that key gets the signal.
+pub async fn signal_tree(key: &str, action: Action, pids: &[i32]) -> Result<usize> {
+    let view = snapshot(ALL_OTHERS).await;
+    signal(action, &targets(&view, key, pids)?)
+}
+
+/// The asked-for pids that the view lists under the key, or why there are none.
+fn targets(view: &Value, key: &str, pids: &[i32]) -> Result<Vec<i32>> {
+    if view["available"] != true {
+        bail!("{}", view["error"].as_str().unwrap_or("the process table could not be read"));
+    }
+    let listed = listed(view, key);
+    let targets: Vec<i32> = pids.iter().copied().filter(|p| listed.contains(p)).collect();
+    if targets.is_empty() {
+        bail!("none of these processes belongs to {key} any more");
+    }
+    Ok(targets)
+}
+
+/// The pids behind a page's key: an agent's tree (`claude:10`), one process of it
+/// (`claude:10/12`) or a group of other programs (`other:Arc.app`), which has none to offer
+/// when it is part of the system or this server.
+fn listed(view: &Value, key: &str) -> Vec<i32> {
+    let row = |list: &str, field: &str, id: &str| view[list].as_array()?.iter().find(|r| r[field] == id).cloned();
+    let pids = |row: Option<Value>| -> Vec<i32> {
+        row.and_then(|r| serde_json::from_value(r["pids"].clone()).ok()).unwrap_or_default()
+    };
+    if let Some(name) = key.strip_prefix("other:") {
+        return pids(row("others", "name", name).filter(|r| r["system"] != true));
+    }
+    match key.split_once('/') {
+        Some((tree, pid)) => {
+            pids(row("agents", "key", tree)).into_iter().filter(|p| pid.parse::<i32>() == Ok(*p)).collect()
+        }
+        None => pids(row("agents", "key", key)),
+    }
+}
+
 /// The order a signal visits a tree given root-first: children first when stopping or
-/// ending it, so a parent cannot respawn them in between; parents first when resuming.
+/// ending it, so none is left behind without a parent; parents first when resuming.
 pub fn order(action: Action, pids: &[i32]) -> Vec<i32> {
     let mut out: Vec<i32> = pids.iter().copied().filter(|&p| p > 1).collect();
     if action != Action::Resume {
@@ -148,6 +192,55 @@ mod tests {
         assert_eq!(order(Action::Term, &[10, 20]), vec![20, 10]);
         assert_eq!(order(Action::Pause, &[10, 20]), vec![20, 10]);
         assert_eq!(order(Action::Resume, &[10, 20]), vec![10, 20]);
+    }
+
+    fn view() -> Value {
+        json!({
+            "available": true,
+            "agents": [
+                { "key": "claude:10", "pids": [10, 11, 12] },
+                { "key": "codex:20", "pids": [20, 21] },
+            ],
+            "others": [
+                { "name": "Arc.app", "system": false, "pids": [30, 31] },
+                { "name": "trustd", "system": true, "pids": [40] },
+            ],
+        })
+    }
+
+    #[test]
+    fn only_processes_the_key_still_stands_for_are_signalled() {
+        let ask = |key: &str, pids: &[i32]| targets(&view(), key, pids).ok();
+        assert_eq!(ask("claude:10", &[10, 11, 12]), Some(vec![10, 11, 12]));
+        assert_eq!(ask("claude:10", &[10, 11]), Some(vec![10, 11]), "a child that started since was not asked for");
+        assert_eq!(ask("claude:10", &[10, 99, 12]), Some(vec![10, 12]), "99 ended, or is another program by now");
+        assert_eq!(ask("claude:10", &[20, 30]), None, "another agent's process and another program's");
+        assert_eq!(ask("claude:10/12", &[12]), Some(vec![12]), "one process of the tree");
+        assert_eq!(ask("claude:10/12", &[10, 11, 12]), Some(vec![12]));
+        assert_eq!(ask("claude:10/21", &[21]), None, "that one is under the other agent");
+        assert_eq!(ask("claude:9", &[10]), None, "a tree that is gone");
+        assert_eq!(ask("other:Arc.app", &[30, 31]), Some(vec![30, 31]));
+        assert_eq!(ask("other:trustd", &[40]), None, "the system's own are never a target");
+        assert_eq!(ask("", &[10]), None);
+        let e = targets(&view(), "claude:10", &[99]).unwrap_err().to_string();
+        assert_eq!(e, "none of these processes belongs to claude:10 any more");
+    }
+
+    #[test]
+    fn nothing_is_signalled_without_a_table_to_check_against() {
+        let e = targets(&json!({ "available": false, "error": "no table here" }), "claude:10", &[10]).unwrap_err();
+        assert_eq!(e.to_string(), "no table here");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_pid_the_table_does_not_list_for_the_key_is_left_alone() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        let pid = child.id() as i32;
+        assert!(signal_tree(&format!("claude:{pid}"), Action::Kill, &[pid]).await.is_err());
+        assert!(child.try_wait().unwrap().is_none(), "it still runs");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

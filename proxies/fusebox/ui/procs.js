@@ -17,7 +17,7 @@ const Procs = {
   open: new Set(), // agent keys whose child processes show
   confirm: null, // { key, action, pids, label }
   busy: null, // key of the tree a signal is on its way to
-  msg: null, // the last action's outcome
+  msg: null, // the last action's outcome: { err, of: { key, label }, say: (who) => text }
   others: 12,
 };
 
@@ -55,6 +55,12 @@ function procsSorted(agents, sort = Procs.sort, filter = Procs.filter) {
   const list = agents.filter((a) => !q || [a.kind, a.name, a.cwd, a.status, a.tool, String(a.pid), ...(a.procs || []).map((p) => p.cmd)].some((v) => String(v || '').toLowerCase().includes(q)));
   const by = { cpu: (a, b) => b.tree_cpu - a.tree_cpu || b.tree_rss - a.tree_rss, ram: (a, b) => b.tree_rss - a.tree_rss || b.tree_cpu - a.tree_cpu, start: (a, b) => new Date(b.started) - new Date(a.started) };
   return list.sort(by[sort] || by.cpu);
+}
+
+// What to call what a confirmation or a message is about. An agent's name is often a
+// project's, so privacy goes by the program and its pid, which are in the key.
+function procsWho({ key, label }) {
+  return S.private && !key.startsWith('other:') && !key.includes('/') ? key.replace(':', ' ') : label;
 }
 
 function procsStatusClass(a) {
@@ -111,7 +117,12 @@ function procsSystemHTML() {
 function procsMsgHTML() {
   const m = Procs.msg;
   if (!m) return '';
-  return `<div class="notice ${m.err ? 'err' : ''}" role="status"><span class="grow ${m.err ? 'err' : ''}">${esc(m.text)}</span><button class="btn sm ghost" type="button" data-act="procs-dismiss">Dismiss</button></div>`;
+  return `<div class="notice ${m.err ? 'err' : ''}" role="status"><span class="grow ${m.err ? 'err' : ''}">${esc(m.say(procsWho(m.of)))}</span><button class="btn sm ghost" type="button" data-act="procs-dismiss">Dismiss</button></div>`;
+}
+
+function procsConfirmText(c) {
+  const [, verb, what] = PROC_ACTIONS[c.action];
+  return `${verb} ${procsWho(c)} · ${plural(c.pids.length, 'process', 'processes')} · ${what}`;
 }
 
 // One tree's buttons: pause or resume, end, kill. While a confirmation is open for it,
@@ -119,8 +130,7 @@ function procsMsgHTML() {
 function procsActionsHTML(key, pids, paused, label, system = false, self = false) {
   const c = Procs.confirm;
   if (c && c.key === key) {
-    const [, verb, what] = PROC_ACTIONS[c.action];
-    return `<span class="confirm procs-confirm"><span class="small">${esc(verb)} ${esc(label)} · ${plural(c.pids.length, 'process', 'processes')} · ${esc(what)}</span><button class="btn sm ghost" type="button" data-act="procs-cancel">Keep</button><button class="btn sm ${c.action === 'kill' || c.action === 'term' ? 'danger' : ''}" type="button" data-act="procs-do" aria-label="Confirm: ${esc(verb)} ${esc(label)}">${esc(PROC_ACTIONS[c.action][0])}</button></span>`;
+    return `<span class="confirm procs-confirm"><span class="small" id="procs-confirm-text">${esc(procsConfirmText(c))}</span><button class="btn sm ghost" type="button" data-act="procs-cancel">Keep</button><button class="btn sm ${c.action === 'kill' || c.action === 'term' ? 'danger' : ''}" type="button" data-act="procs-do" aria-label="Confirm: ${esc(PROC_ACTIONS[c.action][1])} ${esc(procsWho(c))}">${esc(PROC_ACTIONS[c.action][0])}</button></span>`;
   }
   if (self) return '<span class="meta procs-sys-note" title="Fusebox itself, serving this page">this server</span>';
   if (system) return '<span class="meta procs-sys-note" title="Part of macOS">system</span>';
@@ -141,9 +151,10 @@ function procsAgentsHTML() {
 
 function procsAgentRowHTML(a) {
   const open = Procs.open.has(a.key);
-  const name = S.private && a.cwd ? '••••••' : a.name && a.name !== '/' ? a.name : a.kind;
+  // Only an app's own name says nothing about whose work it is.
+  const name = S.private && !a.bundle ? '••••••' : a.name && a.name !== '/' ? a.name : a.kind;
   const cwd = S.private || a.cwd === '/' ? '' : a.cwd || '';
-  const tool = a.tool ? `${a.tool}${a.tool_since ? ` ${procsUp(a.tool_since)}` : ''}` : '';
+  const tool = a.tool && !S.private ? `${a.tool}${a.tool_since ? ` ${procsUp(a.tool_since)}` : ''}` : '';
   const alerts = (a.alerts || []).map((t) => `⚠ ${t}`).join(' · ');
   const status = `<span class="status ${procsStatusClass(a)}"><span class="dot s7 ${a.alerts?.length ? 'err' : a.paused ? 'idle' : a.status === 'busy' || a.status === 'running' ? 'ok' : a.status === 'waiting' ? 'warn' : 'idle'}"></span><span class="cell2"><span>${esc(a.paused ? 'paused' : a.status)}${a.subagents?.length ? '' : ''}</span>${tool || alerts ? `<span class="sub">${esc(alerts || tool)}</span>` : ''}</span></span>`;
   const subs = a.subagents?.length || 0;
@@ -157,10 +168,10 @@ function procsAgentRowHTML(a) {
     <span class="r n ${a.tree_cpu >= 150 ? 'warn' : ''}">${procsPct(a.tree_cpu)}</span>
     <span class="r n ${a.tree_rss >= 2 * (1 << 30) ? 'warn' : ''}">${procsBytes(a.tree_rss)}</span>
     <span class="r n">${procsUp(a.started)}</span>
-    <span class="r procs-cell-actions">${fold}${procsActionsHTML(a.key, a.pids || [], !!a.paused, a.name || a.kind)}</span></div>`;
+    <span class="r procs-cell-actions">${fold}${procsActionsHTML(a.key, a.pids || [], !!a.paused, procsWho({ key: a.key, label: a.name || a.kind }))}</span></div>`;
   if (open) {
     for (const s of a.subagents || []) {
-      out += `<div class="tr procs-child procs-sub"><span></span><span class="cell2" style="grid-column:2 / span 2"><span>◆ ${esc(s.type || 'subagent')} <span class="meta mono">${esc(String(s.id || '').slice(0, 8))}</span></span>${s.tool ? `<span class="sub">${esc(s.tool)}</span>` : ''}</span><span></span><span></span><span></span><span class="r n">${procsUp(s.since)}</span><span></span></div>`;
+      out += `<div class="tr procs-child procs-sub"><span></span><span class="cell2" style="grid-column:2 / span 2"><span>◆ ${esc((!S.private && s.type) || 'subagent')} <span class="meta mono">${esc(String(s.id || '').slice(0, 8))}</span></span>${s.tool && !S.private ? `<span class="sub">${esc(s.tool)}</span>` : ''}</span><span></span><span></span><span></span><span class="r n">${procsUp(s.since)}</span><span></span></div>`;
     }
     for (const p of a.procs || []) {
       const cmd = S.private ? p.name : p.cmd || p.name;
@@ -210,6 +221,7 @@ function procsLoad() {
     Procs.data = d;
     Procs.error = null;
     Procs.at = Date.now();
+    procsFollowConfirm();
   }).catch((e) => {
     Procs.error = e.message || 'Could not read the process table.';
   }).finally(() => {
@@ -222,8 +234,13 @@ function procsLoad() {
 
 function procsPaint() {
   if (S.route !== 'procs' || typeof patch !== 'function') return;
-  // Not while a confirmation is open, so the buttons stay under the pointer.
-  if (Procs.confirm) return;
+  // Not while a confirmation is open, so the buttons stay under the pointer; only what it
+  // says keeps up.
+  if (Procs.confirm) {
+    const text = document.getElementById('procs-confirm-text');
+    if (text) text.textContent = procsConfirmText(Procs.confirm);
+    return;
+  }
   const count = document.getElementById('procs-count');
   if (count) count.textContent = procsCountText();
   patch('procs-sys', procsSystemHTML);
@@ -240,11 +257,29 @@ function procsAsk(el) {
   procsRepaintRows();
 }
 
+// The processes a key stands for in the table as it is now: an agent's tree (claude:10),
+// one process of it (claude:10/12) or a group of other programs (other:Arc.app).
 function procsPidsOf(key) {
   const d = Procs.data;
-  if (!d) return [];
+  if (!d?.available) return [];
   if (key.startsWith('other:')) return d.others.find((o) => `other:${o.name}` === key)?.pids || [];
-  return d.agents.find((a) => a.key === key)?.pids || [];
+  const [tree, pid] = key.split('/');
+  const pids = d.agents.find((a) => a.key === tree)?.pids || [];
+  return pid ? pids.filter((p) => String(p) === pid) : pids;
+}
+
+// A tree starts and ends processes while its confirmation is open. The question follows
+// it, so the signal reaches what the page names, and goes away when the tree does.
+function procsFollowConfirm() {
+  const c = Procs.confirm;
+  if (!c) return;
+  const pids = procsPidsOf(c.key);
+  if (pids.length) {
+    c.pids = pids;
+    return;
+  }
+  Procs.confirm = null;
+  Procs.msg = { of: c, say: (who) => `${who} is no longer running.` };
 }
 
 async function procsDo() {
@@ -254,11 +289,12 @@ async function procsDo() {
   Procs.busy = c.key;
   procsRepaintRows();
   try {
-    const r = await api('/procs/signal', { method: 'POST', body: JSON.stringify({ action: c.action, pids: c.pids }) });
-    Procs.msg = { text: `${PROC_ACTIONS[c.action][1]} sent to ${c.label}: ${plural(r.sent ?? c.pids.length, 'process', 'processes')}.` };
-    toast(`${PROC_ACTIONS[c.action][0]}: ${c.label}`);
+    // The server checks the pids against the key in a table of its own.
+    const r = await api('/procs/signal', { method: 'POST', body: JSON.stringify({ key: c.key, action: c.action, pids: c.pids }) });
+    Procs.msg = { of: c, say: (who) => `${PROC_ACTIONS[c.action][1]} sent to ${who}: ${plural(r.sent ?? c.pids.length, 'process', 'processes')}.` };
+    toast(`${PROC_ACTIONS[c.action][0]}: ${procsWho(c)}`);
   } catch (e) {
-    Procs.msg = { err: true, text: `${PROC_ACTIONS[c.action][1]} ${c.label} failed: ${e.message}` };
+    Procs.msg = { err: true, of: c, say: (who) => `${PROC_ACTIONS[c.action][1]} ${who} failed: ${e.message}` };
   }
   Procs.busy = null;
   // Give the signal a moment to land, then read the table again.
@@ -273,6 +309,9 @@ function procsRepaintRows() {
 }
 
 if (typeof document !== 'undefined') {
+  // Nothing follows the table on another page, so a question left open there would be
+  // about processes long gone.
+  addEventListener('hashchange', () => { Procs.confirm = null; });
   document.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act^="procs-"]');
     if (!el) return;

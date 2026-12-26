@@ -167,10 +167,12 @@ impl Provider {
 
     /// Models this provider serves when routing automatically. Names only an
     /// aggregator knows (`gemini-3.8-flash-high`, `gpt-5-6-sol`) stay with it.
+    /// Kiro has no names of its own: every one in `KIRO_MODELS` is the vendor's
+    /// (`claude-haiku-4-5`), so its list takes nothing away from the vendor.
     pub fn serves(self, model: &str) -> bool {
         let aggregator_only = || {
             let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(model));
-            (known(ANTIGRAVITY_MODELS) || known(DEVIN_MODELS) || known(KIRO_MODELS)) && !known(self.builtin_models())
+            (known(ANTIGRAVITY_MODELS) || known(DEVIN_MODELS)) && !known(self.builtin_models())
         };
         self.family(model) && (self.is_aggregator() || !aggregator_only())
     }
@@ -676,9 +678,15 @@ impl AccountState {
         true
     }
 
+    /// Whether the account-wide pause (`refuse`) or the credit pause (`out_of_credit`) is
+    /// the one this refusal came with.
+    fn pauses_for(&self, refusal: &Refusal) -> bool {
+        self.cooldowns.get("*") == Some(&refusal.until) || self.credit_until == Some(refusal.until)
+    }
+
     /// The refusal pausing the whole account now: still running, and still the account-wide pause.
     fn live_refusal(&self, now: DateTime<Utc>) -> Option<&Refusal> {
-        self.refusal.as_ref().filter(|r| r.until > now && self.cooldowns.get("*") == Some(&r.until))
+        self.refusal.as_ref().filter(|r| r.until > now && self.pauses_for(r))
     }
 
     fn pause_error(&mut self, message: &str, quota: bool, model: &str, until: DateTime<Utc>) {
@@ -1057,16 +1065,21 @@ impl Account {
         self.cool_quota(model, until, reason, epoch);
     }
 
-    /// Whether the key is sitting out for lack of credit right now.
+    /// Whether the key is sitting out for lack of credit right now, by either pause.
     pub fn credit_paused(&self) -> bool {
-        self.state.lock().credit_until.is_some_and(|t| t > Utc::now())
+        let st = self.state.lock();
+        let now = Utc::now();
+        st.credit_until.is_some_and(|t| t > now) || st.live_refusal(now).is_some()
     }
 
     /// Pauses every model of a pay-as-you-go key its provider says has no credit left.
     /// Sessions move off it like a spent subscription; the error ends with the pause.
-    pub fn out_of_credit(&self, until: DateTime<Utc>, reason: &str) {
+    /// Requests meanwhile get the provider's answer (`refusal`): the key's return is no
+    /// wait a client may be told.
+    pub fn out_of_credit(&self, until: DateTime<Utc>, reason: &str, status: u16, message: &str) {
         let mut st = self.state.lock();
         st.credit_until = Some(until);
+        st.refusal = Some(Refusal { until, status, message: message.to_string(), reason: reason.to_string() });
         st.pause_error(reason, false, "*", until);
     }
 
@@ -1124,13 +1137,15 @@ impl Account {
     /// Whether only rate limits, spent quota or a quota check keep `model` off this account,
     /// so its return is a wait a client may be told. A sign-in or permission pause (`cool`)
     /// is not one, nor is a refusal or a stalled upstream (`stall`). All share `cooldowns` with rate limits:
-    /// a rate limit is the deadline `rate_limit` recorded in `limit_pauses`.
+    /// a rate limit is the deadline `rate_limit` recorded in `limit_pauses`. A key out of
+    /// credit (`out_of_credit`) has a deadline of its own, which is no limit either.
     pub fn paused_by_limit(&self, model: &str) -> bool {
         let st = self.state.lock();
         let now = Utc::now();
-        ["*", model]
-            .into_iter()
-            .all(|key| st.cooldowns.get(key).is_none_or(|t| *t <= now || st.limit_pauses.get(key) == Some(t)))
+        st.credit_until.is_none_or(|t| t <= now)
+            && ["*", model]
+                .into_iter()
+                .all(|key| st.cooldowns.get(key).is_none_or(|t| *t <= now || st.limit_pauses.get(key) == Some(t)))
     }
 
     /// Whether a stalled upstream (`stall`) keeps `model` off this account, with nothing
@@ -2458,8 +2473,7 @@ impl Pool {
                     hold.error_id = st.last_error_id(now).map(String::from);
                     st.refresh_hold = Some(hold);
                 }
-                if let Some(r) = c.refusal.as_ref().filter(|r| r.until > now && st.cooldowns.get("*") == Some(&r.until))
-                {
+                if let Some(r) = c.refusal.as_ref().filter(|r| r.until > now && st.pauses_for(r)) {
                     if st.last_error.is_none() {
                         st.pause_error(&r.reason, false, "*", r.until);
                     }
@@ -3095,16 +3109,27 @@ mod tests {
         pool.reload(&cfg);
         let acct = pool.all()[0].clone();
         let until = Utc::now() + chrono::Duration::hours(1);
-        acct.out_of_credit(until, "out of credit: Insufficient credits");
+        acct.out_of_credit(until, "out of credit: Insufficient credits", 402, "Insufficient credits");
         assert_eq!(acct.snapshot()["cooldown_kinds"]["*"], "credit");
         assert_eq!(acct.snapshot()["last_error"], "out of credit: Insufficient credits");
         assert_eq!(acct.state.lock().last_error(until), None, "the error ends with the pause");
+        // Requests get the provider's refusal again; the pause is no wait to advertise.
+        assert!(acct.credit_paused());
+        assert!(!acct.paused_by_limit("claude-sonnet-4-6"));
+        assert_eq!(acct.refusal(), Some((402, "Insufficient credits".into())));
         let saved: Cooldowns = serde_json::from_slice(&serde_json::to_vec(&pool.cooldowns()).unwrap()).unwrap();
         assert_eq!(saved.0[&acct.id].credit, Some(until));
         // A fresh process restores it; a shorter saved pause never cuts a longer one short.
-        acct.state.lock().credit_until = None;
+        {
+            let mut st = acct.state.lock();
+            st.credit_until = None;
+            st.refusal = None;
+            st.clear_error();
+        }
         pool.restore_cooldowns(&saved);
         assert_eq!(acct.state.lock().credit_until, Some(until));
+        assert_eq!(acct.refusal(), Some((402, "Insufficient credits".into())), "the refusal comes back with it");
+        assert_eq!(acct.snapshot()["last_error"], "out of credit: Insufficient credits");
         let mut shorter = saved.clone();
         shorter.0.get_mut(&acct.id).unwrap().credit = Some(until - chrono::Duration::minutes(30));
         pool.restore_cooldowns(&shorter);
@@ -3112,9 +3137,10 @@ mod tests {
         // Older state files without the field still load.
         let old: Cooldowns = serde_json::from_str(&format!(r#"{{"{}":{{"rate":{{}}}}}}"#, acct.id)).unwrap();
         assert_eq!(old.0[&acct.id].credit, None);
-        let mut st = acct.state.lock();
-        st.credit_until = None;
-        assert!(st.pauses(Utc::now()).is_empty());
+        acct.record_ok();
+        assert_eq!(acct.refusal(), None, "an answer ends the refusal with the pause");
+        assert!(!acct.credit_paused() && acct.paused_by_limit("claude-sonnet-4-6"));
+        assert!(acct.state.lock().pauses(Utc::now()).is_empty());
     }
 
     #[test]
@@ -3173,6 +3199,46 @@ mod tests {
         assert!(!Provider::Antigravity.first_party("claude-sonnet-4-6"));
         assert!(Provider::Antigravity.first_party("gemini-3.8-flash-high"));
         assert!(Provider::Kimi.serves("kimi-k3") && !Provider::Devin.first_party("kimi-k3"));
+    }
+
+    /// Kiro serves vendors' models under the vendors' own names, so listing one there
+    /// must not take it from the vendor's accounts.
+    #[test]
+    fn kiros_list_takes_no_model_from_its_vendor() {
+        assert!(Provider::Claude.serves("claude-haiku-4-5"));
+        for model in KIRO_MODELS {
+            let vendor = if model.starts_with("claude-") { Provider::Claude } else { Provider::Codex };
+            assert!(vendor.serves(model), "{model} belongs to {}", vendor.as_str());
+            assert!(Provider::Kiro.serves(model), "{model}");
+            assert!(!Provider::Kiro.first_party(model), "{model}: Kiro only takes over from the vendor");
+        }
+    }
+
+    /// A Kiro account's own list replaces the built-in one: organisations switch models off.
+    #[test]
+    fn a_kiro_account_serves_only_the_models_its_profile_lists() {
+        let dir = std::env::temp_dir().join(format!("fusebox-kiro-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let oauth = OAuth { access_token: "at".into(), refresh_token: "rt".into(), ..Default::default() };
+        write_oauth_file(&dir.join("kiro-user.json"), Provider::Kiro, &oauth, &[]).unwrap();
+        let cfg = Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all()[0].clone();
+        assert_eq!(acct.provider, Provider::Kiro);
+        // Nothing read yet: the built-in list.
+        assert_eq!(acct.public_models(), KIRO_MODELS);
+        assert_eq!(acct.resolve("claude-haiku-4-5").as_deref(), Some("claude-haiku-4.5"));
+        *acct.discovered.write() = vec!["claude-sonnet-5-5".into(), "minimax-m3".into()];
+        assert_eq!(acct.public_models(), ["claude-sonnet-5-5", "minimax-m3"]);
+        assert!(acct.lists("minimax-m3") && !acct.lists("claude-haiku-4-5"));
+        assert_eq!(acct.resolve("minimax-m3").as_deref(), Some("minimax-m3"));
+        for forced in [false, true] {
+            assert_eq!(acct.resolve_with("claude-haiku-4-5", forced), None, "switched off for this profile");
+        }
+        acct.discovered.write().clear();
+        assert_eq!(acct.public_models(), KIRO_MODELS, "an empty list replaces nothing");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

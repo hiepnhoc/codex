@@ -31,8 +31,8 @@ const SNAPSHOT = {
   ],
 };
 
-function load() {
-  const context = { S: { private: false, route: 'procs', locked: null }, ICON: { search: '' }, console };
+function load(more = {}) {
+  const context = { S: { private: false, route: 'procs', locked: null }, ICON: { search: '' }, console, ...more };
   vm.createContext(context);
   const helpers = [piece('const esc = (v) =>'), piece('function fmt(n) {'), piece('const plural = (n, word')].join('\n');
   vm.runInContext(`${helpers}\n${procs}`, context);
@@ -101,6 +101,16 @@ test('privacy hides names, directories and paths', () => {
   assert.doesNotMatch(html, /github\/Fusebox/);
   assert.doesNotMatch(html, /Applications\/Arc/);
   assert.match(html, /••••••/);
+  // Nowhere in the rows, their buttons, a confirmation or its outcome.
+  run('Procs.open.add("claude:10"); Procs.data.agents[0].alerts = []');
+  run('procsAsk({ dataset: { id: "claude:10", action: "kill", label: "fusebox" } })');
+  run('Procs.msg = { of: Procs.confirm, say: (who) => `Kill sent to ${who}.` }');
+  const open = run('procsHTML()').replace(/<div id="procs-others">[\s\S]*/, '');
+  assert.doesNotMatch(open, /fusebox|augur/i, 'a name is often a project\'s');
+  assert.doesNotMatch(open, /cargo|Bash|Grep|Explore/, 'nor what it runs');
+  assert.match(open, /Kill \(SIGKILL\) claude 10 · 3 processes/, 'the program and its pid still tell trees apart');
+  assert.match(open, /Kill sent to claude 10\./);
+  assert.match(open, /data-id="hcodex:20" data-action="kill" data-label="hcodex 20"/);
 });
 
 test('a signal needs a confirmation that names the tree and how many processes', () => {
@@ -116,6 +126,61 @@ test('a signal needs a confirmation that names the tree and how many processes',
   assert.deepEqual(run('Procs.confirm.pids'), [100, 101]);
   run('procsAsk({ dataset: { id: "claude:10/12", action: "term", label: "rustc", pids: "12" } })');
   assert.deepEqual(run('Procs.confirm.pids'), [12]);
+});
+
+// A confirmation open while the table is read again, through the page's own loader.
+test('an open confirmation follows its tree and goes away with it', async () => {
+  const sent = [];
+  const answers = [];
+  const elements = { 'procs-confirm-text': { textContent: '' } };
+  const run = load({
+    api: async (url, options) => {
+      if (options) { sent.push(JSON.parse(options.body)); return { ok: true, sent: 1 }; }
+      return answers.shift();
+    },
+    toast: () => {},
+    patch: () => {},
+    setTimeout: () => 0,
+    document: { getElementById: (id) => elements[id] || null, addEventListener: () => {} },
+    addEventListener: () => {},
+  });
+  const table = (edit) => { const d = structuredClone(SNAPSHOT); edit(d); return d; };
+  const reload = async (edit) => { answers.push(table(edit)); run('procsLoad()'); await new Promise(setImmediate); };
+  await reload(() => {});
+  run('procsAsk({ dataset: { id: "claude:10", action: "term", label: "fusebox" } })');
+  // The build ended one compiler and started two more.
+  await reload((d) => { d.agents[0].pids = [10, 11, 13, 14]; });
+  assert.deepEqual(run('Procs.confirm.pids'), [10, 11, 13, 14]);
+  assert.match(elements['procs-confirm-text'].textContent, /fusebox · 4 processes/, 'what it says keeps up');
+  run('procsDo()');
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, [{ key: 'claude:10', action: 'term', pids: [10, 11, 13, 14] }]);
+
+  // One process of the tree, gone by the next read.
+  run('procsAsk({ dataset: { id: "claude:10/14", action: "kill", label: "rustc", pids: "14" } })');
+  await reload((d) => { d.agents[0].pids = [10, 11, 13]; });
+  assert.equal(run('Procs.confirm'), null);
+  assert.match(run('procsMsgHTML()'), /rustc is no longer running\./);
+  // The whole tree, and a group of other programs.
+  for (const [key, label] of [['claude:10', 'fusebox'], ['other:Arc.app', 'Arc.app']]) {
+    await reload(() => {});
+    run(`procsAsk({ dataset: { id: "${key}", action: "kill", label: "${label}" } })`);
+    await reload((d) => { d.agents.shift(); d.others.shift(); });
+    assert.equal(run('Procs.confirm'), null, key);
+  }
+  assert.equal(sent.length, 1, 'nothing gone is signalled');
+});
+
+test('leaving the page drops an open confirmation', () => {
+  const listeners = {};
+  const run = load({
+    document: { addEventListener: () => {} },
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+  });
+  run(`Procs.data = ${JSON.stringify(SNAPSHOT)}`);
+  run('procsAsk({ dataset: { id: "claude:10", action: "kill", label: "fusebox" } })');
+  listeners.hashchange();
+  assert.equal(run('Procs.confirm'), null);
 });
 
 test('when the table cannot be read the page says why', () => {

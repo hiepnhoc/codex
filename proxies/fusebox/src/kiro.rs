@@ -6,20 +6,20 @@
 //! The wire format follows what the Kiro IDE and kiro-cli send (captured), and
 //! the open Kiro gateways that have run it in production.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-use bytes::{Buf, BytesMut};
+use anyhow::{Result, anyhow, bail};
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::accounts::{Credential, OAuth};
+use crate::accounts::{Account, Credential, OAuth};
 use crate::device::Signed;
 use crate::ir::{Event, Finish, Image, Part, Request, Role, Usage};
 use crate::quota::{Limit, Scope, Window};
@@ -49,6 +49,8 @@ const RUNTIME_SDK: &str = "1.0.0";
 const DEFAULT_MAX_TOKENS: u64 = 32_000;
 /// Kiro refuses longer tool descriptions.
 const MAX_TOOL_DESCRIPTION: usize = 10_237;
+/// How much of an old tool call's arguments the history tells.
+const MAX_TOLD_ARGUMENTS: usize = 500;
 const PRIMING_REPLY: &str = "I will follow these instructions.";
 const MAX_FRAME: usize = 16 << 20;
 /// Models whose weekly (monthly here) credits renew; the dashboard knows this name.
@@ -421,14 +423,43 @@ fn turns(req: &Request) -> Vec<Turn> {
     out
 }
 
-fn narrate(results: &[(String, Option<String>, String, bool)]) -> String {
-    let mut s = String::from("Tool results:\n\n");
-    for (id, name, text, is_error) in results {
-        let label = name.clone().unwrap_or_else(|| id.clone());
-        let text = if text.is_empty() { "(no output)" } else { text.as_str() };
-        s.push_str(&format!("[{label}]{} {text}\n\n", if *is_error { " (error)" } else { "" }));
+/// Adds to a user message what can't stay structured: the calls of the assistant turn it
+/// follows, and their results. Both are told on the user's side; written into the
+/// assistant's own turns, a model starts to type its calls out like that instead of making
+/// them.
+fn narrate(
+    content: &mut String,
+    calls: &[(String, String, Value)],
+    results: &[(String, Option<String>, String, bool)],
+) {
+    let mut section = |title: &str, body: String| {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(&format!("{title}\n\n{body}"));
+    };
+    if !calls.is_empty() {
+        let lines: Vec<String> = calls.iter().map(|(_, name, input)| format!("[{name}] {}", told(input))).collect();
+        section("Tool calls made:", lines.join("\n"));
     }
-    s.trim_end().to_string()
+    if !results.is_empty() {
+        let mut s = String::new();
+        for (id, name, text, is_error) in results {
+            let label = name.clone().unwrap_or_else(|| id.clone());
+            let text = if text.is_empty() { "(no output)" } else { text.as_str() };
+            s.push_str(&format!("[{label}]{} {text}\n\n", if *is_error { " (error)" } else { "" }));
+        }
+        section("Tool results:", s.trim_end().to_string());
+    }
+}
+
+/// An old call's arguments, cut at `MAX_TOLD_ARGUMENTS` characters.
+fn told(input: &Value) -> String {
+    let input = input.to_string();
+    match input.char_indices().nth(MAX_TOLD_ARGUMENTS) {
+        Some((at, _)) => format!("{}...", &input[..at]),
+        None => input,
+    }
 }
 
 fn user_message(model: &str, content: &str, images: &[Value], context: Option<Value>) -> Value {
@@ -443,7 +474,8 @@ fn user_message(model: &str, content: &str, images: &[Value], context: Option<Va
 }
 
 fn assistant_message(text: &str, calls: &[(String, String, Value)]) -> Value {
-    let mut m = json!({ "content": if text.trim().is_empty() { "(empty)" } else { text } });
+    // Kiro refuses an empty message; a turn of tool calls alone says as little as it can.
+    let mut m = json!({ "content": if text.trim().is_empty() { "." } else { text } });
     if !calls.is_empty() {
         m["toolUses"] =
             calls.iter().map(|(id, name, input)| json!({ "toolUseId": id, "name": name, "input": input })).collect();
@@ -460,19 +492,22 @@ fn conversation_id(model: &str, system: &str, first_user: &str) -> String {
     uuid::Uuid::from_bytes(b).to_string()
 }
 
+/// Whether this request asks the model for thinking, as `build_request` does.
+pub fn wants_thinking(req: &Request, model: &str) -> bool {
+    model_id(model).ends_with("-thinking")
+        || req.reasoning.as_ref().is_some_and(|r| !r.disabled && (r.budget.is_some() || r.effort.is_some()))
+}
+
 /// IR -> Kiro's conversation state; `prepare` adds the profile and the address.
 pub fn build_request(req: &Request, model: &str) -> Value {
     let id = model_id(model);
-    let (id, thinking_suffix) = match id.strip_suffix("-thinking") {
-        Some(b) => (b.to_string(), true),
-        None => (id, false),
-    };
+    let id = id.strip_suffix("-thinking").map(String::from).unwrap_or(id);
     let reasoning = req.reasoning.as_ref().filter(|r| !r.disabled);
     let effort = reasoning.and_then(|r| r.effort_level()).filter(|e| e != "none").map(|e| match e.as_str() {
         "minimal" => "low".to_string(),
         _ => e,
     });
-    let thinking = thinking_suffix || reasoning.is_some_and(|r| r.budget.is_some() || r.effort.is_some());
+    let thinking = wants_thinking(req, model);
 
     let mut system = req.system.join("\n\n").trim().to_string();
     if thinking {
@@ -513,16 +548,13 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         })
         .unwrap_or_else(|| current.text.join("\n"));
     let last = turns.len().checked_sub(1);
+    // Calls of the assistant turn just passed, for the user message after it to tell.
+    let mut untold: &[(String, String, Value)] = &[];
     for (i, t) in turns.iter().enumerate() {
         match t {
             Turn::User(u) => {
                 let mut content = u.text.join("\n");
-                if !u.results.is_empty() {
-                    if !content.is_empty() {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(&narrate(&u.results));
-                }
+                narrate(&mut content, std::mem::take(&mut untold), &u.results);
                 if content.trim().is_empty() {
                     content =
                         if u.images.is_empty() { ".".into() } else { "Please analyze the attached image.".into() };
@@ -530,8 +562,12 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 history.push(user_message(&id, &content, &u.images, None));
             }
             Turn::Assistant(a) => {
-                let calls: &[(String, String, Value)] = if structured && Some(i) == last { &a.calls } else { &[] };
-                history.push(assistant_message(&a.text, calls));
+                if structured && Some(i) == last {
+                    history.push(assistant_message(&a.text, &a.calls));
+                } else {
+                    untold = &a.calls;
+                    history.push(assistant_message(&a.text, &[]));
+                }
             }
         }
     }
@@ -550,11 +586,8 @@ pub fn build_request(req: &Request, model: &str) -> Value {
                 })
                 .collect(),
         );
-    } else if !current.results.is_empty() {
-        if !content.is_empty() {
-            content.push_str("\n\n");
-        }
-        content.push_str(&narrate(&current.results));
+    } else {
+        narrate(&mut content, untold, &current.results);
     }
     if content.trim().is_empty() {
         content = if current.images.is_empty() { ".".into() } else { "Please analyze the attached image.".into() };
@@ -715,21 +748,49 @@ const THINK_CLOSE: &str = "</thinking>";
 
 /// Thinking arrives either as `reasoningContentEvent` or, with the prompt-level
 /// thinking mode, as `<thinking>` tags inside the text; the tags are split out, even
-/// across frames.
-#[derive(Default)]
+/// across frames. An answer that wasn't asked to think has them only at its very start:
+/// anywhere else they are text, as when the answer is about such tags.
 struct TextSplitter {
     pending: String,
     thinking: bool,
+    /// Thinking was asked for, so tags count wherever they come.
+    anywhere: bool,
+    /// Nothing but blanks has come yet.
+    opening: bool,
 }
 
 impl TextSplitter {
+    fn new(anywhere: bool) -> TextSplitter {
+        TextSplitter { pending: String::new(), thinking: false, anywhere, opening: true }
+    }
+
     fn held_tail(s: &str, tag: &str) -> usize {
         (1..tag.len()).rev().find(|&k| s.ends_with(&tag[..k])).unwrap_or(0)
+    }
+
+    /// Whether an opening tag may come next. `None` while the text so far is only the
+    /// beginning of one.
+    fn may_open(&self) -> Option<bool> {
+        let text = self.pending.trim_start();
+        match () {
+            _ if self.anywhere => Some(true),
+            _ if !self.opening => Some(false),
+            _ if text.starts_with(THINK_OPEN) => Some(true),
+            _ if THINK_OPEN.starts_with(text) => None,
+            _ => Some(false),
+        }
     }
 
     fn push(&mut self, delta: &str, out: &mut Vec<Event>) {
         self.pending.push_str(delta);
         loop {
+            if !self.thinking {
+                match self.may_open() {
+                    Some(true) => self.opening = false,
+                    Some(false) => return self.finish(out),
+                    None => return,
+                }
+            }
             let (tag, next) = if self.thinking { (THINK_CLOSE, false) } else { (THINK_OPEN, true) };
             if let Some(at) = self.pending.find(tag) {
                 let before = self.pending[..at].to_string();
@@ -757,11 +818,17 @@ impl TextSplitter {
         }
     }
 
+    /// Lets go of held text: no tag will complete it.
     fn finish(&mut self, out: &mut Vec<Event>) {
         let rest = std::mem::take(&mut self.pending);
+        self.opening &= rest.trim().is_empty();
         self.emit(&rest, out);
     }
 }
+
+/// A turn Kiro refuses ends like this: a whole stream with nothing in it.
+pub const EMPTY_ANSWER: &str = "Kiro stream ended without any content";
+const CUT_ANSWER: &str = "Kiro stream ended before the turn was complete";
 
 struct Decoder {
     model: String,
@@ -772,30 +839,35 @@ struct Decoder {
     tools: Vec<String>,
     /// Whole-object inputs, replaced as they grow, sent once the tool stops.
     object_inputs: HashMap<usize, String>,
-    fragments_seen: Vec<bool>,
+    /// Each tool's input as sent on in fragments.
+    fragments: Vec<String>,
     stopped: Vec<bool>,
     current: Option<usize>,
     output_chars: u64,
     content: bool,
+    /// One of the events that close a turn has come: why it stopped, the context it
+    /// used or its cost.
+    closing: bool,
     stop_reason: Option<String>,
     context_pct: Option<f64>,
     credits: f64,
 }
 
 impl Decoder {
-    fn new(model: String, names: HashMap<String, String>) -> Decoder {
+    fn new(model: String, names: HashMap<String, String>, thinking: bool) -> Decoder {
         Decoder {
             model,
             names,
             started: false,
-            text: TextSplitter::default(),
+            text: TextSplitter::new(thinking),
             tools: Vec::new(),
             object_inputs: HashMap::new(),
-            fragments_seen: Vec::new(),
+            fragments: Vec::new(),
             stopped: Vec::new(),
             current: None,
             output_chars: 0,
             content: false,
+            closing: false,
             stop_reason: None,
             context_pct: None,
             credits: 0.0,
@@ -823,6 +895,8 @@ impl Decoder {
             serde_json::from_slice(&frame.payload).unwrap_or(Value::Null)
         };
         match event.as_str() {
+            // The first frame of every answer, which a slow model sends long before the next.
+            "initial-response" => self.start(out),
             "assistantResponseEvent" | "codeEvent" => {
                 if let Some(t) = v["content"].as_str().filter(|t| !t.is_empty()) {
                     self.start(out);
@@ -854,11 +928,16 @@ impl Decoder {
             }
             "metadataEvent" | "messageMetadataEvent" => {
                 if let Some(r) = v["stopReason"].as_str().or_else(|| v["stop_reason"].as_str()) {
+                    self.closing = true;
                     self.stop_reason = Some(r.to_string());
                 }
             }
-            "contextUsageEvent" => self.context_pct = v["contextUsagePercentage"].as_f64(),
+            "contextUsageEvent" => {
+                self.closing = true;
+                self.context_pct = v["contextUsagePercentage"].as_f64();
+            }
             "meteringEvent" => {
+                self.closing = true;
                 let m = if v["meteringEvent"].is_object() { &v["meteringEvent"] } else { &v };
                 if let Some(u) = m["usage"].as_f64() {
                     self.credits += u;
@@ -887,8 +966,11 @@ impl Decoder {
                 let Some(name) = name.clone() else { return };
                 let key = self.tools.len();
                 let id = id.clone().unwrap_or_else(|| crate::ir::new_id("toolu_"));
+                // Text held back as the beginning of a tag comes before the call.
+                self.text.finish(out);
+                self.text.opening = false;
                 self.tools.push(id.clone());
-                self.fragments_seen.push(false);
+                self.fragments.push(String::new());
                 self.stopped.push(false);
                 let name = self.names.get(&name).cloned().unwrap_or(name);
                 out.push(Event::ToolStart { key, id, name });
@@ -898,7 +980,7 @@ impl Decoder {
         self.current = Some(key);
         match &v["input"] {
             Value::String(fragment) if !fragment.is_empty() => {
-                self.fragments_seen[key] = true;
+                self.fragments[key].push_str(fragment);
                 self.output_chars += fragment.chars().count() as u64;
                 out.push(Event::ToolArgs { key, delta: fragment.clone() });
             }
@@ -917,7 +999,7 @@ impl Decoder {
             return;
         }
         self.stopped[key] = true;
-        if !self.fragments_seen[key]
+        if self.fragments[key].is_empty()
             && let Some(input) = self.object_inputs.remove(&key)
         {
             self.output_chars += input.chars().count() as u64;
@@ -925,14 +1007,46 @@ impl Decoder {
         }
     }
 
-    fn end(&mut self, out: &mut Vec<Event>) {
-        self.text.finish(out);
-        for key in 0..self.tools.len() {
-            self.finish_tool(key, out);
+    /// Whether the turn is all there. A closed connection doesn't say: Kiro does, with at
+    /// least one of its closing events after the content, or by stopping every tool of a
+    /// turn that calls some. A tool left open must hold whole arguments, unless the turn
+    /// ran into its length limit, which cuts them.
+    fn complete(&self) -> bool {
+        let whole = |key: usize| {
+            self.stopped[key]
+                || self.fragments[key].is_empty()
+                || serde_json::from_str::<Value>(&self.fragments[key]).is_ok()
+        };
+        if self.closing {
+            self.finish_reason() == Finish::Length || (0..self.tools.len()).all(whole)
+        } else {
+            !self.tools.is_empty() && self.stopped.iter().all(|stopped| *stopped)
         }
-        if !self.content {
-            out.push(Event::Error { status: 502, message: "Kiro stream ended without any content".into() });
+    }
+
+    fn finish_reason(&self) -> Finish {
+        match self.stop_reason.as_deref().unwrap_or_default().to_ascii_lowercase().as_str() {
+            "max_tokens" | "length" => Finish::Length,
+            "content_filtered" | "guardrail_intervened" => Finish::Filter,
+            _ if !self.tools.is_empty() => Finish::ToolCalls,
+            _ => Finish::Stop,
+        }
+    }
+
+    /// The stream is over; `cut` when it stopped in the middle of a frame. A turn that isn't
+    /// complete ends in an error, never in `Finish`: half an answer or half a tool call
+    /// must not pass for a whole one.
+    fn end(&mut self, cut: bool, out: &mut Vec<Event>) {
+        self.text.finish(out);
+        if !self.content && !cut {
+            out.push(Event::Error { status: 502, message: EMPTY_ANSWER.into() });
             return;
+        }
+        let complete = !cut && self.complete();
+        if complete {
+            for key in 0..self.tools.len() {
+                self.finish_tool(key, out);
+            }
         }
         let input = self.context_pct.map(|p| (p.max(0.0) / 100.0 * context_window(&self.model) as f64) as u64);
         if input.is_some() || self.output_chars > 0 || self.credits > 0.0 {
@@ -943,25 +1057,31 @@ impl Decoder {
                 ..Default::default()
             }));
         }
-        let reason = self.stop_reason.as_deref().unwrap_or_default().to_ascii_lowercase();
-        out.push(Event::Finish(match reason.as_str() {
-            "max_tokens" | "length" => Finish::Length,
-            "content_filtered" | "guardrail_intervened" => Finish::Filter,
-            _ if !self.tools.is_empty() => Finish::ToolCalls,
-            _ => Finish::Stop,
-        }));
+        out.push(if complete {
+            Event::Finish(self.finish_reason())
+        } else {
+            Event::Error { status: 502, message: CUT_ANSWER.into() }
+        });
     }
 }
 
+/// Kiro's answer as IR events. `thinking`: the request asked for it (`wants_thinking`).
 pub fn event_stream(
     resp: reqwest::Response,
     names: HashMap<String, String>,
     model: String,
+    thinking: bool,
+) -> Pin<Box<dyn Stream<Item = Event> + Send>> {
+    decode_stream(resp.bytes_stream(), Decoder::new(model, names, thinking))
+}
+
+fn decode_stream(
+    body: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    mut dec: Decoder,
 ) -> Pin<Box<dyn Stream<Item = Event> + Send>> {
     Box::pin(async_stream::stream! {
-        let mut body = resp.bytes_stream();
+        let mut body = Box::pin(body);
         let mut buf = BytesMut::new();
-        let mut dec = Decoder::new(model, names);
         let mut out = Vec::new();
         let mut failed = false;
         'read: while let Some(chunk) = body.next().await {
@@ -995,8 +1115,7 @@ pub fn event_stream(
             for ev in out.drain(..) { yield ev; }
         }
         if !failed {
-            buf.advance(buf.len());
-            dec.end(&mut out);
+            dec.end(!buf.is_empty(), &mut out);
         }
         for ev in out.drain(..) { yield ev; }
     })
@@ -1027,6 +1146,9 @@ pub struct DeviceStart {
     pub expires_in: u64,
 }
 
+/// One call to AWS's sign-in service. A refusal is the typed failure every provider's
+/// refresh ends in, which tells `oauth` a dead refresh token from a passing fault. Its
+/// text names the status and a known code only: what AWS sent back can hold credentials.
 async fn oidc_post(http: &reqwest::Client, url: &str, body: &Value) -> Result<Value> {
     let resp = http
         .post(url)
@@ -1034,13 +1156,9 @@ async fn oidc_post(http: &reqwest::Client, url: &str, body: &Value) -> Result<Va
         .header("accept", "application/json")
         .json(body)
         .send()
-        .await?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("{url} returned {status}: {}", text.chars().take(300).collect::<String>());
-    }
-    serde_json::from_str(&text).with_context(|| format!("invalid response from {url}"))
+        .await
+        .map_err(crate::oauth::transport_error)?;
+    crate::oauth::read_json(resp).await
 }
 
 async fn register(
@@ -1186,7 +1304,10 @@ pub async fn wait_device(http: &reqwest::Client, d: &DeviceStart) -> Result<Sign
             "slow_down" => interval += 5,
             "access_denied" => bail!("sign-in was denied"),
             "expired_token" => bail!("the code expired before it was approved"),
-            other => bail!("AWS returned {status}: {}", if other.is_empty() { v.to_string() } else { other.into() }),
+            _ => match crate::oauth::error_classification(&v) {
+                Some(code) => bail!("AWS returned {status} ({code})"),
+                None => bail!("AWS returned {status}"),
+            },
         }
     }
 }
@@ -1243,6 +1364,12 @@ async fn finish(http: &reqwest::Client, p: &Pending, v: &Value) -> Result<Signed
         email: Some(email.clone()),
         ..Default::default()
     };
+    let extra = sign_in_fields(p, machine_id, profile.as_ref().map(|(arn, _)| arn.as_str()));
+    Ok(Signed { oauth, file: format!("kiro-{}.json", crate::oauth::file_safe(&email)), extra })
+}
+
+/// What a sign-in stores beside its tokens.
+fn sign_in_fields(p: &Pending, machine_id: String, profile: Option<&str>) -> Vec<(&'static str, Value)> {
     let mut extra: Vec<(&'static str, Value)> = vec![
         ("auth_method", p.method.into()),
         ("region", p.region.clone().into()),
@@ -1250,12 +1377,63 @@ async fn finish(http: &reqwest::Client, p: &Pending, v: &Value) -> Result<Signed
         ("client_id", p.client_id.clone().into()),
         ("client_secret", p.client_secret.clone().into()),
         ("machine_id", machine_id.into()),
-        ("profile_region", region.into()),
     ];
-    if let Some((arn, _)) = &profile {
-        extra.push(("profile_arn", arn.clone().into()));
+    extra.extend(profile_fields(profile));
+    extra
+}
+
+/// The profile in the credential file. Written even when there is none: the file may
+/// still hold the profile of an earlier sign-in, which this token can't use.
+fn profile_fields(arn: Option<&str>) -> [(&'static str, Value); 2] {
+    let region = arn.and_then(arn_region).unwrap_or(DEFAULT_REGION);
+    [("profile_region", region.into()), ("profile_arn", arn.map_or(Value::Null, Value::from))]
+}
+
+/// An Identity Center sign-in without its profile, because no data plane could be asked
+/// at the time. Builder ID accounts have none to miss.
+fn lacks_profile(o: &OAuth) -> bool {
+    o.base_url.is_none() && o.field("auth_method") == Some("idc") && o.field("profile_arn").is_none()
+}
+
+/// How often a missing profile is looked for.
+const PROFILE_RETRY: Duration = Duration::from_secs(600);
+static PROFILE_LOOKUPS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// Whether to look for the account's missing profile now, which counts as having looked.
+pub fn profile_lookup_due(acct: &Account) -> bool {
+    if !matches!(&*acct.cred.read(), Credential::OAuth(o) if lacks_profile(o)) {
+        return false;
     }
-    Ok(Signed { oauth, file: format!("kiro-{}.json", crate::oauth::file_safe(&email)), extra })
+    let mut lookups = PROFILE_LOOKUPS.lock();
+    if lookups.get(&acct.id).is_some_and(|at| at.elapsed() < PROFILE_RETRY) {
+        return false;
+    }
+    lookups.insert(acct.id.clone(), Instant::now());
+    true
+}
+
+/// Looks again for a profile the sign-in didn't find. True when the account has it now.
+pub async fn find_missing_profile(http: &reqwest::Client, acct: &Account) -> Result<bool> {
+    let region = match &*acct.cred.read() {
+        Credential::OAuth(o) if lacks_profile(o) => o.field("region").unwrap_or(DEFAULT_REGION).to_string(),
+        _ => return Ok(false),
+    };
+    let Some((token, _, _, machine)) = account_creds(acct) else { return Ok(false) };
+    match resolve_profile(http, &token, &region, &machine).await? {
+        Some((arn, _)) => Ok(adopt_profile(acct, &arn).await),
+        None => Ok(false),
+    }
+}
+
+/// Gives the account the profile found for it, in memory and in its file.
+async fn adopt_profile(acct: &Account, arn: &str) -> bool {
+    // A refresh meanwhile has newer tokens; both are published under this lock.
+    let _guard = acct.refresh_lock.clone().lock_owned().await;
+    let current = match &*acct.cred.read() {
+        Credential::OAuth(o) if lacks_profile(o) => o.clone(),
+        _ => return false,
+    };
+    crate::oauth::publish_refreshed(acct, current, profile_fields(Some(arn)).into())
 }
 
 /// Refreshes an access token. AWS rotates the refresh token, so the new one is kept.
@@ -1263,8 +1441,11 @@ pub async fn refresh(http: &reqwest::Client, old: &OAuth) -> Result<(OAuth, Vec<
     if old.refresh_token.is_empty() {
         bail!("no refresh token; sign in again");
     }
+    // As for xAI, the credential file can name the endpoint.
+    let endpoint = old.field("token_endpoint");
     let v = if old.field("auth_method") == Some("social") {
-        oidc_post(http, SOCIAL_REFRESH, &json!({ "refreshToken": old.refresh_token })).await?
+        let url = endpoint.unwrap_or(SOCIAL_REFRESH);
+        oidc_post(http, url, &json!({ "refreshToken": old.refresh_token })).await?
     } else {
         let (Some(client_id), Some(client_secret)) = (old.field("client_id"), old.field("client_secret")) else {
             bail!("the credential has no OIDC client; sign in again");
@@ -1272,7 +1453,7 @@ pub async fn refresh(http: &reqwest::Client, old: &OAuth) -> Result<(OAuth, Vec<
         let region = old.field("region").filter(|r| valid_region(r)).unwrap_or(DEFAULT_REGION);
         oidc_post(
             http,
-            &format!("{}/token", oidc(region)),
+            &endpoint.map(String::from).unwrap_or_else(|| format!("{}/token", oidc(region))),
             &json!({
                 "clientId": client_id,
                 "clientSecret": client_secret,
@@ -1327,10 +1508,35 @@ pub async fn resolve_profile(
     if valid_region(region_hint) && !regions.iter().any(|r| r == region_hint) {
         regions.push(region_hint.to_string());
     }
+    let planes: Vec<String> = regions.iter().map(|region| data_plane(region)).collect();
+    let mut profiles = list_profiles(http, &planes, token, machine).await?;
+    if profiles.len() <= 1 {
+        return Ok(profiles.pop());
+    }
+    for (arn, name) in &profiles {
+        let region = arn_region(arn).unwrap_or(DEFAULT_REGION);
+        if let Ok(v) = fetch_usage(http, token, Some(arn), region, machine).await
+            && v["subscriptionInfo"]["subscriptionTitle"].as_str().is_some_and(|t| !t.is_empty())
+        {
+            return Ok(Some((arn.clone(), name.clone())));
+        }
+    }
+    Ok(profiles.into_iter().next())
+}
+
+/// The profiles of the first data plane that lists any. One that can't be reached or
+/// refuses is passed over, as the profile may live in the next; that is an error only
+/// when no plane lists one.
+async fn list_profiles(
+    http: &reqwest::Client,
+    planes: &[String],
+    token: &str,
+    machine: &str,
+) -> Result<Vec<(String, Option<String>)>> {
     let mut profiles: Vec<(String, Option<String>)> = Vec::new();
     let mut last_error = None;
-    for region in &regions {
-        let url = format!("{}/ListAvailableProfiles", data_plane(region));
+    for plane in planes {
+        let url = format!("{plane}/ListAvailableProfiles");
         let mut next: Option<String> = None;
         loop {
             let body = match &next {
@@ -1338,9 +1544,15 @@ pub async fn resolve_profile(
                 None => json!({}),
             };
             let rb = http.post(&url).header("content-type", "application/json").json(&body);
-            let (status, v) = rest(http, rb, token, machine).await?;
+            let (status, v) = match rest(http, rb, token, machine).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    last_error = Some(format!("{url} can't be reached: {e:#}"));
+                    break;
+                }
+            };
             if status == 403 && v["message"].as_str().unwrap_or_default().contains("Builder ID") {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             if !status.is_success() {
                 last_error = Some(format!("{url} returned {status}: {}", v["message"].as_str().unwrap_or_default()));
@@ -1360,24 +1572,10 @@ pub async fn resolve_profile(
             break;
         }
     }
-    if profiles.is_empty() {
-        return match last_error {
-            Some(e) => Err(anyhow!(e)),
-            None => Ok(None),
-        };
+    match last_error {
+        Some(e) if profiles.is_empty() => Err(anyhow!(e)),
+        _ => Ok(profiles),
     }
-    if profiles.len() == 1 {
-        return Ok(profiles.pop());
-    }
-    for (arn, name) in &profiles {
-        let region = arn_region(arn).unwrap_or(DEFAULT_REGION);
-        if let Ok(v) = fetch_usage(http, token, Some(arn), region, machine).await
-            && v["subscriptionInfo"]["subscriptionTitle"].as_str().is_some_and(|t| !t.is_empty())
-        {
-            return Ok(Some((arn.clone(), name.clone())));
-        }
-    }
-    Ok(profiles.into_iter().next())
 }
 
 /// `getUsageLimits`: credits used of the month's allowance, and the plan.
@@ -1615,15 +1813,37 @@ mod tests {
         )
     }
 
-    fn decode(bytes: &[u8], model: &str) -> Vec<Event> {
+    /// What a whole answer decodes to, for a request that asked for thinking or didn't.
+    fn decode_asked(bytes: &[u8], model: &str, thinking: bool) -> Vec<Event> {
         let mut buf = BytesMut::from(bytes);
-        let mut dec = Decoder::new(model.into(), HashMap::new());
+        let mut dec = Decoder::new(model.into(), HashMap::new(), thinking);
         let mut out = Vec::new();
         while let Some(f) = next_frame(&mut buf).unwrap() {
             dec.frame(&f, &mut out).unwrap();
         }
-        dec.end(&mut out);
+        dec.end(!buf.is_empty(), &mut out);
         out
+    }
+
+    fn decode(bytes: &[u8], model: &str) -> Vec<Event> {
+        decode_asked(bytes, model, false)
+    }
+
+    /// The events of a stream that arrives in these pieces.
+    async fn streamed(chunks: Vec<Vec<u8>>) -> Vec<Event> {
+        let body = futures::stream::iter(chunks.into_iter().map(|chunk| Ok(Bytes::from(chunk))));
+        decode_stream(body, Decoder::new("claude-sonnet-5".into(), HashMap::new(), false)).collect().await
+    }
+
+    fn aggregate(events: &[Event]) -> crate::ir::Aggregate {
+        let mut agg = crate::ir::Aggregate::default();
+        events.iter().for_each(|e| agg.push(e));
+        agg
+    }
+
+    fn cut_answer(events: &[Event]) -> bool {
+        let error = matches!(events.last(), Some(Event::Error { status: 502, message }) if message == CUT_ANSWER);
+        error && !events.iter().any(|e| matches!(e, Event::Finish(_)))
     }
 
     #[test]
@@ -1713,10 +1933,68 @@ mod tests {
         let history = body["conversationState"]["history"].as_array().unwrap();
         assert!(history[3]["assistantResponseMessage"].get("toolUses").is_none());
         let narrated = history[4]["userInputMessage"]["content"].as_str().unwrap();
-        assert!(narrated.starts_with("Tool results:"), "{narrated}");
-        assert!(narrated.contains("[read] ok"));
+        assert_eq!(narrated, "Tool calls made:\n\n[read] {\"p\":1}\n\nTool results:\n\n[read] ok");
         assert!(history[4]["userInputMessage"].get("userInputMessageContext").is_none());
         assert_eq!(body["conversationState"]["currentMessage"]["userInputMessage"]["content"], "thanks");
+        assert!(!body.to_string().contains("(empty)"), "{body}");
+    }
+
+    #[test]
+    fn long_arguments_of_old_calls_are_cut() {
+        let mut req = request();
+        // Every character takes two bytes, so a cut by bytes could split one.
+        let long = "\u{e9}".repeat(MAX_TOLD_ARGUMENTS * 2);
+        req.messages[1].parts = vec![Part::ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            args: json!({ "text": long }).to_string(),
+            sig: None,
+        }];
+        req.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text("done".into())] });
+        req.messages.push(Message { role: Role::User, parts: vec![Part::Text("thanks".into())] });
+        let body = build_request(&req, "claude-sonnet-5");
+        let narrated = body["conversationState"]["history"][4]["userInputMessage"]["content"].as_str().unwrap();
+        let call = narrated.lines().find(|line| line.starts_with("[write] ")).expect("the call is told");
+        assert!(call.starts_with("[write] {\"text\":\"\u{e9}") && call.ends_with("\u{e9}..."), "{call}");
+        assert_eq!(call.chars().count(), "[write] ".len() + MAX_TOLD_ARGUMENTS + "...".len());
+    }
+
+    /// Kiro refuses a turn whose calls aren't all answered, so none of them stays
+    /// structured; they are told with the result there is.
+    #[test]
+    fn a_half_answered_turn_of_calls_is_told_as_text() {
+        let mut req = request();
+        req.messages[1].parts.push(Part::ToolCall {
+            id: "c2".into(),
+            name: "list".into(),
+            args: "{}".into(),
+            sig: None,
+        });
+        let body = build_request(&req, "claude-sonnet-5");
+        let state = &body["conversationState"];
+        assert!(!state["history"].to_string().contains("toolUses"), "{state}");
+        assert_eq!(state["history"][3]["assistantResponseMessage"]["content"], ".");
+        let current = &state["currentMessage"]["userInputMessage"];
+        assert!(current["userInputMessageContext"].get("toolResults").is_none(), "{current}");
+        assert_eq!(current["content"], "Tool calls made:\n\n[read] {\"p\":1}\n[list] {}\n\nTool results:\n\n[read] ok");
+        // Answered, both stay structured, and nothing is told twice.
+        req.messages[2].parts.push(Part::ToolResult {
+            id: "c2".into(),
+            name: Some("list".into()),
+            content: vec![],
+            is_error: true,
+        });
+        let body = build_request(&req, "claude-sonnet-5");
+        let state = &body["conversationState"];
+        assert_eq!(state["history"][3]["assistantResponseMessage"]["toolUses"].as_array().unwrap().len(), 2);
+        let current = &state["currentMessage"]["userInputMessage"];
+        assert_eq!(current["content"], ".");
+        let results = &current["userInputMessageContext"]["toolResults"];
+        assert_eq!(
+            (&results[1]["status"], &results[1]["content"][0]["text"]),
+            (&json!("error"), &json!("(no output)"))
+        );
+        assert!(!body.to_string().contains("(empty)"));
     }
 
     #[test]
@@ -1735,6 +2013,8 @@ mod tests {
         assert!(body.get("additionalModelRequestFields").is_none());
         let mut plain = request();
         plain.reasoning = Some(crate::ir::Reasoning { disabled: true, ..Default::default() });
+        assert!(wants_thinking(&req, "claude-opus-5") && wants_thinking(&plain, "claude-opus-5-thinking"));
+        assert!(!wants_thinking(&plain, "claude-opus-5") && !wants_thinking(&request(), "claude-opus-5"));
         let body = build_request(&plain, "claude-opus-5-thinking");
         assert!(
             body["conversationState"]["history"][0]["userInputMessage"]["content"]
@@ -1799,12 +2079,228 @@ mod tests {
         bytes.extend(event("assistantResponseEvent", r#"{"content":"king>I wonder</thi"}"#));
         bytes.extend(event("assistantResponseEvent", r#"{"content":"nking>Answer"}"#));
         bytes.extend(event("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
-        let events = decode(&bytes, "claude-sonnet-5");
-        let mut agg = crate::ir::Aggregate::default();
-        events.iter().for_each(|e| agg.push(e));
-        assert_eq!(agg.reasoning_text(), "I wonder");
-        assert_eq!(agg.text(), "Answer");
-        assert_eq!(agg.finish_reason(), Finish::Stop);
+        for asked in [true, false] {
+            let agg = aggregate(&decode_asked(&bytes, "claude-sonnet-5", asked));
+            assert_eq!(agg.reasoning_text(), "I wonder", "asked: {asked}");
+            assert_eq!(agg.text(), "Answer");
+            assert_eq!(agg.finish_reason(), Finish::Stop);
+        }
+    }
+
+    /// An answer about `<thinking>` tags, in pieces that split them.
+    #[test]
+    fn thinking_tags_later_in_an_answer_are_text_unless_thinking_was_asked_for() {
+        let mut bytes = event("assistantResponseEvent", r#"{"content":"Put it in <thin"}"#);
+        bytes.extend(event("assistantResponseEvent", r#"{"content":"king>tags</thinking>."}"#));
+        bytes.extend(event("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
+        let agg = aggregate(&decode_asked(&bytes, "claude-sonnet-5", false));
+        assert_eq!((agg.text().as_str(), agg.reasoning_text().as_str()), ("Put it in <thinking>tags</thinking>.", ""));
+        let agg = aggregate(&decode_asked(&bytes, "claude-sonnet-5", true));
+        assert_eq!((agg.text().as_str(), agg.reasoning_text().as_str()), ("Put it in .", "tags"));
+        // After an answer's opening thoughts, the tags are text again.
+        let mut bytes = event("assistantResponseEvent", r#"{"content":"\n<thinking>Hm</thinking>Use <thinking>."}"#);
+        bytes.extend(event("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
+        let agg = aggregate(&decode(&bytes, "claude-sonnet-5"));
+        assert_eq!((agg.text().trim(), agg.reasoning_text().as_str()), ("Use <thinking>.", "Hm"));
+    }
+
+    #[test]
+    fn text_held_back_for_a_tag_comes_before_the_tool_call_after_it() {
+        for asked in [true, false] {
+            let mut bytes = event("assistantResponseEvent", r#"{"content":"<think"}"#);
+            bytes.extend(event("toolUseEvent", r#"{"toolUseId":"t1","name":"read","input":"{}","stop":true}"#));
+            let events = decode_asked(&bytes, "claude-sonnet-5", asked);
+            let text = events.iter().position(|e| matches!(e, Event::Text(t) if t == "<think")).expect("the text");
+            let tool = events.iter().position(|e| matches!(e, Event::ToolStart { .. })).expect("the call");
+            assert!(text < tool, "{events:?}");
+        }
+    }
+
+    /// Kiro closes a whole turn with why it stopped, the context it used or its cost, or by
+    /// stopping each of its tools. Any one of them will do; a closed connection alone won't.
+    #[test]
+    fn a_turn_without_its_end_is_an_error_and_never_finishes() {
+        let text = event("assistantResponseEvent", r#"{"content":"Half an ans"}"#);
+        let events = decode(&text, "claude-sonnet-5");
+        assert!(cut_answer(&events), "{events:?}");
+        assert_eq!(aggregate(&events).text(), "Half an ans");
+        for (kind, payload) in [
+            ("metadataEvent", r#"{"stopReason":"END_TURN"}"#),
+            ("contextUsageEvent", r#"{"contextUsagePercentage":1.0}"#),
+            ("meteringEvent", r#"{"unit":"credit","usage":0.5}"#),
+        ] {
+            let events = decode(&[text.clone(), event(kind, payload)].concat(), "claude-sonnet-5");
+            assert!(matches!(events.last(), Some(Event::Finish(Finish::Stop))), "{kind}: {events:?}");
+        }
+
+        let part = event("toolUseEvent", r#"{"toolUseId":"t1","name":"write","input":"{\"text\":\"rm -r"}"#);
+        let whole = event("toolUseEvent", r#"{"toolUseId":"t1","name":"write","input":"{\"text\":\"\"}"}"#);
+        let object = event("toolUseEvent", r#"{"toolUseId":"t1","name":"write","input":{"text":"rm"}}"#);
+        let stop = event("toolUseEvent", r#"{"toolUseId":"t1","name":"write","stop":true}"#);
+        let end = event("contextUsageEvent", r#"{"contextUsagePercentage":1.0}"#);
+        let cost = event("meteringEvent", r#"{"usage":0.5}"#);
+        // A tool that was never stopped: its input is only believed whole once the turn
+        // closed, and half an object never is.
+        for bytes in [part.clone(), whole.clone(), object.clone(), [part.clone(), end.clone()].concat()] {
+            let events = decode(&bytes, "claude-sonnet-5");
+            assert!(cut_answer(&events), "{events:?}");
+        }
+        for bytes in [
+            [whole.clone(), stop.clone()].concat(),
+            [whole.clone(), end.clone()].concat(),
+            [object.clone(), end.clone()].concat(),
+        ] {
+            let events = decode(&bytes, "claude-sonnet-5");
+            assert!(matches!(events.last(), Some(Event::Finish(Finish::ToolCalls))), "{events:?}");
+        }
+        // The length limit cuts a call too, and the client is told so.
+        let limit = event("metadataEvent", r#"{"stopReason":"MAX_TOKENS"}"#);
+        let events = decode(&[part.clone(), limit].concat(), "claude-sonnet-5");
+        assert!(matches!(events.last(), Some(Event::Finish(Finish::Length))), "{events:?}");
+        // What a cut turn cost still counts.
+        let events = decode(&[part, cost].concat(), "claude-sonnet-5");
+        assert!(cut_answer(&events), "{events:?}");
+        assert_eq!(aggregate(&events).usage.credits, Some(0.5));
+    }
+
+    /// The network splits frames anywhere, and a connection can close inside one.
+    #[tokio::test]
+    async fn frames_split_anywhere_decode_alike_and_a_partial_one_is_a_cut_answer() {
+        let mut bytes = event("assistantResponseEvent", r#"{"content":"Hello"}"#);
+        let first = bytes.len();
+        bytes.extend(event("metadataEvent", r#"{"stopReason":"END_TURN"}"#));
+        for at in 0..=bytes.len() {
+            if at < first {
+                let mut buf = BytesMut::from(&bytes[..at]);
+                assert!(next_frame(&mut buf).unwrap().is_none(), "no frame in {at} bytes");
+                assert_eq!(buf.len(), at, "they wait for the rest");
+            }
+            let events = streamed(vec![bytes[..at].to_vec(), bytes[at..].to_vec()]).await;
+            assert_eq!(aggregate(&events).text(), "Hello", "split at {at}");
+            assert!(matches!(events.last(), Some(Event::Finish(Finish::Stop))), "split at {at}: {events:?}");
+        }
+        for at in [first - 1, first, first + 1, bytes.len() - 1] {
+            let events = streamed(vec![bytes[..at].to_vec()]).await;
+            assert!(cut_answer(&events), "closed at {at}: {events:?}");
+        }
+        // Nothing at all is a refused turn, told in the words its clients know.
+        let events = streamed(vec![]).await;
+        assert!(matches!(&events[..], [Event::Error { status: 502, message }] if message == EMPTY_ANSWER));
+        assert!(EMPTY_ANSWER.contains("ended without any content") && !CUT_ANSWER.contains("without any content"));
+    }
+
+    #[test]
+    fn the_first_frame_already_starts_the_answer() {
+        let events = decode(&event("initial-response", r#"{"conversationId":""}"#), "claude-sonnet-5");
+        assert!(matches!(&events[..], [Event::Start { .. }, Event::Error { .. }]), "{events:?}");
+    }
+
+    fn pending(method: &'static str) -> Pending {
+        Pending {
+            region: "ap-southeast-1".into(),
+            start_url: "https://example.awsapps.com/start".into(),
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+            redirect: String::new(),
+            verifier: String::new(),
+            method,
+        }
+    }
+
+    const ARN: &str = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/ABC";
+
+    /// A new sign-in writes over the old one's file: a profile it didn't find must go,
+    /// for its token doesn't work with it.
+    #[test]
+    fn a_sign_in_without_a_profile_replaces_the_stored_one() {
+        let dir = std::env::temp_dir().join(format!("fusebox-kiro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kiro-user.json");
+        let oauth = OAuth { access_token: "at".into(), refresh_token: "rt".into(), ..Default::default() };
+        let saved = |method, profile| {
+            let extra = sign_in_fields(&pending(method), "machine".into(), profile);
+            crate::accounts::write_oauth_file(&path, crate::accounts::Provider::Kiro, &oauth, &extra).unwrap();
+            crate::accounts::read_oauth_file(&path).unwrap().1
+        };
+        let first = saved("idc", Some(ARN));
+        assert_eq!((first.field("profile_arn"), first.field("profile_region")), (Some(ARN), Some("eu-central-1")));
+        assert_eq!(creds(&first, "device").region, "eu-central-1");
+        assert!(!lacks_profile(&first));
+        let second = saved("idc", None);
+        assert_eq!(second.field("profile_arn"), None);
+        let c = creds(&second, "device");
+        assert_eq!((c.profile_arn, c.region.as_str()), (None, DEFAULT_REGION));
+        assert!(lacks_profile(&second), "to be looked for again");
+        assert!(!lacks_profile(&saved("builder-id", None)), "Builder ID has no profiles");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_profile_found_later_is_used_and_saved() {
+        let dir = std::env::temp_dir().join(format!("fusebox-kiro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Its own name: lookups are remembered by account.
+        let path = dir.join(format!("kiro-{}.json", uuid::Uuid::new_v4()));
+        let oauth = OAuth { access_token: "at".into(), refresh_token: "rt".into(), ..Default::default() };
+        let extra = sign_in_fields(&pending("idc"), "machine".into(), None);
+        crate::accounts::write_oauth_file(&path, crate::accounts::Provider::Kiro, &oauth, &extra).unwrap();
+        let cfg = crate::config::Config { auth_dir: dir.to_string_lossy().into(), ..Default::default() };
+        let pool = crate::accounts::Pool::default();
+        pool.reload(&cfg);
+        let acct = pool.all().remove(0);
+        assert!(profile_lookup_due(&acct), "the sign-in found none");
+        assert!(!profile_lookup_due(&acct), "not on every poll");
+        assert!(adopt_profile(&acct, ARN).await);
+        PROFILE_LOOKUPS.lock().remove(&acct.id);
+        assert!(!profile_lookup_due(&acct));
+        let (token, profile, region, _) = account_creds(&acct).unwrap();
+        assert_eq!((token.as_str(), profile.as_deref(), region.as_str()), ("at", Some(ARN), "eu-central-1"));
+        let saved = crate::accounts::read_oauth_file(&path).unwrap().1;
+        assert_eq!((saved.field("profile_arn"), saved.refresh_token.as_str()), (Some(ARN), "rt"));
+        assert!(!adopt_profile(&acct, "arn:aws:codewhisperer:us-east-1:1:profile/X").await, "it has one now");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A data plane answering `ListAvailableProfiles` with this.
+    async fn plane(status: u16, answer: Value) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let router = axum::Router::new().route(
+            "/ListAvailableProfiles",
+            axum::routing::post(move || {
+                let answer = answer.clone();
+                async move { (status, axum::Json(answer)) }
+            }),
+        );
+        (url, tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }))
+    }
+
+    #[tokio::test]
+    async fn a_region_that_cannot_be_reached_does_not_end_the_profile_search() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (listing, a) = plane(200, json!({"profiles":[{"arn":ARN,"profileName":"Team"}]})).await;
+        let (empty, b) = plane(200, json!({"profiles":[]})).await;
+        let (refusing, c) = plane(403, json!({"message":"not here"})).await;
+        let (builder, d) = plane(403, json!({"message":"Builder ID is not supported"})).await;
+        // Nothing listens there any more.
+        let gone = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let ask = |planes: Vec<&String>| {
+            let planes: Vec<String> = planes.into_iter().cloned().collect();
+            let http = &http;
+            async move { list_profiles(http, &planes, "token", "machine").await }
+        };
+        let found = ask(vec![&gone, &refusing, &empty, &listing]).await.unwrap();
+        assert_eq!(found, vec![(ARN.to_string(), Some("Team".to_string()))]);
+        assert!(ask(vec![&gone, &builder, &listing]).await.unwrap().is_empty(), "Builder ID has no profiles");
+        assert!(ask(vec![&empty]).await.unwrap().is_empty());
+        assert!(ask(vec![&gone, &empty]).await.is_err(), "it may live in the region that couldn't be asked");
+        for server in [a, b, c, d] {
+            server.abort();
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ Docker hay Node.
 | Binary | `~/.local/bin/fusebox` | `%LOCALAPPDATA%\Fusebox\fusebox.exe` |
 | Config, token đăng nhập, usage DB | `~/.fusebox/` | `%USERPROFILE%\.fusebox\` |
 | Chạy nền | launchd agent `com.fusebox.proxy` (Linux: `systemd --user`) | Task Scheduler, task `Fusebox` |
-| Log | `~/Library/Logs/fusebox.log` | `%USERPROFILE%\.fusebox\fusebox.log` |
+| Log | `~/Library/Logs/fusebox.log` | `%USERPROFILE%\.fusebox\fusebox.log` (lần chạy trước: `.1`) |
 
 ## Cài hoặc update
 
@@ -40,7 +40,8 @@ irm https://raw.githubusercontent.com/hiepnhoc/FuseBox/kiro/install/install.ps1 
 ```
 
 Cờ `--codex` / `-Codex` ghi provider `fusebox` vào `~/.codex/config.toml`
-(file cũ được giữ thành `config.toml.bak`). Bỏ cờ này nếu muốn tự sửa tay;
+(file cũ được giữ thành `config.toml.bak`). Nếu file đã chọn một `model_provider`
+khác, script giữ nguyên lựa chọn đó và nhắc cần đổi gì. Bỏ cờ này nếu muốn tự sửa tay;
 script vẫn in ra đoạn cần dán.
 
 Các cờ khác: `--no-service` / `-NoService` chỉ cài binary, `--force` /
