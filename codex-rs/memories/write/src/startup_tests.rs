@@ -68,6 +68,9 @@ use tokio::time::Instant;
 
 #[path = "startup_dual_write_tests.rs"]
 mod dual_write;
+// hcodex: in a file of its own so a sync does not conflict.
+#[path = "startup_hcodex_tests.rs"]
+mod hcodex_tests;
 
 #[tokio::test]
 async fn memories_startup_creates_memory_root() -> anyhow::Result<()> {

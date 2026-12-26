@@ -266,3 +266,129 @@ async fn hcodex_compaction_refused_in_the_blocked_turn_itself_gives_up() -> Resu
     );
     Ok(())
 }
+
+/// How Fusebox reports a Kiro model that closed the stream with nothing in it.
+fn unanswered(id: &str) -> String {
+    responses::sse_failed(id, "server_error", "Kiro stream ended without any content")
+}
+
+/// No filter is named here: the provider kept answering this one message with nothing. The
+/// message is set aside all the same, or "hi" would get the same nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hcodex_a_message_that_only_gets_empty_answers_is_set_aside() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            answer("r1", "first answer"),
+            unanswered("r2"),
+            unanswered("r3"),
+            answer("r4", "still here"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.requires_openai_auth = false;
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    turn(&test, "FIRST REQUEST").await?;
+    let (errors, answers) = turn(&test, "UNANSWERED REQUEST").await?;
+    assert!(answers.is_empty(), "{answers:?}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("The provider returned only empty responses to this message"),
+        "{errors:?}"
+    );
+    let (errors, answers) = turn(&test, "NEXT REQUEST").await?;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(answers, ["still here"]);
+
+    let requests = mock.requests();
+    assert!(requests[2].body_contains_text("UNANSWERED REQUEST"));
+    let last = &requests[3];
+    assert!(!last.body_contains_text("UNANSWERED REQUEST"));
+    assert!(last.body_contains_text("hcodex_blocked_turn"));
+    assert!(last.body_contains_text("FIRST REQUEST"));
+    Ok(())
+}
+
+/// The same after a tool call: that is more likely an outage, and the work is worth more than
+/// the guess. Nothing is removed; the error says what to do if it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hcodex_empty_answers_after_some_work_keep_the_turn_and_say_what_to_do() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_response_created("r1"),
+                responses::ev_function_call("call-1", "no_such_tool", "{}"),
+                responses::ev_completed("r1"),
+            ]),
+            unanswered("r2"),
+            unanswered("r3"),
+            answer("r4", "still here"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.requires_openai_auth = false;
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let (errors, _) = turn(&test, "WORK REQUEST").await?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("The provider returned an empty response several times."),
+        "{errors:?}"
+    );
+    assert_eq!(turn(&test, "NEXT REQUEST").await?.1, ["still here"]);
+
+    let last = &mock.requests()[3];
+    assert!(last.body_contains_text("WORK REQUEST"));
+    assert!(last.body_contains_text("no_such_tool"));
+    assert!(!last.body_contains_text("hcodex_blocked_turn"));
+    Ok(())
+}
+
+/// A dropped stream before the block is a retry of its own. It must not use up the one attempt
+/// the model gets with the guidance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hcodex_a_dropped_stream_does_not_cost_the_retry_with_guidance() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse_failed("r1", "server_error", "connection reset by the upstream"),
+            blocked("r2"),
+            answer("r3", "I can offer something else"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.requires_openai_auth = false;
+            config.model_provider.stream_max_retries = Some(5);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let (errors, answers) = turn(&test, "A REQUEST").await?;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(answers, ["I can offer something else"]);
+
+    let requests = mock.requests();
+    assert!(!requests[1].body_contains_text("content_filter_guidance"));
+    assert!(requests[2].body_contains_text("content_filter_guidance"));
+    Ok(())
+}

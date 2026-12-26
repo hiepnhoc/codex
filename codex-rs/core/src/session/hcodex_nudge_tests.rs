@@ -1,7 +1,7 @@
-use super::hcodex_line_announces_an_action;
-use super::hcodex_unfinished_turn_nudge;
-use super::strip_leaked_reasoning_tags;
-use super::strip_leaked_tool_markup;
+use super::hcodex_leaked_markup::strip_leaked_reasoning_tags;
+use super::hcodex_leaked_markup::strip_leaked_tool_markup;
+use super::hcodex_nudge::hcodex_line_announces_an_action;
+use super::hcodex_nudge::hcodex_unfinished_turn_nudge;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -148,6 +148,30 @@ fn the_earliest_leaked_marker_wins_and_a_message_that_is_only_markup_becomes_emp
     assert_eq!(
         strip_leaked_tool_markup("<|tool_calls_begin|>x"),
         Some(String::new())
+    );
+}
+
+#[test]
+fn an_answer_that_explains_the_marker_is_kept_whole() {
+    for text in [
+        "The parser drops `<|DSML|` openers. The second rule trims the text.",
+        "It looks for:\n```rust\nconst MARKER: &str = \"<|DSML|\";\n```\nand cuts there.",
+        "`<｜tool▁calls▁begin｜` and `<|tool_call_begin|` are the two spellings.",
+    ] {
+        assert_eq!(strip_leaked_tool_markup(text), None, "{text}");
+    }
+}
+
+#[test]
+fn a_leak_after_code_or_after_an_open_backtick_is_still_cut() {
+    assert_eq!(
+        strip_leaked_tool_markup("`client.py` drops `<|DSML|` too. <|DSML|function_calls"),
+        Some("`client.py` drops `<|DSML|` too.".to_string())
+    );
+    // A leak ends the message, so nothing closes the backtick before it.
+    assert_eq!(
+        strip_leaked_tool_markup("Now `foo.py\n<|DSML|function_calls>"),
+        Some("Now `foo.py".to_string())
     );
 }
 

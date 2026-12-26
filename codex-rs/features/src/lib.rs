@@ -1343,7 +1343,9 @@ pub const FEATURES: &[FeatureSpec] = &[
         audience: Audience::General,
         key: "daemon_auto_start",
         stage: Stage::Stable,
-        default_enabled: true,
+        // hcodex: on upstream. The shared server runs from OpenAI's standalone package, which a
+        // hcodex install does not have, so starting it by default only stops hcodex from opening.
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::TuiWorkspace,

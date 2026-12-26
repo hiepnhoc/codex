@@ -67,6 +67,7 @@ fn repair_envelope(input: &str) -> Cow<'_, str> {
     if trimmed.starts_with(BEGIN)
         && trimmed.trim_end().ends_with(END)
         && !has_unified_ranges(trimmed)
+        && !has_doubled_file_header(trimmed)
     {
         // The patch itself is fine. If something was wrapped around it (a Markdown fence,
         // a sentence before or after), hand the parser the patch alone.
@@ -77,20 +78,21 @@ fn repair_envelope(input: &str) -> Cow<'_, str> {
         };
     }
 
-    let body: Vec<String> = if looks_like_unified_diff(trimmed) {
+    let mut body: Vec<String> = if looks_like_unified_diff(trimmed) {
         unified_diff_to_hunks(trimmed)
     } else {
         trimmed
             .lines()
             .map(|line| line.trim_end_matches('\r'))
             .filter(|line| *line != BEGIN && *line != END)
-            .map(rewrite_context_line)
+            .map(str::to_string)
             .collect()
     };
     if body.is_empty() || !body.iter().any(|line| is_hunk_header(line)) {
         // Nothing recognizable: let the parser report the real problem.
         return Cow::Borrowed(input);
     }
+    rewrite_ranges(&mut body);
     let mut out = String::with_capacity(input.len() + 40);
     out.push_str(BEGIN);
     out.push('\n');
@@ -140,6 +142,37 @@ pub(crate) fn unchanged_update_message(input: &str) -> Option<String> {
     ))
 }
 
+/// What to tell the model when a hunk of a unified diff adds lines and shows no line of the
+/// file around them. Only its line numbers say where they go, and apply_patch does not use
+/// those: it would put the lines at the end of the file and answer "Success".
+pub(crate) fn unplaced_insertion_message(input: &str) -> Option<String> {
+    let args = codex_apply_patch::parse_patch(input).ok()?;
+    let (path, header) = args.hunks.iter().find_map(|hunk| match hunk {
+        codex_apply_patch::Hunk::UpdateFile { path, chunks, .. } => chunks
+            .iter()
+            .find_map(unplaced_insertion_header)
+            .map(|header| (path.display().to_string(), header)),
+        _ => None,
+    })?;
+    Some(format!(
+        "apply_patch applied nothing: the hunk `{header}` for `{path}` only adds lines, and line \
+         numbers are not used to find the place. Write 1 to 3 unchanged lines of the file next \
+         to the new ones, each starting with a space:\n\
+         {BEGIN}\n*** Update File: {path}\n@@\n line that is already in the file\n+new line\n{END}\n\
+         To add the lines at the end of the file, write `*** End of File` after them instead."
+    ))
+}
+
+/// The `@@ -a,b +c,d @@` header of a chunk that has nothing else to be found by.
+/// `rewrite_ranges` leaves that header only on such a chunk.
+fn unplaced_insertion_header(chunk: &codex_apply_patch::UpdateFileChunk) -> Option<String> {
+    let header = format!("@@ {}", chunk.change_context.as_deref()?);
+    let has_no_place = !chunk.is_end_of_file
+        && chunk.old_lines.iter().all(|line| line.trim().is_empty())
+        && unified_range(&header).is_some();
+    has_no_place.then_some(header)
+}
+
 fn strip_code_fence(input: &str) -> &str {
     let trimmed = input.trim();
     if !trimmed.starts_with("```") {
@@ -177,10 +210,26 @@ fn patch_between_markers(text: &str) -> &str {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Section {
+    Update,
+    Add,
+    Delete,
+}
+
+/// The section an apply_patch file header opens, and the path it names.
+fn section_of(line: &str) -> Option<(Section, &str)> {
+    [
+        ("*** Update File: ", Section::Update),
+        ("*** Add File: ", Section::Add),
+        ("*** Delete File: ", Section::Delete),
+    ]
+    .into_iter()
+    .find_map(|(prefix, section)| Some((section, line.strip_prefix(prefix)?)))
+}
+
 fn is_hunk_header(line: &str) -> bool {
-    line.starts_with("*** Add File: ")
-        || line.starts_with("*** Update File: ")
-        || line.starts_with("*** Delete File: ")
+    section_of(line).is_some()
 }
 
 /// A `--- old` line directly followed by a `+++ new` line, or a `diff --git` line.
@@ -197,31 +246,62 @@ fn looks_like_unified_diff(text: &str) -> bool {
 
 /// `@@ -12,7 +12,9 @@ def f():` carries line ranges apply_patch does not use.
 fn has_unified_ranges(text: &str) -> bool {
-    text.lines()
-        .any(|line| unified_range_context(line).is_some())
+    text.lines().any(|line| unified_range(line).is_some())
 }
 
-fn unified_range_context(line: &str) -> Option<&str> {
+/// The old and new line counts of a unified hunk header, `(7, 9)` for `@@ -12,7 +12,9 @@`.
+fn unified_range(line: &str) -> Option<(usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
-    let close = rest.find(" @@")?;
-    let ranges = &rest[..close];
+    let ranges = &rest[..rest.find(" @@")?];
     if !ranges
         .chars()
-        .all(|c| c.is_ascii_digit() || c == ',' || c == ' ' || c == '+' || c == '-')
+        .all(|c| c.is_ascii_digit() || matches!(c, ',' | ' ' | '+' | '-'))
     {
         return None;
     }
-    Some(rest[close + 3..].trim())
+    // A range without a count is one line long; one that makes no sense promises nothing.
+    let count = |range: &str| match range.trim().split_once(',') {
+        Some((_, count)) => count.trim().parse().unwrap_or(0),
+        None => 1,
+    };
+    let (old, new) = ranges.split_once('+').unwrap_or((ranges, ",0"));
+    Some((count(old), count(new)))
 }
 
 /// A unified hunk header becomes a bare `@@`: its function context usually repeats the
 /// hunk's first context line, and apply_patch would look for the chunk *after* a line that
-/// matches the `@@` text, so the chunk would miss. The hunk's own context lines locate it.
-fn rewrite_context_line(line: &str) -> String {
-    match unified_range_context(line) {
-        Some(_) => "@@".to_string(),
-        None => line.to_string(),
+/// matches the `@@` text, so the chunk would miss. The hunk's own lines locate it.
+///
+/// A hunk that only adds lines has none, and under a bare `@@` its lines would go to the end
+/// of the file. It keeps its header, so `unplaced_insertion_message` can refuse it.
+fn rewrite_ranges(body: &mut [String]) {
+    let located: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| unified_range(line).is_some() && has_a_place(&body[index + 1..]))
+        .map(|(index, _)| index)
+        .collect();
+    for index in located {
+        body[index] = "@@".to_string();
     }
+}
+
+/// Whether the hunk at the start of `lines` shows a line the file must already have, or says
+/// that it goes at the end of the file.
+fn has_a_place(lines: &[String]) -> bool {
+    for line in lines {
+        if line == "*** End of File" {
+            return true;
+        }
+        if line.starts_with("@@") || line.starts_with("*** ") {
+            return false;
+        }
+        let old_line = line.strip_prefix([' ', '-']).unwrap_or(line);
+        if !line.starts_with('+') && !line.starts_with('\\') && !old_line.trim().is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_diff_prefix(path: &str) -> &str {
@@ -232,95 +312,188 @@ fn strip_diff_prefix(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Section {
-    Update,
-    Add,
-    Delete,
+/// What a `--- old` / `+++ new` pair says: the kind of change, the file, and its new name.
+fn file_pair<'a>(old: &'a str, new: &'a str) -> (Section, &'a str, Option<&'a str>) {
+    match (strip_diff_prefix(old), strip_diff_prefix(new)) {
+        ("/dev/null", new) => (Section::Add, new, None),
+        (old, "/dev/null") => (Section::Delete, old, None),
+        (old, new) if old != new && !old.is_empty() => (Section::Update, old, Some(new)),
+        (_, new) => (Section::Update, new, None),
+    }
 }
 
-/// Turn `--- a/x` / `+++ b/x` / `@@` blocks into apply_patch hunks.
+/// Whether two spellings name one file: `a.py`, `./a.py`, `/work/a.py`.
+fn is_same_file(one: &str, other: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.trim().replace('\\', "/");
+        path.strip_prefix("./").map(str::to_string).unwrap_or(path)
+    };
+    let (one, other) = (plain(one), plain(other));
+    one == other || one.ends_with(&format!("/{other}")) || other.ends_with(&format!("/{one}"))
+}
+
+/// Some models write both headers for one file: `*** Update File: a.py`, then `--- a/a.py` and
+/// `+++ b/a.py`. The parser reads the second as a new section and calls the first one empty.
+fn has_doubled_file_header(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    lines.windows(3).any(|lines| {
+        let (Some((section, path)), Some(old), Some(new)) = (
+            section_of(lines[0]),
+            lines[1].strip_prefix("--- "),
+            lines[2].strip_prefix("+++ "),
+        ) else {
+            return false;
+        };
+        let (kind, file, _) = file_pair(old, new);
+        kind == section && is_same_file(path, file)
+    })
+}
+
+/// Push the header lines for a `--- old` / `+++ new` pair, less what the header right above it
+/// already said.
+fn push_file_header(out: &mut Vec<String>, old: &str, new: &str) -> Section {
+    let (section, file, new_name) = file_pair(old, new);
+    let is_move = |line: &String| line.starts_with("*** Move to: ");
+    let has_move = out.last().is_some_and(is_move);
+    let header_above = out.iter().rev().find(|line| !is_move(line));
+    let is_repeated = header_above
+        .and_then(|line| section_of(line))
+        .is_some_and(|(kind, path)| kind == section && is_same_file(path, file));
+    if !is_repeated {
+        out.push(match section {
+            Section::Update => format!("*** Update File: {file}"),
+            Section::Add => format!("*** Add File: {file}"),
+            Section::Delete => format!("*** Delete File: {file}"),
+        });
+    }
+    if let Some(new_name) = new_name
+        && !(is_repeated && has_move)
+    {
+        out.push(format!("*** Move to: {new_name}"));
+    }
+    section
+}
+
+/// Whether the hunk goes on after a line without a prefix: more of its lines come before the
+/// next header.
+fn hunk_goes_on(rest: &[&str]) -> bool {
+    for (index, line) in rest.iter().enumerate() {
+        let is_file_pair = line.starts_with("--- ")
+            && rest
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("+++ "));
+        if is_file_pair
+            || line.starts_with("@@")
+            || line.starts_with("*** ")
+            || line.starts_with("diff --git ")
+        {
+            return false;
+        }
+        if line.starts_with([' ', '+', '-']) && !line.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Turn `--- a/x` / `+++ b/x` / `@@` blocks into apply_patch hunks. Unified `@@` lines are kept
+/// as they are; `rewrite_ranges` deals with them.
+///
+/// A line without a prefix is either context that lost its space or prose. Dropping context
+/// is not harmless: a hunk that is left with less of it can match another place in the file.
+/// So it is context while the counts of the `@@` line have room for it, or while the hunk
+/// goes on after it.
 fn unified_diff_to_hunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut old_path: Option<&str> = None;
     let mut section = Section::Update;
+    let mut in_file = false;
+    let mut in_hunk = false;
+    // Old and new lines the open hunk still has to show, by the counts of its `@@` line.
+    let mut owed = (0_usize, 0_usize);
     let lines: Vec<&str> = text.lines().map(|raw| raw.trim_end_matches('\r')).collect();
     for (index, line) in lines.iter().copied().enumerate() {
-        if line.starts_with("diff --git ")
-            || line.starts_with("index ")
-            || line.starts_with("\\ No newline")
-        {
+        let rest = &lines[index + 1..];
+        if line == BEGIN || line == END || line.starts_with("\\ No newline") {
             continue;
         }
-        if line == BEGIN || line == END {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            owed = (0, 0);
+            continue;
+        }
+        if line.starts_with("index ") && !in_hunk {
             continue;
         }
         // File headers come as a pair. On its own, `--- x` is a removed line that reads
         // `-- x` (a SQL or Lua comment) and `+++ x` an added line that reads `++ x`.
         if let Some(path) = line.strip_prefix("--- ")
-            && lines
-                .get(index + 1)
-                .is_some_and(|next| next.starts_with("+++ "))
+            && rest.first().is_some_and(|next| next.starts_with("+++ "))
         {
             old_path = Some(path);
             continue;
         }
-        if let Some(path) = line.strip_prefix("+++ ")
-            && old_path.is_some()
+        if let Some(new) = line.strip_prefix("+++ ")
+            && let Some(old) = old_path.take()
         {
-            let new = strip_diff_prefix(path);
-            let old = old_path.take().map(strip_diff_prefix);
-            section = Section::Update;
-            match (old, new) {
-                (Some("/dev/null"), new) => {
-                    out.push(format!("*** Add File: {new}"));
-                    section = Section::Add;
-                }
-                (Some(old), "/dev/null") => {
-                    out.push(format!("*** Delete File: {old}"));
-                    section = Section::Delete;
-                }
-                (Some(old), new) if old != new && !old.is_empty() => {
-                    out.push(format!("*** Update File: {old}"));
-                    out.push(format!("*** Move to: {new}"));
-                }
-                (_, new) => out.push(format!("*** Update File: {new}")),
-            }
+            section = push_file_header(&mut out, old, new);
+            in_file = true;
+            in_hunk = false;
+            owed = (0, 0);
             continue;
         }
-        if unified_range_context(line).is_some() {
+        if let Some((kind, _)) = section_of(line) {
+            section = kind;
+            in_file = true;
+            in_hunk = false;
+            owed = (0, 0);
+            out.push(line.to_string());
+            continue;
+        }
+        if line.starts_with("*** ") || line.starts_with("@@") {
+            if line.starts_with("@@") {
+                in_hunk = true;
+                owed = unified_range(line).unwrap_or((0, 0));
+            }
             if section == Section::Update {
-                out.push("@@".to_string());
+                out.push(line.to_string());
             }
             continue;
         }
         match section {
+            Section::Update => {}
             Section::Add => {
                 if line.starts_with('+') {
+                    owed.1 = owed.1.saturating_sub(1);
+                    out.push(line.to_string());
+                } else if line.trim().is_empty() {
+                    // A blank line of the new file, unless the file ends here.
+                    let next = rest.iter().find(|next| !next.trim().is_empty());
+                    if next.is_some_and(|next| next.starts_with('+')) {
+                        owed.1 = owed.1.saturating_sub(1);
+                        out.push("+".to_string());
+                    }
+                } else if owed.1 > 0 {
+                    // A line the counts promise, without its `+`. The parser refuses it, which
+                    // is better than a new file with a line missing.
                     out.push(line.to_string());
                 }
                 continue;
             }
             // A deleted file's old lines carry nothing apply_patch needs.
-            Section::Delete if !is_hunk_header(line) => continue,
-            _ => {}
+            Section::Delete => continue,
         }
-        if line.starts_with('+')
-            || line.starts_with('-')
-            || line.starts_with(' ')
-            || line.starts_with("@@")
-            || line.is_empty()
-        {
-            // An empty line inside a hunk is an empty context line.
-            out.push(if line.is_empty() {
-                " ".to_string()
-            } else {
-                line.to_string()
-            });
-        } else if is_hunk_header(line) || line.starts_with("*** ") {
+        let has_room = owed.0 > 0 && owed.1 > 0;
+        if !line.starts_with('+') {
+            owed.0 = owed.0.saturating_sub(1);
+        }
+        if !line.starts_with('-') {
+            owed.1 = owed.1.saturating_sub(1);
+        }
+        if line.starts_with([' ', '+', '-']) {
             out.push(line.to_string());
-        } else {
-            // Prose between hunks (a model explaining itself): drop it.
+        } else if in_file && (has_room || hunk_goes_on(rest)) {
+            out.push(format!(" {line}"));
         }
     }
     // Trailing empty context lines added for a blank line at the end of the text are harmless

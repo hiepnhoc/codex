@@ -1,4 +1,5 @@
 use pretty_assertions::assert_eq;
+use serde_json::json;
 
 use super::*;
 
@@ -566,4 +567,296 @@ fn a_provider_list_with_duplicate_ids_yields_each_model_once() {
     assert_eq!(slugs.iter().filter(|slug| **slug == "a").count(), 1);
     assert_eq!(slugs.len(), 2);
     assert!(models_from_openai_list(Vec::new(), "P").is_empty());
+}
+
+fn slugs(models: &[ModelInfo]) -> Vec<&str> {
+    models.iter().map(|model| model.slug.as_str()).collect()
+}
+
+/// A row of a Codex catalog with every field that has no default.
+fn native_row(slug: &str) -> Value {
+    json!({
+        "slug": slug,
+        "base_instructions": "You are a coding agent.",
+        "display_name": slug,
+        "description": null,
+        "supported_reasoning_levels": [],
+        "shell_type": "shell_command",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": 0,
+        "upgrade": null,
+        "support_verbosity": false,
+        "default_verbosity": null,
+        "apply_patch_tool_type": null,
+        "truncation_policy": {"mode": "bytes", "limit": 10_000},
+        "context_window": 64_000,
+        "experimental_supported_tools": [],
+    })
+}
+
+#[test]
+fn one_odd_row_does_not_cost_the_rest_of_the_list() {
+    let body = json!({"object": "list", "data": [
+        {"id": "plain"},
+        {"id": "text-size", "context_window": "131072"},
+        {"id": "odd-fields", "owned_by": 7, "context_window": {}, "input_modalities": "text",
+         "modalities": ["text", "image"]},
+        {"name": "no-id"},
+        {"id": ""},
+        "just-text",
+        null,
+        {"id": "last", "owned_by": "lab", "modalities": {"input": ["text"]}},
+    ]});
+    let models = models_from_body(&body, "P").expect("the list is read");
+
+    assert_eq!(slugs(&models), ["plain", "text-size", "odd-fields", "last"]);
+    assert_eq!(models[1].context_window, Some(131_072));
+    // A field in an unknown shape counts as absent.
+    assert_eq!(models[2].context_window, models[0].context_window);
+    assert_eq!(models[2].input_modalities, models[0].input_modalities);
+    assert_eq!(models[2].description.as_deref(), Some("via P"));
+    assert_eq!(models[3].description.as_deref(), Some("via P (lab)"));
+    assert_eq!(models[3].input_modalities, vec![InputModality::Text]);
+}
+
+#[test]
+fn a_bare_array_and_an_empty_provider_are_lists_too() {
+    let bare = models_from_body(&json!([{"id": "a"}, {"id": "b"}]), "P").expect("a bare array");
+    assert_eq!(slugs(&bare), ["a", "b"]);
+    for body in [
+        json!({"object": "list", "data": null}),
+        json!({"data": []}),
+        json!({"models": []}),
+        json!([]),
+    ] {
+        let models = models_from_body(&body, "P").expect("no models is not an error");
+        assert!(models.is_empty(), "{body}");
+    }
+    // An answer that is no list at all is still an error, not an empty provider.
+    for body in [
+        json!({"error": {"message": "who are you"}}),
+        json!({"data": "soon"}),
+        json!("ok"),
+    ] {
+        assert!(models_from_body(&body, "P").is_err(), "{body}");
+    }
+}
+
+#[test]
+fn a_codex_catalog_is_taken_row_by_row() {
+    let body = json!({"models": [native_row("a"), {"slug": "half"}, native_row("b")]});
+    let models = models_from_body(&body, "P").expect("a Codex catalog");
+    assert_eq!(slugs(&models), ["a", "b"]);
+    // The provider's own metadata stays.
+    assert_eq!(models[0].context_window, Some(64_000));
+    assert_eq!(models[0].apply_patch_tool_type, None);
+
+    // `models` with OpenAI-style rows: an ordinary list under another name.
+    let models = models_from_body(&json!({"models": [{"id": "c"}]}), "P").expect("a list");
+    assert_eq!(slugs(&models), ["c"]);
+}
+
+#[test]
+fn a_codex_catalog_without_prompts_still_lists_its_models() {
+    let mut row = native_row("a");
+    row.as_object_mut()
+        .expect("an object")
+        .remove("base_instructions");
+    let models = models_from_body(&json!({"models": [row]}), "P").expect("a list");
+    assert_eq!(slugs(&models), ["a"]);
+    // Treated as any other listed model: the harness's own prompt and tools, its context size.
+    assert_eq!(models[0].context_window, Some(64_000));
+    assert_eq!(
+        models[0].apply_patch_tool_type,
+        models_from_body(&json!([{"id": "a"}]), "P").expect("a list")[0].apply_patch_tool_type
+    );
+}
+
+#[test]
+fn a_list_that_names_no_model_is_an_error_and_an_empty_one_is_not() {
+    let error = models_from_body(&json!({"data": [{"name": "x"}, 7]}), "P")
+        .expect_err("rows without an id")
+        .to_string();
+    assert!(error.contains("none of the 2 rows"), "{error}");
+    assert!(
+        models_from_body(&json!({"data": []}), "P")
+            .expect("a provider without models")
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_context_size_is_read_under_each_name_in_use() {
+    for (row, expected) in [
+        (json!({"context_window": 200_000}), Some(200_000)),
+        (json!({"context_length": 131_072}), Some(131_072)),
+        (json!({"max_model_len": 32_768}), Some(32_768)),
+        (json!({"max_context_length": 8_192}), Some(8_192)),
+        (
+            json!({"top_provider": {"context_length": 163_840}}),
+            Some(163_840),
+        ),
+        (json!({"context_length": " 65536 "}), Some(65_536)),
+        (json!({"context_length": 128_000.0}), Some(128_000)),
+        // The first name that has a usable size wins.
+        (
+            json!({"context_length": 2, "context_window": 1, "max_model_len": 40_000,
+                   "top_provider": {"context_length": 50_000}}),
+            Some(40_000),
+        ),
+        (
+            json!({"context_window": 100_000, "context_length": 200_000}),
+            Some(100_000),
+        ),
+        // Placeholders, not limits.
+        (json!({"context_window": 0}), None),
+        (json!({"context_window": -1}), None),
+        (json!({"context_window": 1e300}), None),
+        (json!({"context_window": i64::MAX}), None),
+        (json!({"context_window": "big"}), None),
+        (json!({"context_window": null, "top_provider": null}), None),
+        (json!({}), None),
+    ] {
+        assert_eq!(context_window_from_row(&row), expected, "{row}");
+    }
+}
+
+fn endpoint_for(info: ModelProviderInfo) -> LocalProxyModelsEndpoint {
+    LocalProxyModelsEndpoint::new(
+        ModelProviderInfo {
+            name: "Proxy".to_string(),
+            ..info
+        },
+        /*auth_manager*/ None,
+    )
+}
+
+#[test]
+fn a_provider_without_a_base_url_is_listed_where_its_requests_go() {
+    let endpoint = endpoint_for(ModelProviderInfo::default());
+    assert_eq!(
+        endpoint
+            .api_provider()
+            .expect("provider")
+            .url_for_path("models"),
+        "https://api.openai.com/v1/models"
+    );
+    // The list of the local proxy, cached earlier, is not its list.
+    let local = endpoint_for(ModelProviderInfo {
+        base_url: Some(codex_model_provider_info::LOCAL_PROXY_DEFAULT_BASE_URL.to_string()),
+        ..Default::default()
+    });
+    assert_ne!(endpoint.catalog_identity(), local.catalog_identity());
+}
+
+#[test]
+fn everything_that_can_change_the_list_changes_the_cache_identity() {
+    use codex_protocol::config_types::ModelProviderAuthInfo;
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
+    let base = || ModelProviderInfo {
+        base_url: Some("https://proxy.example/v1".to_string()),
+        ..Default::default()
+    };
+    let command = |arg: &str| ModelProviderInfo {
+        auth: Some(ModelProviderAuthInfo {
+            command: "token-fetcher".to_string(),
+            args: vec![arg.into()],
+            timeout_ms: NonZeroU64::new(5_000).expect("non-zero timeout"),
+            refresh_interval_ms: 300_000,
+            cwd: std::env::current_dir()
+                .expect("current directory")
+                .try_into()
+                .expect("absolute current directory"),
+        }),
+        ..base()
+    };
+    let env_key = |name: &str| ModelProviderInfo {
+        env_key: Some(name.to_string()),
+        ..base()
+    };
+    let header = |name: &str, value: &str| ModelProviderInfo {
+        http_headers: Some(HashMap::from([(name.to_string(), value.into())])),
+        ..base()
+    };
+    let env_header = |variable: &str| ModelProviderInfo {
+        env_http_headers: Some(HashMap::from([(
+            "x-team".to_string(),
+            variable.to_string(),
+        )])),
+        ..base()
+    };
+    let query = |value: &str| ModelProviderInfo {
+        query_params: Some(HashMap::from([("key".to_string(), value.into())])),
+        ..base()
+    };
+
+    let identities: Vec<String> = [
+        base(),
+        ModelProviderInfo {
+            base_url: Some("https://proxy.example/v2".to_string()),
+            ..Default::default()
+        },
+        env_key("HCODEX_TEST_UNSET_KEY_A"),
+        env_key("HCODEX_TEST_UNSET_KEY_B"),
+        command("account-a"),
+        command("account-b"),
+        header("x-api-key", "secret-one"),
+        header("x-api-key", "secret-two"),
+        header("x-other", "secret-one"),
+        env_header("HCODEX_TEST_UNSET_HEADER_A"),
+        env_header("HCODEX_TEST_UNSET_HEADER_B"),
+        query("secret-one"),
+        query("secret-two"),
+    ]
+    .into_iter()
+    .map(|info| endpoint_for(info).catalog_identity())
+    .collect();
+
+    let distinct: std::collections::HashSet<&String> = identities.iter().collect();
+    assert_eq!(distinct.len(), identities.len(), "{identities:#?}");
+    for identity in &identities {
+        assert!(!identity.contains("secret"), "{identity}");
+    }
+}
+
+#[test]
+fn the_cache_identity_does_not_depend_on_the_order_of_the_headers() {
+    let identity = || {
+        // Each map has its own iteration order.
+        let headers = (0..16)
+            .map(|index| (format!("x-header-{index}"), format!("{index}").into()))
+            .collect();
+        endpoint_for(ModelProviderInfo {
+            http_headers: Some(headers),
+            ..Default::default()
+        })
+        .catalog_identity()
+    };
+    let first = identity();
+    for _ in 0..8 {
+        assert_eq!(identity(), first);
+    }
+}
+
+#[test]
+fn an_unlisted_model_is_treated_like_a_listed_one() {
+    let endpoint = endpoint_for(ModelProviderInfo::default());
+    let unlisted = endpoint.unlisted_model_info("glm-5").expect("metadata");
+    let listed = model_info_for("glm-5", None, 99, "Proxy", &ProxyModelMetadata::default());
+    assert_eq!(unlisted, listed);
+
+    // An id that names its effort: asking it for another one would contradict the name.
+    let folded = endpoint
+        .unlisted_model_info("claude-opus-5-effort-high")
+        .expect("metadata");
+    assert_eq!(folded.default_reasoning_level, Some(ReasoningEffort::High));
+    assert_eq!(folded.supported_reasoning_levels.len(), 1);
+    // `v2` is not an effort, only a name that looks like one.
+    let named = endpoint
+        .unlisted_model_info("deep-effort-v2")
+        .expect("metadata");
+    assert_eq!(named.default_reasoning_level, Some(ReasoningEffort::Medium));
 }

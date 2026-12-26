@@ -272,32 +272,43 @@ pub(crate) mod spawn_tool_spec {
 
     /// Builds the spawn-agent tool description text from built-in and configured roles.
     pub(crate) fn build(user_defined_agent_roles: &BTreeMap<String, AgentRoleConfig>) -> String {
+        hcodex_build(user_defined_agent_roles, /*names_providers*/ false)
+    }
+
+    /// hcodex: `names_providers` says whether a role's `model_provider` is used (feature
+    /// `agent_role_provider`). Otherwise the agent runs on the parent's provider, and a
+    /// description that names another one would send the model to a role for the wrong reason.
+    pub(crate) fn hcodex_build(
+        user_defined_agent_roles: &BTreeMap<String, AgentRoleConfig>,
+        names_providers: bool,
+    ) -> String {
         let built_in_roles = built_in::configs();
-        build_from_configs(built_in_roles, user_defined_agent_roles)
+        build_from_configs(built_in_roles, user_defined_agent_roles, names_providers)
     }
 
     // This function is not inlined for testing purpose.
     fn build_from_configs(
         built_in_roles: &BTreeMap<String, AgentRoleConfig>,
         user_defined_roles: &BTreeMap<String, AgentRoleConfig>,
+        names_providers: bool,
     ) -> String {
         let mut seen = BTreeSet::new();
         let mut formatted_roles = Vec::new();
         for (name, declaration) in user_defined_roles {
             if seen.insert(name.as_str()) {
-                formatted_roles.push(format_role(name, declaration));
+                formatted_roles.push(format_role(name, declaration, names_providers));
             }
         }
         for (name, declaration) in built_in_roles {
             if seen.insert(name.as_str()) {
-                formatted_roles.push(format_role(name, declaration));
+                formatted_roles.push(format_role(name, declaration, names_providers));
             }
         }
 
         format!("Available roles:\n{}", formatted_roles.join("\n"))
     }
 
-    fn format_role(name: &str, declaration: &AgentRoleConfig) -> String {
+    fn format_role(name: &str, declaration: &AgentRoleConfig, names_providers: bool) -> String {
         if let Some(description) = &declaration.description {
             let locked_settings_note = declaration
                 .config_file
@@ -317,6 +328,7 @@ pub(crate) mod spawn_tool_spec {
                         .and_then(TomlValue::as_str);
                     let provider_note = role_toml
                         .get("model_provider")
+                        .filter(|_| names_providers)
                         .and_then(TomlValue::as_str)
                         .map(|provider| format!(" (provider `{provider}`)"))
                         .unwrap_or_default();

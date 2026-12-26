@@ -19,4 +19,5 @@ workspace = true
 
 [lib]
 doctest = false
-test = false
+# hcodex: upstream has no tests here and sets `test = false`; with it the tests of
+# `retry/hcodex_rate_limit.rs` are skipped without a word.

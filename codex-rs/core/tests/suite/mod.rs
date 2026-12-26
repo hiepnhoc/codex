@@ -127,6 +127,7 @@ mod guardian_review_cancellation;
 #[cfg(not(target_os = "windows"))]
 mod guardian_subagent_authorization;
 mod hcodex_blocked_turn;
+mod hcodex_nudge;
 mod hcodex_overload_retry;
 #[cfg(not(target_os = "windows"))]
 mod hooks;

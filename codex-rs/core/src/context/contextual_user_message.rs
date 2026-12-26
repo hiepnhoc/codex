@@ -6,6 +6,7 @@ use codex_protocol::models::ResponseItem;
 use super::AgentMessageBoardNotification;
 use super::ContextualUserFragment;
 use super::GuardianRetainedInstructions;
+use super::HcodexNudge;
 use super::InternalModelContextFragment;
 use super::RecommendedPluginsInstructions;
 use super::SubagentNotification;
@@ -31,6 +32,7 @@ const CONTEXTUAL_USER_FRAGMENT_MATCHERS: &[fn(&str) -> bool] = &[
     // compatibility for user-role recommendation messages in existing rollouts
     RecommendedPluginsInstructions::matches_text,
     is_legacy_warning,
+    HcodexNudge::matches_text,
 ];
 
 // Older rollouts stored these harness warnings as user messages.
@@ -68,6 +70,7 @@ pub(crate) fn is_user_authorization_message(item: &ResponseItem) -> bool {
         return false;
     };
     role == "user"
+        && !HcodexNudge::is_unmarked(item)
         && internal_chat_message_metadata_passthrough
             .as_ref()
             .and_then(|metadata| metadata.content_item_kinds.as_ref())

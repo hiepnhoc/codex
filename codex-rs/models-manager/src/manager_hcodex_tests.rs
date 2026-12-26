@@ -114,3 +114,75 @@ instructions = "Model-specific prompt"
         "Explicit prompt"
     );
 }
+
+#[tokio::test]
+async fn both_ways_to_list_the_models_use_the_entry_of_the_current_provider() {
+    let directory = tempdir().expect("temp dir");
+    let overrides_path = directory.path().join(crate::MODEL_OVERRIDES_FILE);
+    std::fs::write(
+        &overrides_path,
+        r#"
+[models."model-a"]
+input_modalities = ["text"]
+supported_reasoning_efforts = ["low", "medium", "high"]
+
+[providers.cliproxy.models."model-a"]
+supported_reasoning_efforts = ["high", "xhigh"]
+"#,
+    )
+    .expect("write model overrides");
+    let model_overrides =
+        crate::ModelOverrides::load_optional(&overrides_path).expect("load model overrides");
+    let manager = static_manager_for_tests(ModelsResponse {
+        models: vec![remote_model("model-a", "Model A", /*priority*/ 0)],
+    });
+
+    for (provider, efforts, default) in [
+        (
+            Some("cliproxy"),
+            vec![ReasoningEffort::High, ReasoningEffort::XHigh],
+            // The catalogue says medium, which this provider does not take.
+            ReasoningEffort::High,
+        ),
+        (
+            Some("another"),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            ReasoningEffort::Medium,
+        ),
+    ] {
+        let config = ModelsManagerConfig {
+            model_provider_id: provider.map(str::to_string),
+            model_overrides: model_overrides.clone(),
+            ..Default::default()
+        };
+        let listed = manager
+            .list_models_with_config(
+                RefreshStrategy::Offline,
+                DEFAULT_HTTP_CLIENT_FACTORY,
+                &config,
+            )
+            .await;
+        let listed_now = manager
+            .try_list_models_with_config(&config)
+            .expect("nobody holds the catalogue");
+        for models in [listed, listed_now] {
+            let model = models.first().expect("the model is listed");
+            assert_eq!(
+                model
+                    .supported_reasoning_efforts
+                    .iter()
+                    .map(|preset| preset.effort.clone())
+                    .collect::<Vec<_>>(),
+                efforts,
+                "{provider:?}"
+            );
+            assert_eq!(model.default_reasoning_effort, default, "{provider:?}");
+            // From the table for every provider.
+            assert_eq!(model.input_modalities, vec![InputModality::Text]);
+        }
+    }
+}

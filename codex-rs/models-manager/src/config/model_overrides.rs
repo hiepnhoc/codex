@@ -218,6 +218,18 @@ impl ModelMetadataOverride {
                     effort,
                 })
                 .collect();
+            // The default may come from elsewhere than this list: from the catalogue, or from
+            // the other of the two tables. It is what gets sent when no effort is chosen, so
+            // it cannot stay one that this file says the model does not have.
+            if let Some(default) = &model.default_reasoning_level
+                && !model
+                    .supported_reasoning_levels
+                    .iter()
+                    .any(|preset| preset.effort == *default)
+            {
+                model.default_reasoning_level =
+                    nearest_effort(default, &model.supported_reasoning_levels);
+            }
         }
         if let Some(input_modalities) = self.input_modalities {
             model.input_modalities = input_modalities;
@@ -228,6 +240,37 @@ impl ModelMetadataOverride {
                 .get_or_insert_with(empty_model_messages);
             messages.instructions_template = Some(instructions.into());
         }
+    }
+}
+
+/// The supported effort closest to `wanted`, the lower one of two that are equally close. An
+/// effort without a place on the scale is only taken when there is nothing else.
+fn nearest_effort(
+    wanted: &ReasoningEffort,
+    supported: &[ReasoningEffortPreset],
+) -> Option<ReasoningEffort> {
+    let wanted = effort_rank(wanted);
+    supported
+        .iter()
+        .map(|preset| &preset.effort)
+        .min_by_key(|effort| match (wanted, effort_rank(effort)) {
+            (Some(wanted), Some(rank)) => (wanted.abs_diff(rank), rank),
+            _ => (u8::MAX, u8::MAX),
+        })
+        .cloned()
+}
+
+fn effort_rank(effort: &ReasoningEffort) -> Option<u8> {
+    match effort {
+        ReasoningEffort::None => Some(0),
+        ReasoningEffort::Minimal => Some(1),
+        ReasoningEffort::Low => Some(2),
+        ReasoningEffort::Medium => Some(3),
+        ReasoningEffort::High => Some(4),
+        ReasoningEffort::XHigh => Some(5),
+        ReasoningEffort::Max => Some(6),
+        ReasoningEffort::Ultra => Some(7),
+        ReasoningEffort::Persistent | ReasoningEffort::Custom(_) => None,
     }
 }
 

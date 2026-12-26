@@ -210,3 +210,81 @@ fn hcodex_only_filter_blocks_and_unanswered_messages_are_set_aside() {
     // Half-done work and no sign of the filter: probably an outage, keep it.
     assert_eq!(classify(&empty, &[user, tool], &[]), None);
 }
+
+/// The tool ran in the background, and its output came in after the turn was marked. Its call is
+/// gone, and an output without its call is refused by the provider.
+#[test]
+fn hcodex_an_output_goes_with_its_call_even_when_it_comes_after_the_marker() {
+    let custom_call = item(
+        "a",
+        serde_json::json!({ "type": "custom_tool_call", "name": "apply_patch", "input": "x", "call_id": "2" }),
+    );
+    let custom_output = item(
+        "a",
+        serde_json::json!({ "type": "custom_tool_call_output", "call_id": "2", "output": "done" }),
+    );
+    let [first_call, first_output] = call("a", "1");
+    let [kept_call, kept_output] = call("b", "3");
+    let mut items = vec![
+        message("a", "user", "do it"),
+        first_call,
+        custom_call,
+        own_marker("a"),
+        first_output,
+        custom_output,
+        message("b", "user", "next"),
+        kept_call,
+        kept_output,
+    ];
+    remove_blocked_turns(&mut items);
+    assert_eq!(
+        texts(&items),
+        ["<hcodex_blocked_turn>", "next", "call 3", "output 3"]
+    );
+}
+
+/// A turn that compacted before it was blocked: the summary is all that is left of the turns
+/// before it.
+#[test]
+fn hcodex_a_compaction_summary_inside_a_blocked_turn_stays() {
+    let summary = format!("{}\nwhat happened before", crate::compact::SUMMARY_PREFIX);
+    let first_line = summary.lines().next().unwrap_or_default().to_string();
+    let mut items = vec![
+        message("a", "user", &summary),
+        message("a", "user", "do it"),
+        message("a", "assistant", "working"),
+        own_marker("a"),
+    ];
+    remove_blocked_turns(&mut items);
+    assert_eq!(
+        texts(&items),
+        [first_line, "<hcodex_blocked_turn>".to_string()]
+    );
+}
+
+/// A nudge is no user message, but it quotes the turn it was sent in.
+#[test]
+fn hcodex_a_nudge_goes_with_its_blocked_turn() {
+    let nudge = |turn: &str| {
+        note(
+            turn,
+            HcodexNudge {
+                text:
+                    "[hcodex] Your last reply ended with \"Let me do it:\" and no action followed."
+                        .into(),
+            },
+        )
+    };
+    let mut items = vec![
+        message("a", "user", "do it"),
+        nudge("a"),
+        own_marker("a"),
+        message("b", "user", "next"),
+        nudge("b"),
+    ];
+    remove_blocked_turns(&mut items);
+    let left = texts(&items);
+    assert_eq!(&left[..2], ["<hcodex_blocked_turn>", "next"]);
+    assert_eq!(left.len(), 3);
+    assert!(left[2].starts_with("[hcodex]"), "{left:?}");
+}

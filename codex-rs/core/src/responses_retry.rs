@@ -90,8 +90,15 @@ pub(crate) struct ResponsesStreamRetryState {
     retries: u64,
     connection_retries: u64,
     connection_retry_delay: Duration,
+    /// hcodex: apart from `retries`, so that a dropped stream before the block does not use up
+    /// the one attempt the guidance gets.
+    hcodex_content_filter_retries: u64,
 }
 
+/// hcodex: a third-party provider's refusal that clears by itself and that nothing has retried
+/// yet. An error that came as an HTTP response is out: the request layer has already spent
+/// `request_max_retries` on it. That covers every `UsageLimitReached` built today; the arm is
+/// here for one that would come inside a stream.
 pub(crate) fn is_transient_provider_capacity_error(
     err: &CodexErr,
     turn_context: &TurnContext,
@@ -115,6 +122,7 @@ impl Default for ResponsesStreamRetryState {
             retries: 0,
             connection_retries: 0,
             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
+            hcodex_content_filter_retries: 0,
         }
     }
 }
@@ -156,11 +164,12 @@ pub(crate) async fn handle_response_stream_error(
         // hcodex: the guidance gets one chance; more attempts resend the same blocked history.
         if crate::hcodex_blocked_turn::content_filter_retries_exhausted(
             &err,
-            retry_state.retries,
+            retry_state.hcodex_content_filter_retries,
             turn_context.provider.info().requires_openai_auth,
         ) {
             return Err(err);
         }
+        retry_state.hcodex_content_filter_retries += 1;
     }
     let (operation, phase) = match request {
         ResponsesStreamRequest::Sampling => (RetryOperation::Sampling, None),

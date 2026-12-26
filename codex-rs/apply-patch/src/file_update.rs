@@ -45,7 +45,8 @@ pub(crate) async fn derive_new_contents_from_chunks(
     let path_text = path.inferred_native_path_string();
     let mut source_file = SourceFile::parse(&original_contents);
     let original_lines = source_file.line_texts();
-    let replacements = compute_replacements(&original_lines, &path_text, chunks)?;
+    let (replacements, _) =
+        compute_replacements(&original_lines, &path_text, chunks, /*start*/ 0)?;
     source_file.apply_replacements(&replacements);
     let new_contents = source_file.into_contents();
     Ok(AppliedPatch {
@@ -57,13 +58,17 @@ pub(crate) async fn derive_new_contents_from_chunks(
 /// Compute a list of replacements needed to transform `original_lines` into the
 /// new lines, given the patch `chunks`. Each replacement is returned as
 /// `(start_index, old_len, new_lines)`.
-fn compute_replacements(
+///
+/// hcodex: the search begins at line `start`, and the line where a next chunk would begin is
+/// returned too, so `hcodex_relax` can place a file's chunks one at a time.
+pub(crate) fn compute_replacements(
     original_lines: &[String],
     path: &str,
     chunks: &[UpdateFileChunk],
-) -> std::result::Result<Vec<Replacement>, ApplyPatchError> {
+    start: usize,
+) -> std::result::Result<(Vec<Replacement>, usize), ApplyPatchError> {
     let mut replacements: Vec<Replacement> = Vec::new();
-    let mut line_index: usize = 0;
+    let mut line_index: usize = start;
 
     for chunk in chunks {
         // hcodex: where this chunk's search begins, for a `@@` line written as a label.
@@ -77,9 +82,11 @@ fn compute_replacements(
                 line_index,
                 /*eof*/ false,
             )
-            // hcodex: a header that is only a part of its line (see the helper).
+            // hcodex: a header that is only a part of its line (see the helper). Not for a chunk
+            // of `+` lines alone: those go to the end of the file, whatever the header says.
             .or_else(|| {
                 crate::hcodex_locate::context_by_part(original_lines, ctx_line, line_index)
+                    .filter(|_| !chunk.old_lines.is_empty())
             }) {
                 line_index = idx + 1;
             } else {
@@ -135,12 +142,23 @@ fn compute_replacements(
 
         // hcodex: the lines are at or above the `@@` line instead of below it (see the helper).
         if found.is_none() && chunk.change_context.is_some() && !chunk.is_end_of_file {
-            found = crate::hcodex_locate::at_or_above_context(
-                original_lines,
-                pattern,
-                hcodex_chunk_start,
-                line_index,
-            );
+            let at_or_above = |lines: &[String]| {
+                crate::hcodex_locate::at_or_above_context(
+                    original_lines,
+                    lines,
+                    hcodex_chunk_start,
+                    line_index,
+                )
+            };
+            // With the empty last line that was dropped above, when it is there: a blank line
+            // the patch removes would otherwise stay in the file without a word.
+            found = at_or_above(&chunk.old_lines);
+            if found.is_some() {
+                pattern = &chunk.old_lines;
+                new_slice = &chunk.new_lines;
+            } else {
+                found = at_or_above(pattern);
+            }
         }
 
         if let Some(start_idx) = found {
@@ -186,7 +204,7 @@ fn compute_replacements(
 
     replacements.sort_by_key(|(index, _, _)| *index);
 
-    Ok(replacements)
+    Ok((replacements, line_index))
 }
 
 /// Intended result of a file update for apply_patch.

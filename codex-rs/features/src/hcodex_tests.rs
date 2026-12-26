@@ -97,3 +97,18 @@ fn skill_descriptions_stay_in_the_list_sent_to_the_model() {
         Some(Feature::OmitSkillDescriptions)
     );
 }
+
+/// Upstream starts a shared background server from OpenAI's standalone package. A hcodex
+/// install has no such package, so with this on hcodex exits before its first screen.
+#[test]
+fn the_shared_background_server_is_opt_in() {
+    let mut features = Features::with_defaults();
+    assert!(!features.enabled(Feature::DaemonAutoStart));
+    assert_eq!(
+        feature_for_key("daemon_auto_start"),
+        Some(Feature::DaemonAutoStart)
+    );
+
+    features.apply_map(&BTreeMap::from([("daemon_auto_start".to_string(), true)]));
+    assert!(features.enabled(Feature::DaemonAutoStart));
+}

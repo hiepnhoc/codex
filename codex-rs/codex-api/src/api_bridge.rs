@@ -403,6 +403,10 @@ const CLOUDFLARE_BLOCKED_MESSAGE: &str =
 #[path = "api_bridge_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "api_bridge_hcodex_tests.rs"]
+mod hcodex_tests;
+
 fn api_error_user_message(status: http::StatusCode, body: &str) -> Option<String> {
     if status == http::StatusCode::FORBIDDEN
         && body.contains("Cloudflare")

@@ -110,6 +110,13 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
         false
     }
 
+    /// hcodex: metadata for a model that is not in this provider's catalog, or for any model
+    /// while the catalog could not be fetched. `None` leaves it to the generic fallback, whose
+    /// prompt and tools are made for OpenAI's models.
+    fn unlisted_model_info(&self, _slug: &str) -> Option<ModelInfo> {
+        None
+    }
+
     /// Determines whether this provider uses API key auth to fetch the model catalog.
     fn uses_api_key_auth(&self, login: Option<AuthMode>) -> bool {
         self.has_provider_api_key() || login == Some(AuthMode::ApiKey)
@@ -846,6 +853,15 @@ impl ModelsManager for OpenAiModelsManager {
                 (auth.uses_codex_backend() || entry.supported_in_api).then(|| CatalogModel {
                     model: entry.clone().into(),
                     origin: ModelOrigin::Bundled,
+                })
+            });
+            // hcodex: the provider's own idea of such a model before the generic one. It is
+            // still a guess, and the origin says so.
+            let remote = remote.or_else(|| {
+                let info = self.endpoint_client.unlisted_model_info(model)?;
+                Some(CatalogModel {
+                    model: info.into(),
+                    origin: ModelOrigin::Synthetic,
                 })
             });
             let mut resolved = construct_model_info(model, remote, config);

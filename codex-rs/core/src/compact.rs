@@ -32,6 +32,7 @@ use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn::get_last_assistant_message_from_turn;
+use crate::session::turn::hcodex_leaked_markup::hcodex_strip_leaked_markup;
 use crate::session::turn_context::TurnContext;
 use crate::state::AutoCompactWindowIds;
 use codex_analytics::CodexCompactionEvent;
@@ -414,10 +415,10 @@ async fn run_compact_task_inner_impl(
             Err(e)
                 if !hcodex_marked_blocked_turns
                     && crate::hcodex_blocked_turn::compaction_hit_blocked_turn(
-                    &e,
-                    history.annotated_items(),
-                    turn_context.provider.info().requires_openai_auth,
-                ) =>
+                        &e,
+                        history.annotated_items(),
+                        turn_context.provider.info().requires_openai_auth,
+                    ) =>
             {
                 let marker =
                     crate::hcodex_blocked_turn::mark_earlier_blocked_turns(&sess, &turn_context)
@@ -980,7 +981,10 @@ async fn drain_to_completed(
         };
         match event {
             // Keep each attempt isolated until the response completes successfully.
-            Ok(ResponseEvent::OutputItemDone(item)) => output.push(item),
+            // hcodex: what a gateway leaked into the summary would be in every later prompt.
+            Ok(ResponseEvent::OutputItemDone(item)) => {
+                output.push(hcodex_strip_leaked_markup(item, turn_context));
+            }
             Ok(ResponseEvent::ServerReasoningIncluded(included)) => {
                 includes_reasoning = included;
             }

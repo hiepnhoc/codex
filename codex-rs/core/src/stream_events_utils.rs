@@ -386,10 +386,9 @@ pub(crate) async fn handle_output_item_done(
                 if allowed && !cancellation_token.is_cancelled() {
                     Box::pin(runtime.handle_tool_call(call, cancellation_token))
                 } else {
-                    let output = ToolCallRuntime::aborted_before_dispatch(&call);
-                    Box::pin(std::future::ready(Ok(
-                        output.into_response(/*file_backed_tool_audio*/ false)
-                    )))
+                    // hcodex: in the shape of the call, as for one that ran.
+                    let response = runtime.hcodex_aborted_response(&call);
+                    Box::pin(std::future::ready(Ok(response)))
                 }
             };
             // Steer acceptance appends input under this lock. A buffered request

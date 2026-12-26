@@ -137,15 +137,18 @@ async fn two_candidates_above_the_header_are_not_guessed_between() {
     let dir = tempdir().unwrap();
     let original = "total = 1\nprint(total)\ntotal = 1\ndef report():\n    pass\n";
     fs::write(dir.path().join("f.py"), original).unwrap();
-    let patch =
-        "*** Begin Patch\n*** Update File: f.py\n@@ def report():\n-total = 1\n+total = 2\n*** End Patch";
+    let patch = "*** Begin Patch\n*** Update File: f.py\n@@ def report():\n-total = 1\n+total = 2\n*** End Patch";
 
     let error = apply(dir.path(), patch).await.unwrap_err();
     assert!(
-        error.contains("Failed to find expected lines in") && error.contains("hint: these lines are at line 1, above line 5"),
+        error.contains("Failed to find expected lines in")
+            && error.contains("hint: these lines are at line 1, above line 5"),
         "{error}"
     );
-    assert_eq!(fs::read_to_string(dir.path().join("f.py")).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("f.py")).unwrap(),
+        original
+    );
 }
 
 #[test]
@@ -158,7 +161,10 @@ fn the_place_must_be_at_or_above_the_header_and_the_only_one() {
     assert_eq!(at_or_above_context(&file, &lines("c"), 0, 3), None);
     // Above the hunk before this one: hunks never go back.
     assert_eq!(at_or_above_context(&file, &lines("a"), 1, 3), None);
-    assert_eq!(at_or_above_context(&lines("b\nb\nheader\n"), &b, 0, 3), None);
+    assert_eq!(
+        at_or_above_context(&lines("b\nb\nheader\n"), &b, 0, 3),
+        None
+    );
     assert_eq!(at_or_above_context(&file, &[], 0, 3), None);
 }
 
@@ -202,9 +208,11 @@ fn the_hint_names_one_cause() {
         "\nhint: this line is not in the file: `missing`"
     );
     // The block is there, above the start of the search.
-    assert!(explain_miss(&file, &lines("alpha = 1\nbeta = 2"), 2).starts_with(
-        "\nhint: these lines are at line 1, above line 3 where this hunk starts looking."
-    ));
+    assert!(
+        explain_miss(&file, &lines("alpha = 1\nbeta = 2"), 2).starts_with(
+            "\nhint: these lines are at line 1, above line 3 where this hunk starts looking."
+        )
+    );
     assert_eq!(explain_miss(&file, &lines("\n\n"), 0), "");
 }
 
@@ -314,8 +322,7 @@ async fn a_header_that_is_the_start_of_two_lines_is_not_guessed_between() {
     let dir = tempdir().unwrap();
     let original = "def total(a):\n    return a\ndef total(a, b):\n    return a\n";
     fs::write(dir.path().join("f.py"), original).unwrap();
-    let patch =
-        "*** Begin Patch\n*** Update File: f.py\n@@ def total(\n-    return a\n+    return a + b\n*** End Patch";
+    let patch = "*** Begin Patch\n*** Update File: f.py\n@@ def total(\n-    return a\n+    return a + b\n*** End Patch";
 
     let error = apply(dir.path(), patch).await.unwrap_err();
     assert!(
@@ -323,7 +330,10 @@ async fn a_header_that_is_the_start_of_two_lines_is_not_guessed_between() {
             && error.contains("\nhint: 2 lines have this text (lines 1, 3)"),
         "{error}"
     );
-    assert_eq!(fs::read_to_string(dir.path().join("f.py")).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("f.py")).unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
@@ -364,7 +374,9 @@ fn the_line_a_partial_header_means() {
 
 #[test]
 fn the_hint_for_a_header_names_one_cause() {
-    let file = lines("def total(a):\n    return a\ndef total(a, b):\n    return a\ndef summary(self) -> str:\n");
+    let file = lines(
+        "def total(a):\n    return a\ndef total(a, b):\n    return a\ndef summary(self) -> str:\n",
+    );
     assert_eq!(
         explain_context_miss(&file, "def total(", 0),
         "\nhint: 2 lines have this text (lines 1, 3), and a `@@` header has to single out one. Write that line in full, or drop the header and give the lines around the change as context."
@@ -390,4 +402,102 @@ fn the_hint_for_a_header_names_one_cause() {
         "{}",
         explain_context_miss(&many, "x = ", 0)
     );
+}
+
+#[tokio::test]
+async fn new_lines_alone_under_a_partial_header_are_refused_with_the_reason() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("f.py");
+    let original = "def f(a):\n    pass\n\nz = 1\n";
+    fs::write(&path, original).unwrap();
+    let patch = "*** Begin Patch\n*** Update File: f.py\n@@ def f(\n+    x = 1\n*** End Patch";
+
+    // Accepted, the header would not have been heeded: the line would end up under `z = 1`.
+    let error = apply(dir.path(), patch).await.unwrap_err();
+    assert!(
+        error.starts_with("Failed to find context 'def f(' in ")
+            && error.contains("\nhint: this header is a part of line 1, but a hunk with only `+` lines does not say where they go"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    // With the line below as context it goes where the model meant it to.
+    let patch =
+        "*** Begin Patch\n*** Update File: f.py\n@@ def f(\n+    x = 1\n     pass\n*** End Patch";
+    assert_eq!(apply(dir.path(), patch).await, Ok(()));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "def f(a):\n    x = 1\n    pass\n\nz = 1\n"
+    );
+}
+
+#[tokio::test]
+async fn a_blank_line_removed_above_the_header_goes_too() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("f.py");
+    fs::write(&path, "import a\n\ndef f():\n    pass\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: f.py\n@@ def f():\n-import a\n-\n+import b\n*** End Patch";
+
+    assert_eq!(apply(dir.path(), patch).await, Ok(()));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "import b\ndef f():\n    pass\n"
+    );
+}
+
+#[tokio::test]
+async fn a_change_above_the_header_keeps_the_line_endings_of_the_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("f.py");
+    let patch =
+        "*** Begin Patch\n*** Update File: f.py\n@@ def f(\n-import a\n+import b\n*** End Patch";
+
+    fs::write(&path, "import a\r\n\r\ndef f():\r\n    pass\r\n").unwrap();
+    assert_eq!(apply(dir.path(), patch).await, Ok(()));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "import b\r\n\r\ndef f():\r\n    pass\r\n"
+    );
+
+    // A last line without a newline gets one, as every update does.
+    fs::write(&path, "import a\n\ndef f():\n    pass").unwrap();
+    assert_eq!(apply(dir.path(), patch).await, Ok(()));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "import b\n\ndef f():\n    pass\n"
+    );
+}
+
+#[test]
+fn lines_that_are_together_are_not_said_to_be_apart() {
+    let file = lines("a\nb\n\nc\nd\n");
+    // `*** End of File` after lines that are not the last ones.
+    assert_eq!(
+        explain_miss(&file, &lines("a\nb"), 0),
+        "\nhint: these lines are at line 1, but not at the end of the file, where `*** End of File` puts this hunk; drop that line."
+    );
+    // A blank line around them that the file does not have.
+    assert_eq!(
+        explain_miss(&file, &lines("\na\nb"), 0),
+        "\nhint: these lines are at line 1, but not with the blank line this hunk has before or after them; copy the blank lines as they are in the file."
+    );
+    // A blank line left out between them.
+    assert_eq!(
+        explain_miss(&file, &lines("b\nc"), 0),
+        "\nhint: these lines are at line 2, but the blank lines between them are not the same there. Copy the blank lines as they are in the file."
+    );
+}
+
+#[test]
+fn places_counts_equal_lines_alone_when_there_are_any() {
+    let file = lines("x\n  x\ny\nx\n");
+    assert_eq!(places(&file, &lines("x"), 0), [0, 3]);
+    assert_eq!(places(&file, &lines("x"), 1), [3]);
+    // No line is equal to it, so all that differ by their indentation count.
+    assert_eq!(places(&file, &lines("    x"), 0), [0, 1, 3]);
+    assert_eq!(places(&file, &lines("z"), 0), [0usize; 0]);
+    let many = lines(&"x\n".repeat(9));
+    let found = places(&many, &lines("x"), 0);
+    assert_eq!(found.len(), NUMBER_LIMIT + 1);
+    assert!(explain_many_places(&lines("x"), &found).contains("(lines 1, 2, 3, 4, 5, …)"));
 }

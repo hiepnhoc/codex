@@ -1,5 +1,6 @@
 use super::normalize_apply_patch_input;
 use super::unchanged_update_message;
+use super::unplaced_insertion_message;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -327,4 +328,167 @@ fn windows_line_endings_and_a_no_newline_note_in_an_update_hunk() {
         fixed,
         "*** Begin Patch\r\n*** Update File: a.py\r\n@@\r\n-x = 1\r\n+x = 2\r\n print(x)\r\n*** End Patch\n"
     );
+}
+
+const REFUSED: &str = "apply_patch applied nothing: the hunk `";
+
+#[test]
+fn a_context_line_without_its_space_stays_in_a_hunk_with_line_counts() {
+    // Without `def b():` the hunk would match the first `return 1` of the file, in another function.
+    let diff = "--- a/m.py\n+++ b/m.py\n@@ -5,2 +5,2 @@\ndef b():\n-    return 1\n+    return 2\n\nAnd that is the fix.\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert_eq!(
+        fixed,
+        "*** Begin Patch\n*** Update File: m.py\n@@\n def b():\n-    return 1\n+    return 2\n*** End Patch\n"
+    );
+    codex_apply_patch::parse_patch(&fixed).expect("parses");
+}
+
+#[test]
+fn a_context_line_without_its_space_stays_when_the_hunk_goes_on_after_it() {
+    // A bare `@@`, and one whose counts are too small, promise nothing; the lines below do.
+    for header in ["@@", "@@ -1 +1 @@", "@@ def a():"] {
+        let diff = format!(
+            "--- a/m.py\n+++ b/m.py\n{header}\n-x = 1\n+x = 2\ndef b():\n-    return 1\n+    return 2\nThat was the first change, now the second:\n@@ -9 +9 @@\n-y\n+z\n"
+        );
+        let fixed = normalize_apply_patch_input(&diff);
+        assert!(
+            fixed.contains("+x = 2\n def b():\n-    return 1\n"),
+            "{fixed}"
+        );
+        assert!(!fixed.contains("That was"), "{fixed}");
+        codex_apply_patch::parse_patch(&fixed).expect("parses");
+    }
+}
+
+#[test]
+fn a_context_line_that_starts_with_index_is_not_taken_for_git_metadata() {
+    let diff = "diff --git a/m.py b/m.py\nindex 1..2 100644\n--- a/m.py\n+++ b/m.py\n@@ -1,2 +1,2 @@\nindex = 0\n-x = 1\n+x = 2\n";
+    assert_eq!(
+        normalize_apply_patch_input(diff),
+        "*** Begin Patch\n*** Update File: m.py\n@@\n index = 0\n-x = 1\n+x = 2\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn a_blank_line_between_two_hunks_is_not_a_line_of_the_file() {
+    let diff = "Here is the fix:\n\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+A\n\n@@ -5 +5 @@\n-b\n+B\n\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-c\n+C\n";
+    assert_eq!(
+        normalize_apply_patch_input(diff),
+        "*** Begin Patch\n*** Update File: a.py\n@@\n-a\n+A\n@@\n-b\n+B\n*** Update File: b.py\n@@\n-c\n+C\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn new_lines_with_nothing_but_a_line_number_are_refused_with_a_hint() {
+    for patch in [
+        "--- a/a.py\n+++ b/a.py\n@@ -10,0 +11,2 @@\n+x = 1\n+y = 2\n",
+        "--- a/a.py\n+++ b/a.py\n@@ -10,0 +11,2 @@ def f():\n+x = 1\n+y = 2\n",
+        "*** Begin Patch\n*** Update File: a.py\n@@ -10,0 +11,2 @@\n+x = 1\n+y = 2\n*** End Patch\n",
+        // A blank line is in the file many times, so it names no place either.
+        "--- a/a.py\n+++ b/a.py\n@@ -10,1 +10,3 @@\n \n+x = 1\n+y = 2\n",
+        // One hunk with a place does not vouch for the next one.
+        "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+A\n@@ -10,0 +11 @@\n+x = 1\n",
+    ] {
+        let fixed = normalize_apply_patch_input(patch);
+        let message = unplaced_insertion_message(&fixed).unwrap_or_default();
+        assert!(message.starts_with(REFUSED), "{patch}\n{message}");
+        assert!(message.contains("for `a.py` only adds lines"), "{message}");
+        assert!(
+            message.contains("*** Update File: a.py\n@@\n line that is already in the file\n"),
+            "{message}"
+        );
+        // Normalizing twice must not turn the refused hunk into one that is accepted.
+        assert_eq!(normalize_apply_patch_input(&fixed), fixed);
+    }
+}
+
+#[test]
+fn new_lines_that_name_their_place_are_not_refused() {
+    for (patch, hunk) in [
+        (
+            "--- a/a.py\n+++ b/a.py\n@@ -10,1 +10,2 @@\n x = 1\n+y = 2\n",
+            "@@\n x = 1\n+y = 2\n",
+        ),
+        (
+            "*** Begin Patch\n*** Update File: a.py\n@@ -10,0 +11 @@\n+y = 2\n*** End of File\n*** End Patch\n",
+            "@@\n+y = 2\n*** End of File\n",
+        ),
+        // apply_patch's own form: the model named a line of the file.
+        (
+            "*** Begin Patch\n*** Update File: a.py\n@@ def f():\n+y = 2\n*** End Patch\n",
+            "@@ def f():\n+y = 2\n",
+        ),
+        (
+            "--- /dev/null\n+++ b/a.py\n@@ -0,0 +1 @@\n+y = 2\n",
+            "*** Add File: a.py\n+y = 2\n",
+        ),
+    ] {
+        let fixed = normalize_apply_patch_input(patch);
+        assert!(fixed.contains(hunk), "{fixed}");
+        assert_eq!(unplaced_insertion_message(&fixed), None, "{patch}");
+    }
+    assert_eq!(unplaced_insertion_message("not a patch"), None);
+}
+
+#[test]
+fn a_file_header_written_in_both_dialects_counts_once() {
+    let one_hunk = "*** Begin Patch\n*** Update File: src/a.py\n@@\n keep\n-x\n+y\n*** End Patch\n";
+    for headers in [
+        "*** Update File: src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,2 @@\n",
+        "*** Update File: src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@\n",
+        "*** Update File: src/a.py\n\n--- src/a.py\n+++ src/a.py\n@@ -1,2 +1,2 @@\n",
+        "*** Update File: src/a.py\n--- a/work/src/a.py\n+++ b/work/src/a.py\n@@\n",
+    ] {
+        let patch = format!("*** Begin Patch\n{headers} keep\n-x\n+y\n*** End Patch\n");
+        assert_eq!(normalize_apply_patch_input(&patch), one_hunk, "{patch}");
+    }
+    codex_apply_patch::parse_patch(one_hunk).expect("parses");
+
+    let add = "*** Begin Patch\n*** Add File: b.py\n--- /dev/null\n+++ b/b.py\n@@ -0,0 +1 @@\n+x\n*** End Patch\n";
+    assert_eq!(
+        normalize_apply_patch_input(add),
+        "*** Begin Patch\n*** Add File: b.py\n+x\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn a_doubled_header_that_also_renames_keeps_the_new_name_once() {
+    for header in [
+        "*** Update File: old.py\n",
+        "*** Update File: old.py\n*** Move to: new.py\n",
+    ] {
+        let patch = format!(
+            "*** Begin Patch\n{header}--- a/old.py\n+++ b/new.py\n@@ -1 +1 @@\n-x\n+y\n*** End Patch\n"
+        );
+        assert_eq!(
+            normalize_apply_patch_input(&patch),
+            "*** Begin Patch\n*** Update File: old.py\n*** Move to: new.py\n@@\n-x\n+y\n*** End Patch\n"
+        );
+    }
+}
+
+#[test]
+fn two_headers_for_two_files_are_both_kept() {
+    let diff = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+A\n--- a/lib/a.py\n+++ b/lib/a.py\n@@ -1 +1 @@\n-b\n+B\n";
+    let fixed = normalize_apply_patch_input(diff);
+    let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+    assert_eq!(parsed.hunks.len(), 2);
+}
+
+#[test]
+fn an_apply_patch_section_after_a_unified_new_file_is_not_lost() {
+    let mixed = "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1,3 @@\n+a\n\n+b\n*** Update File: old.py\n@@ -1 +1 @@\n-x\n+y\n";
+    assert_eq!(
+        normalize_apply_patch_input(mixed),
+        "*** Begin Patch\n*** Add File: new.py\n+a\n+\n+b\n*** Update File: old.py\n@@\n-x\n+y\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn a_new_file_with_an_unprefixed_line_is_left_to_the_parsers_error() {
+    let diff = "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1,2 @@\ndef f():\n+    return 1\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert!(fixed.contains("\ndef f():\n"), "{fixed}");
+    assert!(codex_apply_patch::parse_patch(&fixed).is_err());
 }

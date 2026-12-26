@@ -499,7 +499,7 @@ pub(crate) async fn run_turn(
     {
         world_state = updated;
     }
-    // hcodex: see `hcodex_turn_looks_unfinished`.
+    // hcodex: see `hcodex_unfinished_turn_nudge` in `hcodex_nudge.rs`.
     let mut hcodex_nudges = hcodex_nudge_budget::HcodexNudgeBudget::default();
     let mut hcodex_saw_tool_calls = false;
     let mut hcodex_pending_nudge: Vec<crate::session::InputQueueEntry> = Vec::new();
@@ -910,10 +910,12 @@ pub(crate) async fn run_turn(
                         .enabled(Feature::HcodexUnfinishedTurnNudge)
                     && !turn_context.provider.info().is_openai()
                     && let Some(nudge) =
-                        hcodex_unfinished_turn_nudge(hcodex_final_answer.as_deref())
+                        hcodex_nudge::hcodex_unfinished_turn_nudge(hcodex_final_answer.as_deref())
+                    && !hcodex_nudge::hcodex_reply_held_a_plan(&sess, &turn_context).await
                 {
                     hcodex_nudges.spend();
-                    hcodex_pending_nudge.push(hcodex_nudge_entry(&turn_context, nudge));
+                    hcodex_pending_nudge
+                        .push(hcodex_nudge::hcodex_nudge_entry(&turn_context, nudge));
                 }
                 if model_needs_follow_up {
                     sess.accept_mailbox_delivery_for_current_turn(&turn_context)
@@ -2448,8 +2450,9 @@ async fn run_sampling_request(
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(err);
                 }
-                // hcodex: on a third-party provider a usage limit is a 429 that clears; it is
-                // retried below instead of ending the turn.
+                // hcodex: a third-party provider's usage limit is no snapshot of an OpenAI account.
+                // It ends the turn all the same: it came as an HTTP 429, whose retries
+                // (`request_max_retries`) the request layer has already spent.
                 CodexErrorDetails::UsageLimitReached(_)
                     if !turn_context.provider.info().requires_openai_auth =>
                 {
@@ -2868,194 +2871,6 @@ async fn maybe_emit_pending_agent_message_start(
             .started_agent_message_items
             .insert(item_id.to_string());
     }
-}
-
-/// hcodex: openers of a model's native tool-call syntax that show up as plain text
-/// when a gateway does not translate them (DeepSeek through Fusebox ends a message
-/// with `<｜DSML｜function_calls`). The call itself arrives separately; the text is noise.
-const LEAKED_TOOL_MARKERS: &[&str] = &[
-    "<｜DSML｜",
-    "<|DSML|",
-    "<｜tool▁calls▁begin｜",
-    "<|tool_calls_begin|",
-    "<｜tool▁call▁begin｜",
-    "<|tool_call_begin|",
-];
-
-/// The text up to the first leaked marker, trimmed; `None` when there is nothing to strip.
-pub(super) fn strip_leaked_tool_markup(text: &str) -> Option<String> {
-    let cut = LEAKED_TOOL_MARKERS
-        .iter()
-        .filter_map(|marker| text.find(marker))
-        .min()?;
-    Some(text[..cut].trim_end().to_string())
-}
-
-/// Applies `strip_leaked_tool_markup` to a finished assistant message. OpenAI itself
-/// never emits these; every other provider may sit behind a translating gateway.
-fn hcodex_strip_leaked_tool_markup(
-    mut item: ResponseItem,
-    turn_context: &TurnContext,
-) -> ResponseItem {
-    if turn_context.provider.info().is_openai() {
-        return item;
-    }
-    if let ResponseItem::Message { role, content, .. } = &mut item
-        && role == "assistant"
-    {
-        for entry in content.iter_mut() {
-            if let ContentItem::OutputText { text, .. } = entry {
-                if let Some(clean) = strip_leaked_tool_markup(text) {
-                    tracing::warn!(
-                        provider = %turn_context.provider.info().name,
-                        "stripped a leaked tool-call marker from an assistant message"
-                    );
-                    *text = clean;
-                }
-                if let Some(clean) = strip_leaked_reasoning_tags(text) {
-                    *text = clean;
-                }
-            }
-        }
-    }
-    item
-}
-
-/// hcodex: DeepSeek's reasoning delimiters left in the visible text by a gateway that
-/// removed the thinking itself ("Now let's run the tests again:</think>"). The tags go, the
-/// words stay; `None` when there is nothing to remove. A tag inside backticks is left alone:
-/// there the model is writing about the tag (a parser, a prompt), it is not a leak.
-pub(super) fn strip_leaked_reasoning_tags(text: &str) -> Option<String> {
-    const TAGS: &[&str] = &["</think>", "<think>", "</thinking>", "<thinking>"];
-    if !TAGS.iter().any(|tag| text.contains(tag)) {
-        return None;
-    }
-    let mut removed = false;
-    // Every second piece of a split on backticks is code, inline or fenced.
-    let pieces: Vec<String> = text
-        .split('`')
-        .enumerate()
-        .map(|(index, piece)| {
-            let mut piece = piece.to_string();
-            if index % 2 == 0 {
-                for tag in TAGS {
-                    if piece.contains(tag) {
-                        piece = piece.replace(tag, "");
-                        removed = true;
-                    }
-                }
-            }
-            piece
-        })
-        .collect();
-    removed.then(|| pieces.join("`").trim_end().to_string())
-}
-
-/// hcodex: a model that used tools and then ended its response with no tool call and no
-/// answer. Seen in the per-model bench: deepseek-3.2 stops at "Now let me check the client.py
-/// file:" (3 of 4 failed runs), minimax-m2.5 ends with an empty message (3 runs). Both are the
-/// model giving up the turn by accident, so the turn gets a short user message asking it to
-/// go on. Only two shapes count, to stay out of the way of real answers: an empty message,
-/// and a last line that announces an action (`hcodex_line_announces_an_action`).
-pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option<String> {
-    let text = final_answer.unwrap_or("").trim();
-    // minimax-m2.5 answers with the literal word "(empty)" when its answer stayed in reasoning.
-    if text.is_empty() || matches!(text, "(empty)" | "(none)" | "(no output)") {
-        return Some(
-            "[hcodex] Your last reply was empty. If the task is done, give the final answer in plain text now; otherwise continue with the next tool call."
-                .to_string(),
-        );
-    }
-    // deepseek-3.2 (bench 2026-12-06): the whole patch written as text, no tool call behind it.
-    if text.contains("*** Begin Patch") && text.contains("*** End Patch") {
-        return Some(
-            "[hcodex] Your last reply contains a patch as plain text; nothing was applied. If the user asked for the files to be changed, call the `apply_patch` tool with that patch as its `input` argument (the text from `*** Begin Patch` to `*** End Patch`). If the user only asked to see a patch, do not apply it: reply with exactly `Patch shown above, not applied.`"
-                .to_string(),
-        );
-    }
-    let last_line = text
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())?
-        .trim();
-    if !hcodex_line_announces_an_action(last_line) {
-        return None;
-    }
-    let shown: String = last_line.chars().take(120).collect();
-    Some(format!(
-        "[hcodex] Your last reply ended with \"{shown}\" and no action followed. Continue: make the tool call you announced, or if the task is done, give the final answer."
-    ))
-}
-
-/// A line that promises an action instead of giving an answer: it ends in `:` or `...`, or it
-/// opens with "let me" / "I'll" / "I need to" and the like (deepseek-3.2, bench 2026-12-06:
-/// "Let me check the test file to understand what needs to remain working."). "Let me know
-/// if ..." is a sign-off, not a promise, and a question is left alone.
-pub(super) fn hcodex_line_announces_an_action(line: &str) -> bool {
-    let line = line.trim();
-    let lower = line.to_lowercase();
-    // A sign-off stays a sign-off whatever it ends with ("Let me know if you need more:").
-    if lower.contains("let me know") {
-        return false;
-    }
-    if line.ends_with(':') || line.ends_with("...") || line.ends_with('…') {
-        return true;
-    }
-    if line.ends_with('?') {
-        return false;
-    }
-    let mut rest = lower.as_str();
-    for lead in [
-        "now,", "now", "next,", "next", "then,", "then", "first,", "first", "okay,", "ok,", "okay",
-        "ok",
-    ] {
-        if let Some(after) = rest.strip_prefix(lead)
-            && after.starts_with(' ')
-        {
-            rest = after.trim_start();
-            break;
-        }
-    }
-    const OPENERS: &[&str] = &[
-        "let me ",
-        "let's ",
-        "i'll ",
-        "i will ",
-        "i am going to ",
-        "i'm going to ",
-        "i need to ",
-        "i should ",
-        "we need to ",
-        "going to ",
-    ];
-    // A second clause after the opener ("I'll be honest: ...") carries an answer; a bare
-    // announcement does not.
-    OPENERS.iter().any(|opener| rest.starts_with(opener))
-        && !rest.contains(". ")
-        && !rest.contains(": ")
-}
-
-/// The nudge as the next request's first input item. It is kept in the turn loop itself,
-/// not in the session's pending-input queue: after a final answer the turn no longer admits
-/// queued input (it is deferred to the next turn), which is exactly the case here.
-fn hcodex_nudge_entry(
-    turn_context: &TurnContext,
-    text: String,
-) -> crate::session::InputQueueEntry {
-    tracing::warn!(
-        provider = %turn_context.provider.info().name,
-        "turn ended mid-work after tool use; asking the model to continue"
-    );
-    let item = ResponseItem::Message {
-        status: None,
-        encrypted_content: None,
-        id: None,
-        role: "user".to_string(),
-        content: vec![ContentItem::InputText { text }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    };
-    crate::session::InputQueueEntry::from(TurnInput::ResponseItem(item.into()))
 }
 
 #[derive(Debug, PartialEq)]
@@ -3897,7 +3712,7 @@ async fn try_run_sampling_request(
             }
             ResponseEvent::OutputItemDone(item) => {
                 *saw_output |= responses_metadata.sampling_request_id.is_some();
-                let item = hcodex_strip_leaked_tool_markup(item, &turn_context);
+                let item = hcodex_leaked_markup::hcodex_strip_leaked_markup(item, &turn_context);
                 between_items = true;
                 // Serving emits one final value immediately before this item's completion.
                 // After this handoff, the invocation/cell owns it independently of the stream.
@@ -4562,8 +4377,14 @@ mod tests;
 #[path = "hcodex_nudge_tests.rs"]
 mod hcodex_nudge_tests;
 
+#[path = "hcodex_nudge.rs"]
+mod hcodex_nudge;
+
 #[path = "hcodex_nudge_budget.rs"]
 mod hcodex_nudge_budget;
+
+#[path = "hcodex_leaked_markup.rs"]
+pub(crate) mod hcodex_leaked_markup;
 
 #[path = "hcodex_meter.rs"]
 mod hcodex_meter;

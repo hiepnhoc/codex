@@ -1196,8 +1196,14 @@ fn agent_type_description(
     turn_context: &TurnContext,
     default_agent_type_description: &str,
 ) -> String {
-    let agent_type_description =
-        crate::agent::role::spawn_tool_spec::build(&turn_context.config.agent_roles);
+    // hcodex: a role's provider is named only when it is the one that will be used.
+    let agent_type_description = crate::agent::role::spawn_tool_spec::hcodex_build(
+        &turn_context.config.agent_roles,
+        turn_context
+            .config
+            .features
+            .enabled(Feature::AgentRoleProvider),
+    );
     if agent_type_description.is_empty() {
         default_agent_type_description.to_string()
     } else {
@@ -2268,3 +2274,7 @@ fn code_mode_namespace_name<'a>(
 #[cfg(test)]
 #[path = "spec_plan_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[path = "spec_plan_hcodex_tests.rs"]
+mod hcodex_tests;

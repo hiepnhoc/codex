@@ -700,6 +700,27 @@ pub(crate) fn hcodex_function_shaped_output(item: ResponseItem) -> ResponseItem 
     }
 }
 
+impl ToolCallRuntime {
+    /// hcodex: the answer to a call that was stopped before `handle_tool_call` saw it, in the
+    /// shape of the call.
+    pub(crate) fn hcodex_aborted_response(&self, call: &ToolCall) -> ResponseItemEnvelope {
+        let mut response = Self::aborted_before_dispatch(call)
+            .into_response(/*file_backed_tool_audio*/ false);
+        if self
+            .step_context
+            .tool_router
+            .responds_as_function(&call.tool_name)
+        {
+            response.item = hcodex_function_shaped_output(response.item);
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+#[path = "parallel_hcodex_tests.rs"]
+mod hcodex_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

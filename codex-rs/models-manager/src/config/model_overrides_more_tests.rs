@@ -237,3 +237,80 @@ fn inline_instructions_replace_the_model_prompt() {
         "Answer in one line."
     );
 }
+
+/// What the model sends by default once the overrides of `contents` are applied for `hibox` to
+/// a model whose catalogue entry has `default` and the usual ladder.
+fn default_on_hibox(contents: &str, default: ReasoningEffort) -> Option<ReasoningEffort> {
+    let (_directory, path) = write_overrides(contents);
+    let overrides = ModelOverrides::load_optional(&path).expect("parses");
+    let mut model = model_info_from_slug("m");
+    model.default_reasoning_level = Some(default);
+    model.supported_reasoning_levels = [
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::XHigh,
+    ]
+    .into_iter()
+    .map(|effort| ReasoningEffortPreset {
+        description: effort.to_string(),
+        effort,
+    })
+    .collect();
+    overrides
+        .apply_to_model(Some("hibox"), "m", model)
+        .default_reasoning_level
+}
+
+#[test]
+fn a_default_the_list_does_not_have_becomes_the_nearest_one_it_has() {
+    for (list, expected) in [
+        (r#"["high"]"#, ReasoningEffort::High),
+        (r#"["xhigh", "high"]"#, ReasoningEffort::High),
+        // Two are equally close: the one that costs less.
+        (r#"["high", "low"]"#, ReasoningEffort::Low),
+        // A level without a place on the scale is the last resort.
+        (r#"["turbo", "max"]"#, ReasoningEffort::Max),
+        (r#"["turbo"]"#, ReasoningEffort::Custom("turbo".to_string())),
+        // It is in the list: nothing to change.
+        (r#"["low", "medium"]"#, ReasoningEffort::Medium),
+    ] {
+        assert_eq!(
+            default_on_hibox(
+                &format!("[models.\"m\"]\nsupported_reasoning_efforts = {list}\n"),
+                ReasoningEffort::Medium
+            ),
+            Some(expected),
+            "{list}"
+        );
+    }
+}
+
+#[test]
+fn the_default_is_checked_against_the_list_after_the_two_tables_are_merged() {
+    // Each table is consistent; together they made `low` the default of a model with `high` only.
+    let contents = r#"
+[models."m"]
+default_reasoning_effort = "low"
+supported_reasoning_efforts = ["low", "high"]
+
+[providers.hibox.models."m"]
+supported_reasoning_efforts = ["high"]
+"#;
+    assert_eq!(
+        default_on_hibox(contents, ReasoningEffort::Medium),
+        Some(ReasoningEffort::High)
+    );
+}
+
+#[test]
+fn a_default_given_without_a_list_is_kept_whatever_the_catalogue_says() {
+    // The catalogue's ladder for a proxy model is the harness's guess; the user's word is not.
+    assert_eq!(
+        default_on_hibox(
+            "[models.\"m\"]\ndefault_reasoning_effort = \"max\"\n",
+            ReasoningEffort::Medium
+        ),
+        Some(ReasoningEffort::Max)
+    );
+}

@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use crate::context::ContentFilterGuidance;
 use crate::context::ContextualUserFragment;
+use crate::context::HcodexNudge;
 use crate::event_mapping::is_contextual_user_message_content;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -362,10 +363,11 @@ pub(crate) fn remove_blocked_turns(items: &mut Vec<ResponseItemEnvelope>) {
 }
 
 /// Context updates and compaction summaries recorded during the turn describe the session, not
-/// the blocked request, and later updates build on them.
+/// the blocked request, and later updates build on them. A nudge does not: it quotes the turn.
 fn is_turn_content(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::Message { role, content, .. } => match role.as_str() {
+            "user" if HcodexNudge::is_in(content) => true,
             "user" => {
                 !is_contextual_user_message_content(content)
                     && !content.iter().any(|part| {

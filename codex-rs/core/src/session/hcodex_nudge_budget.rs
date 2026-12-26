@@ -1,6 +1,6 @@
 //! hcodex: how many times one turn may be asked to continue.
 //!
-//! A nudge (`hcodex_unfinished_turn_nudge` in `turn.rs`) costs one request, so a turn gets a
+//! A nudge (`hcodex_unfinished_turn_nudge` in `hcodex_nudge.rs`) costs one request, so a turn gets a
 //! budget of them. The budget used to be five for the whole turn. The cross-harness bench
 //! (25/12/2026, deepseek-3.2, 14 attempts) showed what that cuts off: the provider drops the
 //! tool call behind a message about once every few steps ("Let me check `email/confirm.py`:"

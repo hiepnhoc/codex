@@ -12,8 +12,7 @@ use std::time::Duration;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
-use codex_login::default_client::ClientRedirectPolicy;
-use codex_login::default_client::create_client_for_route_async;
+use codex_login::default_client::create_client_for_route_without_request_logging_async;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::manager::ModelsEndpointClient;
 use codex_models_manager::manager::ModelsEndpointFuture;
@@ -29,13 +28,18 @@ use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_utils_redacted_string::RedactedString;
-use serde::Deserialize;
+use http::HeaderValue;
+use http::header::AUTHORIZATION;
+use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use tokio::time::timeout;
 
 const MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONTEXT_WINDOW: i64 = 1_000_000;
+/// Context sizes outside this range are a provider's placeholder (0, 1, "unlimited" as a huge
+/// number), not a limit to plan compaction by.
+const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<i64> = 1_000..=100_000_000;
 pub(crate) const HCODEX_INSTRUCTIONS_OPENING: &str = "You are a coding agent running in hcodex, a terminal-based development harness. You are expected to be precise, safe, and helpful.";
 
 #[derive(Debug)]
@@ -44,29 +48,80 @@ pub(crate) struct LocalProxyModelsEndpoint {
     auth_manager: Option<Arc<AuthManager>>,
 }
 
-#[derive(Deserialize)]
-struct OpenAiModelList {
-    data: Vec<OpenAiModel>,
-}
-
-#[derive(Deserialize, Default, Clone)]
+/// One row of a provider's `/models` list, reduced to what the harness uses.
+#[derive(Default, Clone)]
 struct OpenAiModel {
     id: String,
-    #[serde(default)]
     owned_by: Option<String>,
     /// hcodex: optional per-model metadata some proxies (Kiro-Go) publish.
-    #[serde(default)]
     input_modalities: Option<Vec<String>>,
-    #[serde(default)]
     modalities: Option<OpenAiModelModalities>,
-    #[serde(default)]
     context_window: Option<i64>,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Default, Clone)]
 struct OpenAiModelModalities {
-    #[serde(default)]
     input: Option<Vec<String>>,
+}
+
+impl OpenAiModel {
+    /// `None` for a row without an id. Every other field is read on its own: one in a shape
+    /// the harness does not know costs that field, not the model, let alone the whole list.
+    /// `slug` is what a Codex catalog calls it, whose rows end here when they lack a field.
+    fn from_row(row: &Value) -> Option<Self> {
+        let id = row
+            .get("id")
+            .or_else(|| row.get("slug"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())?;
+        let input = row.get("modalities").and_then(|value| value.get("input"));
+        Some(Self {
+            id: id.to_string(),
+            owned_by: row
+                .get("owned_by")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            input_modalities: string_list(row.get("input_modalities")),
+            modalities: string_list(input)
+                .map(|input| OpenAiModelModalities { input: Some(input) }),
+            context_window: context_window_from_row(row),
+        })
+    }
+}
+
+fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
+    let values = value?.as_array()?;
+    Some(
+        values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The context size under the names in use: `context_window` (Kiro-Go), `context_length`
+/// (OpenRouter), `max_model_len` (vLLM), `max_context_length` (LM Studio), and OpenRouter's
+/// `top_provider`. Without it a small model is taken for one with a million tokens, and its
+/// conversation is never compacted in time.
+fn context_window_from_row(row: &Value) -> Option<i64> {
+    [
+        row.get("context_window"),
+        row.get("context_length"),
+        row.get("max_model_len"),
+        row.get("max_context_length"),
+        row.pointer("/top_provider/context_length"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|value| match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|number| number as i64)),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    })
+    .find(|size| CONTEXT_WINDOW_RANGE.contains(size))
 }
 
 /// hcodex: metadata derived from the provider's `/models` payload for one model.
@@ -172,91 +227,137 @@ fn models_from_openai_list(list: Vec<OpenAiModel>, provider_name: &str) -> Vec<M
         .collect()
 }
 
+/// hcodex: the models of a `/models` answer, in whichever of the known shapes it comes:
+/// Codex's own catalog, OpenAI's `{"data": [..]}`, or a bare array.
+fn models_from_body(body: &Value, provider_name: &str) -> CoreResult<Vec<ModelInfo>> {
+    // Codex-native catalog: preserve metadata while removing incompatible model identities.
+    let native: Vec<ModelInfo> = body
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(native_model)
+        .map(normalize_proxy_model_instructions)
+        .collect();
+    if !native.is_empty() {
+        return Ok(native);
+    }
+
+    let rows = match body {
+        Value::Array(rows) => rows.as_slice(),
+        _ => match body.get("data").or_else(|| body.get("models")) {
+            Some(Value::Array(rows)) => rows.as_slice(),
+            // What Ollama answers while it has no model.
+            Some(Value::Null) => &[],
+            _ => {
+                return Err(CodexErr::Stream(
+                    "local-proxy models decode: no list of models in the answer".to_string(),
+                ));
+            }
+        },
+    };
+    let list: Vec<OpenAiModel> = rows.iter().filter_map(OpenAiModel::from_row).collect();
+    if list.is_empty() && !rows.is_empty() {
+        return Err(CodexErr::Stream(format!(
+            "local-proxy models decode: none of the {} rows in the answer names a model",
+            rows.len()
+        )));
+    }
+    if list.len() < rows.len() {
+        tracing::warn!(
+            "{} of the {} rows in the model list of {provider_name} have no id and are left out",
+            rows.len() - list.len(),
+            rows.len(),
+        );
+    }
+    Ok(models_from_openai_list(list, provider_name))
+}
+
+/// One row of a Codex catalog. Read through `ModelsResponse`, which knows the older field for
+/// the instructions, but one row at a time, so that a bad one does not cost the others.
+fn native_model(row: &Value) -> Option<ModelInfo> {
+    serde_json::from_value::<ModelsResponse>(serde_json::json!({ "models": [row] }))
+        .ok()?
+        .models
+        .into_iter()
+        .next()
+}
+
 impl LocalProxyModelsEndpoint {
     pub(crate) fn new(
         provider_info: ModelProviderInfo,
         auth_manager: Option<Arc<AuthManager>>,
     ) -> Self {
         Self {
+            // For a provider without `[auth]` the manager is the user's own login (see
+            // `auth_manager_for_provider`), and that token is for OpenAI, never for whoever
+            // runs this endpoint. `resolve_provider_auth` draws the same line for inference.
+            auth_manager: auth_manager.filter(|_| provider_info.auth.is_some()),
             provider_info,
-            auth_manager,
         }
     }
 
-    fn models_url(&self) -> String {
-        let base =
-            self.provider_info.base_url.clone().unwrap_or_else(|| {
-                codex_model_provider_info::LOCAL_PROXY_DEFAULT_BASE_URL.to_string()
-            });
-        // Fail fast on typos instead of guessing a URL.
-        format!("{}/models", base.trim_end_matches('/'))
+    /// The address, query parameters and headers of an inference request: a gateway that wants
+    /// an `api-version` or a key header wants it for its model list too, and a provider without
+    /// a `base_url` has the same default for both.
+    fn api_provider(&self) -> CoreResult<codex_api::Provider> {
+        self.provider_info.to_api_provider(/*auth_mode*/ None)
     }
 
     async fn fetch(&self, http_client_factory: HttpClientFactory) -> CoreResult<Vec<ModelInfo>> {
-        let url = self.models_url();
-        let client = create_client_for_route_async(
+        let api_provider = self.api_provider()?;
+        let request_url = api_provider.url_for_path("models");
+        // For messages: a query parameter may hold a key.
+        let url = format!("{}/models", api_provider.base_url.trim_end_matches('/'));
+        let client = create_client_for_route_without_request_logging_async(
             http_client_factory,
-            url.clone(),
+            request_url.clone(),
             ClientRouteClass::Api,
-            ClientRedirectPolicy::Default,
         )
         .await
         .map_err(|err| CodexErr::Stream(format!("local-proxy models client: {err}")))?;
-        let mut request = client.get(&url);
+        let mut headers = api_provider.headers;
+        // A missing `env_key` variable is not an error here: some providers list their models
+        // to anyone, and the turn that needs the key says what to set.
         let configured_bearer = self
             .provider_info
             .experimental_bearer_token
             .clone()
             .map(RedactedString::into_inner)
             .or_else(|| self.provider_info.api_key().ok().flatten());
-        match configured_bearer {
-            Some(key) => request = request.bearer_auth(key),
-            None => {
-                // Fall back to the auth manager. Command-backed provider auth
-                // (`[model_providers.x.auth] command = ...`) resolves to a header
-                // map rather than a plain token, so apply the provider's auth
-                // headers the same way the Responses request path does.
-                if let Some(auth_manager) = self.auth_manager.as_ref()
-                    && let Some(auth) = auth_manager.auth().await
-                {
-                    let headers = crate::auth::auth_provider_from_auth(&auth)
-                        .to_auth_headers()
-                        .map_err(|err| {
-                            CodexErr::Stream(format!("local-proxy models auth: {err}"))
-                        })?;
-                    request = request.headers(headers);
-                }
-            }
+        if let Some(key) = configured_bearer {
+            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|err| CodexErr::Stream(format!("local-proxy models auth: {err}")))?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        } else if let Some(auth_manager) = self.auth_manager.as_ref()
+            && let Some(auth) = auth_manager.auth().await
+        {
+            // Command-backed provider auth (`[model_providers.x.auth] command = ...`)
+            // resolves to a header map rather than a plain token, so apply the provider's
+            // auth headers the same way the Responses request path does.
+            crate::auth::auth_provider_from_auth(&auth)
+                .add_auth_headers(&mut headers)
+                .map_err(|err| CodexErr::Stream(format!("local-proxy models auth: {err}")))?;
         }
-        let response = request
+        let response = client
+            .get(&request_url)
+            .headers(headers)
             .send()
             .await
-            .map_err(|err| CodexErr::Stream(format!("local-proxy GET {url}: {err}")))?;
+            .map_err(|err| {
+                CodexErr::Stream(format!("local-proxy GET {url}: {}", err.without_url()))
+            })?;
         if !response.status().is_success() {
             return Err(CodexErr::Stream(format!(
                 "local-proxy GET {url} returned {}",
                 response.status()
             )));
         }
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|err| CodexErr::Stream(format!("local-proxy models decode: {err}")))?;
-
-        // Codex-native catalog: preserve metadata while removing incompatible model identities.
-        if body.get("models").is_some()
-            && let Ok(catalog) = serde_json::from_value::<ModelsResponse>(body.clone())
-        {
-            return Ok(catalog
-                .models
-                .into_iter()
-                .map(normalize_proxy_model_instructions)
-                .collect());
-        }
-
-        let list: OpenAiModelList = serde_json::from_value(body)
-            .map_err(|err| CodexErr::Stream(format!("local-proxy models decode: {err}")))?;
-        Ok(models_from_openai_list(list.data, &self.provider_info.name))
+        let body: Value = response.json().await.map_err(|err| {
+            CodexErr::Stream(format!("local-proxy models decode: {}", err.without_url()))
+        })?;
+        models_from_body(&body, &self.provider_info.name)
     }
 }
 
@@ -433,15 +534,54 @@ impl LocalProxyModelsEndpoint {
         } else {
             "none".to_string()
         };
-        format!(
+        let mut identity = format!(
             "{}|{}|{}",
             self.provider_info.name,
-            self.provider_info
-                .base_url
-                .as_deref()
-                .unwrap_or(codex_model_provider_info::LOCAL_PROXY_DEFAULT_BASE_URL),
+            self.provider_info.base_url.as_deref().unwrap_or_default(),
             auth_scope,
-        )
+        );
+        if let Some(digest) = self.request_extras_digest() {
+            identity.push_str("|request:");
+            identity.push_str(&digest);
+        }
+        identity
+    }
+
+    /// Hash of the headers and query parameters configured for this provider, `None` when
+    /// there are none. They can decide which models are listed, and their values are often
+    /// keys, so the identity (which is written to the cache file) only gets the hash.
+    fn request_extras_digest(&self) -> Option<String> {
+        let info = &self.provider_info;
+        let mut extras: Vec<[String; 3]> = Vec::new();
+        for (name, value) in info.http_headers.iter().flatten() {
+            extras.push([
+                "header".to_string(),
+                name.clone(),
+                value.as_str().to_string(),
+            ]);
+        }
+        for (name, variable) in info.env_http_headers.iter().flatten() {
+            let value = std::env::var(variable).unwrap_or_default();
+            extras.push([format!("env:{variable}"), name.clone(), value]);
+        }
+        for (name, value) in info.query_params.iter().flatten() {
+            extras.push([
+                "query".to_string(),
+                name.clone(),
+                value.as_str().to_string(),
+            ]);
+        }
+        if extras.is_empty() {
+            return None;
+        }
+        // The maps they come from have no order of their own.
+        extras.sort();
+        let mut digest = Sha256::new();
+        for part in extras.iter().flatten() {
+            digest.update(part.as_bytes());
+            digest.update(b"\0");
+        }
+        Some(format!("{:x}", digest.finalize()))
     }
 }
 
@@ -463,6 +603,27 @@ impl ModelsEndpointClient for LocalProxyModelsEndpoint {
 
     fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {
         Box::pin(async { false })
+    }
+
+    /// The same treatment as a listed model: a proxy does not list every id it serves, and one
+    /// failed request for the list must not cost a session `apply_patch` and the neutral prompt.
+    fn unlisted_model_info(&self, slug: &str) -> Option<ModelInfo> {
+        // `<slug>-effort-<level>` ids are folded into their base model and so are not in the
+        // list either; the level such an id names is the only one to ask for.
+        let reasoning_efforts = split_effort_variant(slug)
+            .map(|(_, effort)| effort)
+            .filter(|effort| !matches!(effort, ReasoningEffort::Custom(_)))
+            .map(|effort| vec![effort]);
+        Some(model_info_for(
+            slug,
+            /*owned_by*/ None,
+            /*priority*/ 99,
+            &self.provider_info.name,
+            &ProxyModelMetadata {
+                reasoning_efforts,
+                ..ProxyModelMetadata::default()
+            },
+        ))
     }
 
     fn list_models<'a>(
