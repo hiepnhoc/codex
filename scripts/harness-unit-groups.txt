@@ -5,8 +5,9 @@
 #
 # Lines starting with # and blank lines are ignored.
 
-# Turn-level behaviour against a mock provider: overload/rate-limit retry, model overrides.
--p codex-core --test all -- hcodex_blocked_turn hcodex_overload_retry model_overrides first_turn_model_change
+# Turn-level behaviour against a mock provider: overload/rate-limit retry, nudges and what a
+# compaction keeps of them, model overrides.
+-p codex-core --test all -- hcodex_blocked_turn hcodex_nudge hcodex_overload_retry model_overrides first_turn_model_change
 
 # Core: tool flattening, freeform-as-function routing, patch repair, nudges, retry wording,
 # roles on another provider, the turn meter.
@@ -18,9 +19,14 @@
 -p codex-models-manager -p codex-model-provider -p codex-model-provider-info -p codex-features -p codex-client -p codex-utils-home-dir -- --skip credential_export --skip credential_files_scope_token
 
 # TUI: /provider, the merged /model picker, the live sub-agents block, update checks, branding,
-# the sessions left open. `--lib`: every one of these lives in the library, and the test
-# builds of the binary and of tests/ cost some gigabytes of disk for nothing.
--p codex-tui --lib -- provider_setup command_popup provider_models agents_live update_versions update_action each_picker_status hcodex_tests hcodex_resume_last_message hcodex_open_sessions
+# the sessions left open. The last four are upstream tests that pin a screen the harness
+# changed (the update notice, the picker of `/subagents`). `--lib`: every one of these lives in
+# the library, and the test builds of the binary and of tests/ cost some gigabytes of disk for
+# nothing.
+-p codex-tui --lib -- provider_setup command_popup provider_models agents_live update_versions update_action each_picker_status hcodex_tests hcodex_resume_last_message hcodex_open_sessions update_available_history open_agent_picker_selects_path_backed_agent archived_untracked_threads_do_not_appear_in_agent_picker session_lifecycle_avoids_redundant_subagent_metadata_reads
+
+# What a provider's HTTP error becomes: the marks the 2-30 s wait of the turn looks for.
+-p codex-api --lib -- hcodex_tests
 
 # Memories on a provider that is not OpenAI's, and on Windows: the model of the background
 # jobs, the skip when the consolidation agent cannot act, a summary written with a BOM.
@@ -37,3 +43,6 @@
 # `--help` and argument errors say `hcodex`. Only that module: the crate's other tests are
 # upstream's.
 -p codex-utils-cli -- hcodex_help
+
+# `hcodex doctor` and `hcodex update` name the fork's installer, never upstream's packages.
+-p codex-cli --bin hcodex -- hcodex_doctor update_action_labels windows_update_command_resolution

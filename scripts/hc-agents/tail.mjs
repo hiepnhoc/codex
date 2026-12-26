@@ -39,7 +39,7 @@ async function listRollouts() {
       if (e.isDirectory()) { if (depth < 4) await walk(p, depth + 1); continue; }
       if (!e.name.startsWith('rollout-') || !e.name.endsWith('.jsonl')) continue;
       let s; try { s = await stat(p); } catch { continue; }
-      if (s.mtimeMs < since) continue;
+      if (s.mtimeMs < since && !WANT_SESSION) continue; // a session asked for by id may be of any age
       out.push({ path: p, mtimeMs: s.mtimeMs, size: s.size });
     }
   }
@@ -79,7 +79,11 @@ async function summarize(file, h) {
     if (d.type === 'turn_context') { if (p.model) model = p.model; continue; }
     if (d.type === 'event_msg') {
       if (p.type === 'task_started') { turnsStarted++; status = 'running'; aborted = false; errorText = undefined; turnStartedAt = d.timestamp; }
-      else if (p.type === 'task_complete') { turnsDone++; status = 'completed'; completedAt = d.timestamp; openCalls.clear(); lastTool = undefined; }
+      else if (p.type === 'task_complete') {
+        // A turn that ended on a provider error carries it here; `error` events are not always recorded.
+        turnsDone++; status = p.error ? 'error' : 'completed'; if (p.error) errorText = text(p.error.message, 200) ?? 'the turn failed';
+        completedAt = d.timestamp; openCalls.clear(); lastTool = undefined;
+      }
       else if (p.type === 'turn_aborted') { aborted = true; status = 'interrupted'; completedAt = d.timestamp; openCalls.clear(); lastTool = undefined; }
       else if (p.type === 'error') { errorText = text(p.message, 200); status = 'error'; completedAt = d.timestamp; }
       continue;
@@ -127,11 +131,16 @@ async function summarize(file, h) {
   return summary;
 }
 
+// Git Bash hands `$PWD` over as F:/x, the rollout of a Windows session says F:\x.
+const WINDOWS = process.platform === 'win32';
+const plain = p => { const s = String(p ?? '').replace(/^\\\\\?\\/, ''); return (WINDOWS ? s.replaceAll('\\', '/').toLowerCase() : s).replace(/\/+$/, ''); };
+const within = (path, folder) => plain(path) === plain(folder) || plain(path).startsWith(`${plain(folder)}/`);
+
 function pickMain(rollouts, hs) {
   const mains = rollouts.filter(f => { const h = hs.get(f.path); return h && h.thread_source !== 'subagent' && !h.parent_thread_id; });
   let cands = mains;
   if (WANT_SESSION) cands = mains.filter(f => hs.get(f.path).id === WANT_SESSION || f.path.includes(WANT_SESSION));
-  else if (WANT_CWD) cands = mains.filter(f => String(hs.get(f.path).cwd ?? '').startsWith(WANT_CWD));
+  else if (WANT_CWD) cands = mains.filter(f => within(hs.get(f.path).cwd, WANT_CWD));
   cands.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return cands[0];
 }
@@ -174,7 +183,7 @@ async function build() {
   }
   await addChildren(mainH.id, mainId, 1, mainS);
   const recent = Date.now() - main.mtimeMs < 15 * 60e3;
-  return { sessionId: mainH.id, sessionName: `${mainH.cwd ?? ''}`.split('/').slice(-2).join('/'), language: 'en',
+  return { sessionId: mainH.id, sessionName: `${mainH.cwd ?? ''}`.split(WINDOWS ? /[\\/]/ : '/').slice(-2).join('/'), language: 'en',
     connected: mainS.running || recent, runs: [], tasks, updatedAt: new Date().toISOString() };
 }
 

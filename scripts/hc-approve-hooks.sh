@@ -10,16 +10,38 @@
 # `/hooks` approval, without the TUI.
 #
 # Usage: scripts/hc-approve-hooks.sh [--dry-run] [cwd]
+# Exit code: 0 every enabled hook is trusted (or --dry-run listed them), 1 hcodex did not
+# answer or a hook is still untrusted.
 set -euo pipefail
-DRY=0
-if [[ "${1:-}" == "--dry-run" ]]; then DRY=1; shift; fi
-CWD="${1:-$PWD}"
-BIN="${HCODEX_BIN:-$HOME/.cargo/bin/hcodex}"
+DRY=0 CWD=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY=1 ;;
+    -*) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) CWD="$arg" ;;
+  esac
+done
+CWD="${CWD:-$PWD}"
+BIN="${HCODEX_BIN:-$(command -v hcodex || echo "$HOME/.hcodex/bin/hcodex")}"
 exec node - "$BIN" "$CWD" "$DRY" <<'JS'
 const { spawn } = require("node:child_process");
 const [bin, cwd, dry] = process.argv.slice(2);
 const child = spawn(bin, ["app-server"], { stdio: ["pipe", "pipe", "ignore"] });
 let id = 0; const pending = new Map(); let buf = "";
+// With nothing left to wait for, node would end with code 0 and say nothing.
+let finished = false;
+const fail = (message) => {
+  if (finished) return;
+  finished = true;
+  console.error("failed:", message);
+  child.kill();
+  process.exit(1);
+};
+child.on("error", (e) => fail(`cannot run ${bin}: ${e.message}`));
+child.on("exit", (code, signal) => fail(`${bin} app-server ended (${signal ?? `code ${code}`}) before it answered`));
+child.stdin.on("error", () => {}); // its exit says it
+const done = (code) => { finished = true; child.kill(); process.exitCode = code; };
+setTimeout(() => fail("no answer from app-server after 120 s"), 120_000).unref();
 child.stdout.on("data", (d) => {
   buf += d; let i;
   while ((i = buf.indexOf("\n")) >= 0) {
@@ -46,10 +68,10 @@ const req = (method, params) => new Promise((res, rej) => {
   const rows = entry.hooks.map((h) => `${h.trustStatus.padEnd(9)} enabled=${String(h.enabled).padEnd(5)} ${h.key}`);
   console.log(rows.join("\n") || "(no hooks)");
   const toApprove = entry.hooks.filter((h) => h.enabled && !h.isManaged && ["untrusted", "modified"].includes(h.trustStatus));
-  if (toApprove.length === 0) { console.log("nothing to approve"); child.kill(); return; }
+  if (toApprove.length === 0) { console.log("nothing to approve"); done(0); return; }
   console.log(`\napproving ${toApprove.length} hook(s)${dry === "1" ? " (dry run)" : ""}:`);
   for (const h of toApprove) console.log(`  ${h.key} -> ${h.currentHash}`);
-  if (dry === "1") { child.kill(); return; }
+  if (dry === "1") { done(0); return; }
   const value = Object.fromEntries(toApprove.map((h) => [h.key, { trusted_hash: h.currentHash }]));
   const out = await req("config/batchWrite", {
     edits: [{ keyPath: "hooks.state", value, mergeStrategy: "upsert" }],
@@ -60,6 +82,6 @@ const req = (method, params) => new Promise((res, rej) => {
   const e2 = after.data.find((e) => e.cwd === cwd) || after.data[0];
   const still = e2.hooks.filter((h) => h.enabled && ["untrusted", "modified"].includes(h.trustStatus));
   console.log(still.length ? `STILL untrusted: ${still.map((h) => h.key).join(", ")}` : "all enabled hooks trusted");
-  child.kill();
-})().catch((e) => { console.error("failed:", e.message); child.kill(); process.exit(1); });
+  done(still.length ? 1 : 0);
+})().catch((e) => fail(e.message));
 JS

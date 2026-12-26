@@ -6,7 +6,8 @@
 # Usage: scripts/harness-unit.sh [layer ...]
 #   (no layer)   all of them, in the order below
 #   py           Python: bench scoring, the suite's own library, installers against a fake
-#                release (seconds)
+#                release, the scripts of the skills, the git part of sync-upstream.sh against
+#                throwaway repositories (under a minute)
 #   app          hcodex-app: vitest over the libraries (node) and the components (jsdom), then
 #                the type check (under a minute)
 #   desktop      hcodex-app's Tauri backend: `cargo test` in hcodex-app/src-tauri. Not part of
@@ -52,10 +53,10 @@ python_cmd() {
 }
 
 run_py() {
-  note "py: bench scoring (BN), the test library (HL), installers (IN), skill scripts (SS)"
+  note "py: bench scoring (BN), the test library (HL), installers (IN), skill scripts (SS), upstream sync (SY)"
   local py; py="$(python_cmd)"
   # These areas need no hcodex binary, but the runner prints which one it found.
-  "$py" "$HERE/harness-tests/run.py" -k BN- -k HL- -k IN- -k SS- --jobs 4
+  "$py" "$HERE/harness-tests/run.py" -k BN- -k HL- -k IN- -k SS- -k SY- --jobs 5
 }
 
 run_app() {

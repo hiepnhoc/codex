@@ -79,7 +79,7 @@ scripts/harness-test.sh [binary]   # bộ test từ bên ngoài, trên binary th
 
 | Lớp | Test cái gì | Ở đâu | Khi nào chạy |
 |---|---|---|---|
-| `py` | Chấm điểm của bench, thư viện test, installer với một release giả trên 127.0.0.1 | `scripts/harness-tests/test_*_unit.py` (mã BN, HL, IN) | Sửa `scripts/` |
+| `py` | Chấm điểm của bench, thư viện test, installer với một release giả trên 127.0.0.1, script nằm trong skill, script sync trong repo git tạm | `scripts/harness-tests/test_*_unit.py` (mã BN, HL, IN, SS, SY) | Sửa `scripts/` |
 | `app` | Thư viện của app (hàm thuần, client JSON-RPC, hai transport, store nhận notification) trong node; từng component render trong jsdom: trạng thái hiển thị, thao tác của người dùng và request nó gây ra; rồi type-check | `hcodex-app/tests/*.test.ts` (thư viện), `<Component>.ui.test.tsx` (component), `tests/dom.ts` (vitest + Testing Library) | Sửa `hcodex-app/` |
 | `desktop` | Phần Rust của app: chọn binary và home, chuyển output của app-server thành event, ghi request | `hcodex-app/src-tauri/src/tests.rs` | Sửa `hcodex-app/src-tauri/` |
 | `rust` | Từng bản vá harness trong lõi và TUI | cạnh file được vá, tên `*hcodex*tests*.rs`; nhóm ở `scripts/harness-unit-groups.txt` | Sửa `codex-rs/` |

@@ -117,6 +117,15 @@ class Identity(HarnessTest):
         provider, _home, result = self.default_run()
         self.assertNotIn("authorization", provider.posts()[0]["headers"], result.output)
 
+    def test_ID12_the_shared_background_server_is_off_by_default(self):
+        """`daemon_auto_start` is off on a clean home. On, hcodex wants OpenAI's standalone package before its first screen and exits without it."""
+        for asked, expected in (((), "false"), (("--enable", "daemon_auto_start"), "true")):
+            with self.subTest(asked=asked):
+                code, text = self.sandbox().run("features", "list", *asked)
+                self.assertEqual(code, 0, text)
+                rows = [line.split() for line in text.splitlines() if line.startswith("daemon_auto_start ")]
+                self.assertEqual([row[-1] for row in rows], [expected], text)
+
     def test_ID07_codex_home_is_respected(self):
         """CODEX_HOME moves all state: the session is recorded under it."""
         _provider, sandbox = self.single()

@@ -336,6 +336,34 @@ class AppServerContract(HarnessTest):
         changed = server.wait_for("fs/changed", lambda p: p.get("watchId") == "w1", timeout=15)
         self.assertTrue(changed)
 
+    def test_AS41_open_folders_and_files_need_a_watch_of_their_own(self):
+        """`fs/watch` on a subfolder and on a file in it reports a change there (folders open in Files, open files)."""
+        _a, _b, sandbox, server = self.setup()
+        folder = os.path.join(sandbox.cwd, "src", "lib")
+        path = os.path.join(folder, "store.ts")
+        os.makedirs(folder)
+        with open(path, "w") as f:
+            f.write("old\n")
+        dir_watch, file_watch = f"ide-dir:{folder}", f"ide-file:{path}"
+        # The watch on the workspace sees the files right in it only, so the app adds one per open folder and file.
+        server.request("fs/watch", {"watchId": "ide-root", "path": sandbox.cwd})
+        server.request("fs/watch", {"watchId": dir_watch, "path": folder})
+        server.request("fs/watch", {"watchId": file_watch, "path": path})
+        time.sleep(0.5)
+        with open(path, "w") as f:
+            f.write("written by an agent\n")
+
+        def names_it(params, watch_id):
+            """The host may spell the path another way; the app compares the two like this too."""
+            real = {os.path.normcase(os.path.realpath(p)) for p in params["changedPaths"]}
+            return params.get("watchId") == watch_id and os.path.normcase(os.path.realpath(path)) in real
+
+        for watch_id in (dir_watch, file_watch):
+            self.assertTrue(server.wait_for("fs/changed", lambda p: names_it(p, watch_id), timeout=15), watch_id)
+        # Closing the tab ends its watch; the server takes the same id again when the file is opened anew.
+        server.request("fs/unwatch", {"watchId": file_watch})
+        server.request("fs/watch", {"watchId": file_watch, "path": path})
+
     def test_AS28_command_exec_returns_output(self):
         """`command/exec` runs a command in the workspace and returns exit code and stdout (the Changes tab's git diff)."""
         _a, _b, sandbox, server = self.setup()

@@ -20,11 +20,12 @@ Branch `my-harness` trong repo này. Binary tên `hcodex`, tách hoàn toàn kh�
 | Ô lọc của các bảng chọn có ô lọc (`/model`, `/provider`…) giữ con trỏ terminal ở cuối chữ đã gõ (14/12/2026). Trước đó bảng không đặt con trỏ, nên bộ gõ tiếng Việt (VNI/Telex giữ từ đang gõ rồi nhờ terminal vẽ tại con trỏ) hiện chữ ở cuối danh sách, ô lọc vẫn trống. Danh sách vẫn chỉ lọc khi bộ gõ nhả chữ (dấu cách hoặc phím không phải chữ); muốn lọc theo từng phím thì chuyển sang bàn phím ABC | 2 móc trong `codex-rs/tui/src/bottom_pane/list_selection_view.rs` (`cursor_pos` và nhánh vẽ ô lọc); test `search_cursor_hcodex_tests.rs` |
 | ~~Thread chạy tiếp trên provider nó đã ghi khi profile/`/model` chọn provider khác~~: từ sync 19/11/2026 upstream tự làm việc này (`e115d5f90d`), bản vá hcodex đã gỡ. Cờ `[features] thread_keeps_provider` còn lại như cờ rỗng để config cũ không báo lỗi | `codex-rs/features/src/lib.rs` (cờ rỗng), test canh `thread_on_other_configured_provider_stays_writable` trong `codex-rs/app-server/src/config_manager_provider_tests.rs` |
 | HTTP 429 từ provider **không phải OpenAI** được retry ở lớp HTTP, tôn trọng `Retry-After` (codex gốc không retry 429) | `codex-rs/model-provider-info/src/lib.rs` (`retry_429`), `codex-rs/codex-client/src/retry.rs` (1 dòng gọi) + `retry/hcodex_rate_limit.rs` |
-| `server_is_overloaded`, SSE rate-limit và HTTP `usage_limit_reached` từ proxy được retry cấp turn (2s→30s/lần, tối đa `stream_max_retries`) thay vì kết thúc turn giả; OpenAI chính chủ giữ semantics upstream | `codex-rs/core/src/session/turn.rs`, `codex-rs/core/src/responses_retry.rs` (+ test `core/tests/suite/hcodex_overload_retry.rs`) |
+| `server_is_overloaded` và rate-limit báo **trong stream** được retry cấp turn (2s→30s/lần, tối đa `stream_max_retries`) thay vì kết thúc turn giả. HTTP 429 `usage_limit_reached` của proxy chỉ được retry ở lớp HTTP (`request_max_retries`), hết lượt là turn dừng với lỗi. OpenAI chính chủ giữ semantics upstream | `codex-rs/core/src/session/turn.rs`, `codex-rs/core/src/responses_retry.rs` (+ test `core/tests/suite/hcodex_overload_retry.rs`) |
 | Tool kiểu `namespace` (multi-agent v2 `collaboration`, MCP `mcp__<server>`) được **trải phẳng** thành function `<namespace>__<tool>` cho provider không phải OpenAI (proxy/gateway bỏ qua tool type lạ → model mất tool); call trả về được map lại đúng handler | `codex-rs/core/src/tools/flat_namespaces.rs`, `codex-rs/core/src/tools/router.rs`, `codex-rs/model-provider-info/src/capabilities.rs` (`responses_extensions`) |
 | Item `agent_message` (task gửi cho subagent, final answer gửi về cha) được render thành message `user` thuần cho provider không phải OpenAI (proxy bỏ item lạ → subagent không nhận task) | `codex-rs/core/src/client_common.rs` (`render_agent_messages_as_plain_text`), `codex-rs/core/src/client.rs` |
 
-Diff code so với upstream nhỏ (≈15 file, phần lớn là file mới) → rebase lên upstream dễ.
+Phần lớn code của harness nằm trong file riêng (`hcodex_*.rs`, `*_hcodex_tests.rs`), file upstream chỉ có
+dòng gọi, nên rebase vẫn dễ. Xem mình đã đụng những gì: `git diff --stat main...my-harness -- codex-rs`.
 Sau sync 07/10/2026 nhiều hook harness đã được thay bằng cơ chế upstream: cache catalog
 theo identity provider+auth, `with_provider_catalog()` (không trộn catalog OpenAI),
 `Retry-After` native ở lớp HTTP, `[model_providers.x.capabilities]` của upstream
@@ -93,9 +94,9 @@ Quy ước áp dụng từ 19/11/2026 cho mọi bản vá lõi:
   lại ở từng commit cũ. Ngày 19/11 gộp 77 commit harness thành 1 commit squash (lịch sử cũ ở tag
   `harness-pre-squash-20261119T145649Z`); lịch sử `hcodex-app/` giữ nguyên vì không đụng lõi.
 
-`codex-client` có `test = false` trong `[lib]` (của upstream), nên 3 test trong
-`retry/hcodex_rate_limit.rs` không bao giờ chạy trong `cargo test`; muốn chạy thì tạm đổi thành
-`test = true` rồi `cargo test -p codex-client --lib -- hcodex_rate_limit` (19/11: 3/3 qua).
+`codex-client` của upstream có `test = false` trong `[lib]`, nên tới 26/12/2026 các test trong
+`retry/hcodex_rate_limit.rs` chưa bao giờ chạy trong CI hay gate dù nhóm vẫn xanh. Dòng đó đã bỏ;
+`SC13` đỏ nếu một crate trong `harness-unit-groups.txt` lại bị bỏ qua kiểu này.
 
 ## App desktop: `hcodex-app/` (gộp vào repo 19/11/2026)
 
@@ -410,7 +411,7 @@ harness (hiện chỉ có lượt thật qua `harness-smoke.sh` và ca `LV-22`).
 
 ## Yêu cầu
 
-- Rust toolchain: repo pin `1.95.0` trong `codex-rs/rust-toolchain.toml`
+- Rust toolchain: repo pin `1.99.1` trong `codex-rs/rust-toolchain.toml`
   (rustup tự tải khi build lần đầu).
 - Proxy Responses API đang chạy ở `http://127.0.0.1:8181/v1`
   (`GET /v1/models` để xem model có sẵn: claude-*-5, gpt-5.6-*, …).
@@ -422,8 +423,9 @@ cd ~/github/codex/codex-rs
 
 # V8 cho code-mode host: crate `v8` cần lib tĩnh prebuilt do OpenAI host
 # (asset trên denoland/rusty_v8 không có cho bản này -> 404). Tải 1 lần:
-D=~/.cargo/.rusty_v8/codex-v150.4.0; mkdir -p $D
-B=https://github.com/openai/codex/releases/download/rusty-v8-v150.4.0
+V=$(grep -A1 '^name = "v8"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')   # 152.2.0 lúc viết
+D=~/.cargo/.rusty_v8/codex-v$V; mkdir -p $D
+B=https://github.com/openai/codex/releases/download/rusty-v8-v$V
 T=aarch64-apple-darwin; P=ptrcomp_sandbox_release
 ( cd $D && curl -fsSL -O $B/librusty_v8_${P}_${T}.a.gz \
         && curl -fsSL -O $B/src_binding_${P}_${T}.rs \
@@ -431,7 +433,6 @@ T=aarch64-apple-darwin; P=ptrcomp_sandbox_release
         && shasum -a 256 -c rusty_v8_${P}_${T}.sha256 )
 export RUSTY_V8_ARCHIVE=$D/librusty_v8_${P}_${T}.a.gz
 export RUSTY_V8_SRC_BINDING_PATH=$D/src_binding_${P}_${T}.rs
-# (phiên bản v8 xem trong codex-rs/Cargo.lock; đổi tag/version khi upstream nâng cấp)
 
 # release (khuyên dùng; lần đầu 15–30 phút, sau đó incremental nhanh)
 cargo build --release --bin hcodex --bin codex-code-mode-host
@@ -453,8 +454,10 @@ ln -sf ~/github/codex/codex-rs/target/debug/hcodex ~/.cargo/bin/hcodex
 which hcodex && hcodex --version
 ```
 
-Mỗi lần sửa code harness chỉ cần `cargo build --release --bin hcodex` lại —
-symlink tự trỏ vào binary mới, không cần cài lại.
+Mỗi lần sửa code harness: build lại **rồi copy lại** vào `~/.hcodex/bin` (hai lệnh `cargo build
+--release` và `cp` ở trên). `~/.cargo/bin/hcodex` trỏ vào bản copy đó, không trỏ vào `target/`.
+Trên Mac, ghi đè thẳng lên binary đang chạy có thể làm nó bị hệ thống giết lúc mở: copy ra tên
+khác rồi `mv` (`scripts/sync-upstream.sh --build-only` làm sẵn cả hai việc).
 
 ## Bản dựng sẵn cho Mac + Windows: GitHub Release (07/11/2026)
 
@@ -515,7 +518,7 @@ việc đầu của lộ trình đó:
 | Việc | Ở đâu | Vì sao |
 |---|---|---|
 | `apply_patch` cho mọi model qua proxy, dạng **function** một tham số `input` | `model-provider/src/local_proxy_models.rs` (gán `apply_patch_tool_type`), `core/src/tools/flat_namespaces.rs` (`freeform_as_function_spec`, `freeform_call_input`), `router.rs` (`freeform_function_names`: call trả về dạng function được đổi lại thành payload `Custom` cho handler) | Upstream chỉ còn kiểu `Freeform` (tool `custom` của OpenAI), gateway bỏ qua kiểu đó nên model qua proxy không có `apply_patch`, phải sửa file bằng shell: gpt-6.1-sol gọi `apply_patch` như lệnh PowerShell và hỏng, file sửa bằng `Set-Content` không sinh `fileChange` cho app |
-| Cắt opener tool-call rơi vào text | `core/src/session/turn.rs` (`strip_leaked_tool_markup`, áp ở `OutputItemDone` cho provider không phải OpenAI) | DeepSeek qua Fusebox kết thúc message bằng `<｜DSML｜function_calls` (call thật đến riêng sau đó); rác này vào transcript và app |
+| Cắt opener tool-call rơi vào text | `core/src/session/hcodex_leaked_markup.rs` (`strip_leaked_tool_markup`, áp ở `OutputItemDone` cho provider không phải OpenAI) | DeepSeek qua Fusebox kết thúc message bằng `<｜DSML｜function_calls` (call thật đến riêng sau đó); rác này vào transcript và app |
 | Tool call sai JSON được trả lỗi để model gọi lại | có sẵn upstream (`FunctionCallError::RespondToModel`) | chỉ thêm test pin lại |
 
 Bench vòng 1 lộ thêm ba việc, sửa ngày 06/12 (vòng 2):
@@ -539,7 +542,7 @@ trên Windows nên lỗi chỉ lộ ở CI Linux — giờ chạy cả trên Win
 | Unified diff xoá dòng `-- ghi chú` (SQL, Lua) ra dòng `--- ghi chú`, bị hiểu là tên file cũ → dòng xoá biến mất | `--- x` chỉ là header khi dòng **ngay sau** là `+++ y`; `+++ y` chỉ là header khi đứng ngay sau `--- x` |
 | Tool freeform nằm trong namespace: `responds_as_function` hỏi sau khi tên đã đổi về namespace → output vẫn là `CustomToolCallOutput` | `parallel.rs`: hỏi theo tên model gọi, rồi mới `canonicalize_flat_call` (chưa có test riêng) |
 | Thẻ `<think>` bị xoá cả khi model đang **viết về** thẻ đó | `strip_leaked_reasoning_tags` bỏ qua phần nằm trong backtick (inline và fence) |
-| 12 unit test mới không chạy ở đâu cả | thêm `apply_patch_compat hcodex_nudge hcodex_freeform` vào bộ lọc `--lib` của `hcodex-harness-ci.yml` và gate trong `sync-upstream.sh` |
+| 12 unit test mới không chạy ở đâu cả | thêm `apply_patch_compat hcodex_nudge hcodex_freeform` vào bộ lọc `--lib` (nay ở `scripts/harness-unit-groups.txt`, dùng chung cho CI và gate) |
 
 `Swatinem/rust-cache` ghim theo SHA (v2.9.3) ở cả hai workflow, như các action khác.
 
@@ -590,7 +593,7 @@ không tới — qua Fusebox nó rớt cách bước), minimax-m2.5 trả messag
 
 | Việc | Ở đâu |
 |---|---|
-| Sau ít nhất một tool call trong turn, nếu response không có tool call và text cuối là rỗng / `(empty)` / dòng cuối **báo một hành động** (kết thúc bằng `:` hay `...`, hoặc mở đầu "let me / I'll / I need to…" không có mệnh đề sau) thì hcodex gửi thêm một request với message user `[hcodex] Your last reply ended with "…" and no action followed. Continue: …`. Tối đa 5 lần **liên tiếp** (không có tool call nào ở giữa) và 30 lần cho cả turn, chỉ với provider không phải OpenAI, cờ `[features] hcodex_unfinished_turn_nudge = false` để tắt | `core/src/session/turn.rs`: `hcodex_unfinished_turn_nudge`, `hcodex_line_announces_an_action`, `hcodex_nudge_entry`; ngân sách trong `core/src/session/hcodex_nudge_budget.rs`; cờ trong `features/src/lib.rs` |
+| Sau ít nhất một tool call trong turn, nếu response không có tool call và text cuối là rỗng / `(empty)` / dòng cuối **báo một hành động** (kết thúc bằng `:` hay `...`, hoặc mở đầu "let me / I'll / I need to…" không có mệnh đề sau) thì hcodex gửi thêm một request với message user `[hcodex] Your last reply ended with "…" and no action followed. Continue: …`. Tối đa 5 lần **liên tiếp** (không có tool call nào ở giữa) và 30 lần cho cả turn, chỉ với provider không phải OpenAI, cờ `[features] hcodex_unfinished_turn_nudge = false` để tắt | `core/src/session/hcodex_nudge.rs`: `hcodex_unfinished_turn_nudge`, `hcodex_line_announces_an_action`, `hcodex_nudge_entry`; ngân sách trong `core/src/session/hcodex_nudge_budget.rs`; cờ trong `features/src/lib.rs` |
 | Nudge nằm **trong vòng lặp turn** và được ghép vào đầu request kế, không qua hàng đợi pending input của session: sau một final answer turn không nhận input xếp hàng nữa (dồn sang turn sau) — đúng lúc nudge cần chạy | `run_turn`: `hcodex_pending_nudge` |
 | `</think>` gateway để lọt cuối text của DeepSeek bị bỏ, chữ giữ nguyên | `strip_leaked_reasoning_tags` |
 
@@ -655,7 +658,7 @@ phải mặc định.
 Dòng chỉ được nối vào cuối history nên không phá prompt cache; mỗi bước tốn khoảng 25 token.
 Test: `RQ20` (bật: request sau mỗi bước có thêm đúng một dòng, nằm ngay sau output của tool),
 `RQ21` (mặc định không có dòng nào), unit test `hcodex_meter_tests.rs` (đã thêm `hcodex_meter`
-vào bộ lọc `--lib` của CI và `sync-upstream.sh`).
+vào bộ lọc `--lib` trong `scripts/harness-unit-groups.txt`).
 
 **Đo trên máy Mac, `hibox:deepseek-3.2`, 4 task × 4 lần, timeout 300 s:**
 
@@ -859,9 +862,9 @@ Những chỗ test chỉ ra mà **chưa sửa** (sửa là đổi hành vi, đ�
 | Ở đâu | Chuyện gì |
 |---|---|
 | Hook của plugin trên Windows | Lệnh hook chạy trong PowerShell, nên `"đường dẫn" "script"` kiểu sh thoát mã 1; phải viết `& "…" "…"` |
-| `scripts/harness-unit-groups.txt` | `app-server/src/config_manager_hcodex_tests.rs` không nhóm nào chạy (đã thêm nhóm; `SC13` giữ cho chuyện này không lặp lại) |
 
-Mười một dòng về app từng nằm trong bảng này đã sửa ngày 25/12/2026, xem mục ngay dưới.
+`app-server/src/config_manager_hcodex_tests.rs` từng không nhóm nào chạy; đã có nhóm, và `SC13` giữ
+cho chuyện này không lặp lại. Mười một dòng về app từng nằm trong bảng này đã sửa ngày 25/12/2026, xem mục ngay dưới.
 
 Dòng `hcodex --help` in "Codex CLI" và `Usage: codex` cũng đã sửa ngày 25/12/2026:
 
@@ -1123,6 +1126,120 @@ quay lại, gửi câu thứ hai, sang phiên khác, quay lại: hai câu hỏi 
 Chưa thử trên app thật, mới có unit test: Stop đúng lúc đang hỏi quyền, server treo không đọc
 stdin, hai lần start chồng nhau, và mọi nhánh macOS.
 
+## Soát lại toàn bộ source, vá lỗi và bù unit test (26/12/2026)
+
+Đọc lại từng phần của harness (lõi Rust, provider, TUI/CLI, app, Fusebox, script, bench, CI), mỗi chỗ
+nghi ngờ thì viết test trước cho nó đỏ rồi mới sửa. Dưới đây là những gì **đổi khi dùng**, không phải
+danh sách đầy đủ.
+
+**Lõi và `apply_patch`**
+
+| Thấy | Bây giờ |
+|---|---|
+| Hunk kiểu unified mà dòng ngữ cảnh mất dấu cách (`def second():` ở cột 0) có thể sửa nhầm hàm giống nó nằm trước | dòng đó được giữ làm ngữ cảnh, sửa đúng hàm nó gọi tên |
+| Hunk chỉ thêm dòng, không có ngữ cảnh, chỉ có số dòng: dòng mới rơi xuống **cuối file** mà báo thành công | bị từ chối, kèm cách chỉ chỗ |
+| Một hunk gộp hai chỗ sửa cách xa nhau thì cả patch hỏng | được cắt thành từng chỗ nếu mỗi chỗ chỉ khớp **một** nơi; khớp hai nơi thì không đoán |
+| Nudge được đếm như lời của người dùng khi nén lịch sử | nudge là loại item riêng, đi cùng lượt của nó; người dùng tự viết chữ "[hcodex]" thì vẫn là người dùng |
+| Lượt bị provider chặn được cất đi, nhưng câu nudge **trích lại** chính lượt đó thì ở lại; stream đứt trước đó ăn mất lần thử lại kèm hướng dẫn | nudge đi cùng lượt của nó; lần thử lại kèm hướng dẫn đếm riêng |
+| Ở Plan mode, câu trả lời chỉ có mỗi bản kế hoạch bị coi là "chưa trả lời gì" và bị nudge | bản kế hoạch là câu trả lời, lượt kết thúc |
+| Role có `model_provider` được giới thiệu với model là chạy trên provider đó, kể cả khi tính năng này đang tắt | chỉ nêu tên provider khi nó thật sự được dùng |
+| `Retry-After: 0` kèm 429: thử lại liền tay, đốt hết số lần | provider ngoài: dưới 1,5 giây coi như không có, chờ theo nhịp của harness |
+
+**Provider và model**
+
+| Thấy | Bây giờ |
+|---|---|
+| Một dòng lạ trong `/models` làm mất cả danh sách | bỏ đúng dòng đó; không dòng nào đọc được thì báo lỗi, không trả danh sách rỗng |
+| Danh sách model hỏi bằng header khác với lúc chat; login OpenAI có thể được gửi sang provider không xin nó | hỏi đúng như một lượt chat; login chỉ đi tới provider có khai báo |
+| Model không có trong danh sách của provider bị coi là model OpenAI lạ: prompt gốc, context 272.000 | được đối xử như model của provider: prompt trung tính, context **1.000.000** (sai thì đặt `context_window` trong `model_overrides.toml`) |
+| Effort mặc định không nằm trong danh sách effort của model | lấy mức gần nhất có trong danh sách |
+
+**TUI và CLI**
+
+- `/provider`: thêm lại một id với cùng URL thì giữ key, URL mới thì **bỏ** key cũ (key không bao giờ đi theo sang
+  địa chỉ khác); id có sẵn bị từ chối; config được nạp thử trước khi ghi, hỏng thì trả mọi file về như cũ.
+- Đổi provider lúc lượt đang chạy bị từ chối thay vì làm mất lượt; chữ đang gõ được mang sang phiên mới.
+- `/model`: provider hỏi hụt được hỏi lại ở lần mở sau; danh sách về giữa lúc gõ không xoá chữ lọc và không
+  giấu các dòng khớp ở trên.
+- Thông báo cập nhật, `hcodex doctor` và gợi ý cài đặt không còn trỏ về package hay installer của openai/codex.
+- `daemon_auto_start` **tắt** mặc định: mỗi terminal một tiến trình riêng, không có server nền dùng chung ngoài ý muốn.
+- `/resume`: tin cuối có đính kèm ảnh hay âm thanh vẫn hiện chữ của nó (trước đây cả tin bị coi là ghi chú của harness).
+- Khối "agent đang chạy": một chat xong lượt không còn xoá đồng hồ của agent ở chat khác.
+
+**App** (chi tiết và ảnh chụp trong `hcodex-app/README.md`)
+
+| Thấy | Bây giờ |
+|---|---|
+| Tool MCP cần xin phép thì app **tự từ chối**, không ai hỏi mày | mọi câu server có thể hỏi (lệnh, file, tool MCP, form và địa chỉ của MCP, thêm quyền, câu hỏi của agent) đều có thẻ riêng; loại app không hiểu thì bị từ chối **kèm lý do** trong đoạn chat |
+| Đóng tab, đổi thư mục, mở phiên khác, đóng cửa sổ: chữ chưa lưu mất không hỏi | hỏi Save / Don't save / Cancel; cửa sổ chờ câu trả lời, trang chết thì bấm đóng lần hai vẫn đóng được |
+| Lưu file mà agent vừa ghi: đè mất bản của agent | hỏi giữ bản nào; tab có chấm vàng khi đĩa và editor cùng đổi |
+| Mở rồi lưu file không phải UTF-8 (hoặc nhị phân, UTF-16): file hỏng | mở chỉ để đọc, nói vì sao; BOM được giữ; file trên 5 MB không mở |
+| Cùng một file mở hai tab trên Windows (`C:\` và `C:/`) | một tab |
+| Cây thư mục và tab Changes không thấy file agent ghi trong thư mục con | đọc lại sau mỗi bước có thể đổi file, và canh các thư mục đang mở |
+| Provider chết: app hiện "Working" mãi, không nói đang thử lại; cảnh báo config không ai thấy | dòng thử lại kèm lý do; cảnh báo hiện trong đoạn chat |
+| Phiên đang chờ mày trả lời trông y như phiên đang chạy | chấm khác màu, có viền, tooltip "Waiting for your answer" |
+| Mở phiên A rồi bấm ngay phiên B: A trả lời trễ và kéo màn hình về A; tin đầu của phiên mới cũng vậy | câu trả lời trễ chỉ vào danh sách |
+| Chat và Code dùng chung lựa chọn model; nháp và thư gửi agent mất khi đổi tab; cây file gập lại | mỗi bên nhớ riêng |
+| Link tới file trong câu trả lời không bấm được | mở đúng file, đúng dòng (`src/a.ts:12`, `#L12`) |
+| Diff quá 15 giây báo "Not a git repository" | nói đúng là hết giờ |
+| Lỗi khi vẽ: cửa sổ trắng; server không trả lời: đứng ở "starting" | màn hình lỗi có nút Reload; sau 30 giây hiện log và nút Restart |
+| Windows: Ctrl+C trong Terminal không chép được chữ đang chọn | chép; không chọn gì thì vẫn ngắt lệnh |
+| Gửi lại sau khi provider từ chối: dòng lỗi cũ vẫn nằm dưới chữ "Working" | mất ngay khi tin mới đi |
+| Phiên mới không có ở thanh bên cho tới khi lượt đầu xong (server chỉ liệt kê phiên đã có tin nhắn, app thì hỏi danh sách ngay lúc tạo) | hiện ngay khi tin đầu tới server, kèm chấm "đang chạy" hoặc "đang chờ mày" |
+| Phiên cũ mở lại dùng tiếp vẫn nằm dưới và ghi "3d" (app xếp theo `updatedAt`, mà server để nguyên mốc đó từ lúc tạo) | xếp và ghi tuổi theo lần dùng cuối (`recencyAt`) |
+| Tab của file có sửa chưa lưu dài thêm vì dấu chấm, nút × chui dưới nút `+` | dải tab tự cuộn cho tab đang mở hiện trọn |
+
+**Fusebox**
+
+| Thấy | Bây giờ |
+|---|---|
+| Kiro: stream hỏng hoặc im lặng trước chữ đầu tiên thì client nhận luôn cái lỗi | chuyển sang tài khoản kế, client không thấy gì |
+| Kiro: kết nối đứt giữa chừng, nửa câu trả lời (hoặc nửa lệnh gọi tool) được coi là xong | báo lỗi, để client thử lại |
+| Kiro: câu trả lời **nói về** thẻ `<thinking>` bị cắt mất đoạn đó | thẻ chỉ được hiểu là suy nghĩ khi có yêu cầu suy nghĩ, hoặc ở ngay đầu câu trả lời |
+| Key hết tiền: client được bảo "chờ rồi thử lại"; 429 bình thường của Google bị hiểu là hết tiền | hết tiền thì trả đúng câu từ chối của provider; 429 có hẹn giờ luôn là giới hạn tốc độ |
+| Trang Processes: bấm Kill sau khi agent đã thoát có thể trúng chương trình khác mang lại số pid đó | server quét lại ngay lúc bấm, chỉ gửi tới tiến trình còn thuộc agent đó |
+| Trang Processes hiện nguyên API key nằm trên dòng lệnh; chế độ riêng tư vẫn lộ tên dự án | key hiện thành `***`; tên agent, tool, sub-agent bị che |
+| Lưu danh sách model của tài khoản làm mất bớt alias khi một model có nhiều alias | giữ đủ |
+| Script cài báo "Codex giờ dùng Fusebox" dù config đang chọn provider khác, và đặt luôn `model` cho provider đó; bản Windows đọc config có chữ Việt sai bảng mã | nói đúng là chưa dùng và phải đổi dòng nào, không đụng `model`; đọc ghi UTF-8 |
+
+**Script**: `sync-upstream.sh` (rebase không bắt đầu được mà vẫn báo xong; xung đột bỏ dở), installer Windows (cập
+nhật nửa chừng hỏng thì trả lại bản cũ), `hc-find-session.sh` (từ khoá là regex), `hc-approve-hooks.sh`
+(server chết mà báo đã duyệt), bench (`probe.py` tạo file key với quyền mở rồi mới khoá; `wire.py` có thể sót
+request cuối của một lần chạy, và ghi ngược thứ tự hai request đến sát nhau).
+
+**Chính bộ test**: nhóm `codex-cli` ghi sai tên ca nên ca chọn lệnh cập nhật trên Windows chưa bao giờ chạy mà nhóm
+vẫn xanh; `SC22` giờ đỏ khi một bộ lọc không khớp ca nào. Trước đó `codex-client` cũng bị bỏ qua kiểu này (`SC13`).
+
+**CI**: `hcodex-harness-ci.yml` chạy cho mọi file mà bộ test này kiểm, thêm job `app-shell` (vỏ Tauri) và `fusebox`.
+Repo public nên không tốn phút Actions.
+
+**Kết quả**
+
+Máy bàn Windows, trên đúng source của lần commit này:
+
+| Phần | Kết quả |
+|---|---|
+| App | vitest 50 file, **2644** test xanh (trước đợt này 2287); `tsc` source và test sạch với kiểu sinh từ binary mới; vỏ Tauri `cargo test --lib` 78 xanh (trước 71) |
+| Nhóm Rust của harness (`harness-unit-groups.txt`) | 874 ca xanh, 1 ca `ignored` |
+| Suite trên binary mới | 359 đậu (SC-22 chạy lại sau khi sửa tên lọc), 1 lỗ hổng đã biết (MD-16), 14 bỏ qua vì chỉ dành cho hệ khác |
+| Lớp `py` | Windows 166 đậu; Linux (WSL) 151 đậu, 15 bỏ qua vì là ca của installer Windows |
+| Fusebox | JS 221, Python 59 (trên Linux), Rust 1114 đậu |
+| **Cả** test thư viện của lõi (`codex-core --lib`, 3409 ca) | 3384 đậu, 21 đỏ; đúng 21 ca đó cũng đỏ trên bản trước đợt này |
+| **Cả** test thư viện của TUI (`codex-tui --lib`, 7316 ca) | 7048 đậu, 264 đỏ: 255 đỏ sẵn trên bản trước (tên hcodex trong ảnh chụp, màn hình trạng thái, `/model` gộp), 6 chỉ đỏ khi chạy song song, 2 đã vá trong đợt này, 1 đỏ có chủ ý (`recap_generation…`: yêu cầu tóm tắt giờ cũng có `apply_patch`) |
+| App chạy thật | giao diện trong trình duyệt, app-server là binary mới, home tạm, provider giả: Allow và Deny, ghi file, sửa rồi đóng tab, sub-agent, task list, mở lại phiên cũ, Chat, trang Providers. Ba dòng cuối của bảng App lòi ra ở lượt này, unit test không thấy |
+
+Mỗi test mới đều được xem **đỏ** khi bỏ bản sửa của nó.
+
+**Chưa kiểm được**
+
+- **macOS**: chưa build và chưa chạy gì trên máy Mac với code này. Job `app-shell` của CI chạy phần vỏ trên macOS lần
+  đầu ở lần push này.
+- Cửa sổ Tauri chưa mở lại với code của đợt này, installer của app chưa đóng lại.
+- Fusebox chưa thử với tài khoản thật: chuyển tài khoản giữa chừng mới có test với server giả.
+- Chưa đo lại bằng bench với model thật: các bản vá `apply_patch` và nudge mới có unit test và suite, **chưa có số
+  trước/sau**.
+- `cargo clippy` chưa chạy.
+
 ## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
 
 Đo lại 7 model trên bản có system prompt đầy đủ (chi tiết:
@@ -1144,10 +1261,9 @@ khoá theo provider cấu hình): sửa ở test, nhóm TUI lại lọc theo `pr
 
 > **Trạng thái 12/12/2026:** crate biên dịch được và unit test xanh trên máy bàn Windows
 > (`cargo test -p codex-memories-write -- hcodex_tests`: 12 qua, test symlink chỉ chạy trên
-> Unix). **Chưa có binary mới** (máy thiếu bộ nhớ ảo cho release build, Actions của fork còn bị
-> GitHub tắt), nên `MM03`/`MM07`/`MM08` chưa được chạy trên bản đã vá: trên 0.1.6 suite `MM` ra
-> đúng hình dự đoán, 5 xanh và ba case đó đỏ vì là ba hành vi bản vá đổi. Chạy suite trên binary
-> mới trước khi phát hành.
+> Unix). Bản vá có trong release từ `hcodex-v0.1.7` (18/12/2026), và job `verify` của release chạy
+> cả suite `MM` trên binary đó trước khi phát hành. Trên 0.1.6 `MM03`/`MM07`/`MM08` đỏ, vì đó là ba
+> hành vi bản vá đổi.
 
 Upstream có sẵn trí nhớ giữa các phiên, tắt mặc định, harness chưa từng đụng tới. Bật bằng
 `[features] memories = true`. Sau một turn có input, hai việc chạy nền:
@@ -1206,7 +1322,7 @@ qua nó**. Bản đồ bất biến → mã test nằm ở `scripts/harness-test
 
 | Khi nào | Ở đâu | Chặn gì |
 |---|---|---|
-| Mỗi push `my-harness` đụng `codex-rs/`, `scripts/harness-tests/`, `hcodex-app/` | `.github/workflows/hcodex-harness-ci.yml`: build hcodex trên Linux (cache cargo), chạy suite, chạy `cargo test` 4 nhóm harness giống gate của `sync-upstream.sh` | CI đỏ, tóm tắt ca fail trong Step Summary |
+| Mỗi push `my-harness` đụng `codex-rs/`, `hcodex-app/`, `proxies/`, `docs/hcodex-skills/` hay một script của harness (danh sách đủ ở `paths`; `SC19` canh nó) | `.github/workflows/hcodex-harness-ci.yml`: build hcodex trên Linux (cache cargo) và chạy suite; `cargo test` mọi nhóm trong `scripts/harness-unit-groups.txt` như gate của `sync-upstream.sh`; test không cần build; vỏ Tauri của app trên macOS và Windows; test của `proxies/fusebox` | CI đỏ, tóm tắt ca fail trong Step Summary |
 | Mỗi tag `hcodex-v*` | job `verify` trong `hcodex-release.yml`: tải artifact Mac và Windows vừa build, chạy suite trên **đúng binary sắp phát hành** | job `release` cần `verify` xanh |
 | Mỗi lần sync trên Mac | `sync-upstream.sh` (như trước) | không cài binary mới |
 
@@ -1261,7 +1377,7 @@ Running/Finished với badge Failed. Hai điều rút ra:
 | Việc | Cách làm trên Windows |
 |---|---|
 | hcodex | `install.ps1` của release → `%USERPROFILE%\.hcodex\bin` (0.1.3). Khi `hcodex.exe` đang chạy (app-server của app) thì installer rename nó thành `.old` rồi mới ghi |
-| Config, skill, role | Gói trên Mac: `cd ~/.hcodex && tar -chzf ~/hcodex-config.tgz config.toml *.config.toml AGENTS.md hooks.json agents skills rules provider-credentials jira.env proxy`, giải nén vào `%USERPROFILE%\.hcodex`, rồi đổi `/Users/hiepln/` → `C:/Users/<user>/`; riêng `~/.cargo/bin/hcodex` → `.hcodex/bin/hcodex.exe`, `uvx` → `uvx.exe`. Dấu `/` dùng được trong TOML và trong lệnh của Windows |
+| Config, skill, role | Gói trên Mac: `cd ~/.hcodex && tar -chzf ~/hcodex-config.tgz config.toml *.config.toml AGENTS.md hooks.json agents skills rules provider-credentials jira.env proxy`, giải nén vào `%USERPROFILE%\.hcodex`, rồi đổi `/Users/you/` → `C:/Users/<user>/`; riêng `~/.cargo/bin/hcodex` → `.hcodex/bin/hcodex.exe`, `uvx` → `uvx.exe`. Dấu `/` dùng được trong TOML và trong lệnh của Windows |
 | Provider | `cliproxy.acbs.tech` bị chặn từ mạng nhà (TCP 443 timeout). Dùng **Fusebox cài trên Windows** (`%LOCALAPPDATA%\Fusebox\fusebox.exe`, config `%USERPROFILE%\.fusebox\config.yaml`, cùng cổng 8317) nên provider `hibox` trong config dùng y nguyên; account của Fusebox là file JSON trong `~/.fusebox`, login bằng `fusebox --config ... login <provider>`, xoá account = xoá file |
 | Build app | Cần Visual Studio Build Tools 2022 (workload C++, cài bằng `winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`, ~4 GB trên C:) và toolchain `stable-x86_64-pc-windows-msvc` pin riêng cho `hcodex-app/src-tauri` (`rustup override set`). Vỏ Tauri compile ~3 phút, `pnpm tauri build` ra `…/release/bundle/nsis/hcodex_0.1.0_x64-setup.exe` |
 | App trên Windows | Terminal mở PowerShell; Changes/Files chạy script qua `C:/Program Files/Git/bin/bash.exe` (Git for Windows). `command/exec` của app-server **không tìm được program viết bằng dấu `\`**, phải dùng `/`; `bash.exe` theo PATH có thể trúng launcher WSL nên dùng đường dẫn tuyệt đối. Trang Proxies không có trên Windows: sidebar ẩn nó vì start/stop là job launchd. Từ 26/12/2026 `bash.exe` được tìm ở 4 chỗ cài quen thuộc, xem "Rà app để build và dùng được trên Windows và macOS" |
@@ -1314,7 +1430,7 @@ cd ~/.hcodex && tar -chzf ~/hcodex-config.tgz config.toml *.config.toml AGENTS.m
   agents skills rules provider-credentials jira.env proxy 2>/dev/null
 # chép ~/hcodex-config.tgz sang Windows (\\wsl$\Ubuntu\home\<user>\ hoặc scp), rồi trong WSL:
 cd ~/.hcodex && tar -xzf ~/hcodex-config.tgz
-sed -i "s#/Users/hiepln/.cargo/bin/hcodex#$HOME/.cargo/bin/hcodex#; s#/Users/hiepln/.local/bin/uvx#$HOME/.local/bin/uvx#; s#/Users/hiepln/#$HOME/#g" config.toml *.config.toml
+sed -i "s#/Users/you/.cargo/bin/hcodex#$HOME/.cargo/bin/hcodex#; s#/Users/you/.local/bin/uvx#$HOME/.local/bin/uvx#; s#/Users/you/#$HOME/#g" config.toml *.config.toml
 ```
 
 Provider: `local-proxy` (Kiro `:8181`) và `hibox` (Fusebox `:8317`) chạy trên Mac, máy
@@ -1350,7 +1466,7 @@ Chạy được với **zero config**. Ví dụ tuỳ chỉnh:
 model = "claude-opus-5"             # đổi model mặc định
 model_context_window = 200000
 
-[projects."/Users/hiepln/github/codex"]
+[projects."/Users/you/github/codex"]
 trust_level = "trusted"             # bật project-local config/hooks/execpolicy
 ```
 
@@ -1532,12 +1648,15 @@ Model đang dùng được chọn sẵn khi mở.
 Chi tiết:
 - Lúc mở `/model`, hcodex gọi `GET /models` của các provider khác **song song**,
   timeout 3s/provider, cache 5 phút. Provider lỗi (không có key, không chạy)
-  hiện một dòng mờ "`<id>` unavailable: lý do", không chặn popup.
+  hiện một dòng mờ "`<id>` unavailable: lý do", không chặn popup, và được hỏi lại ở lần mở sau.
+  Danh sách về giữa lúc đang gõ thì chữ lọc và dòng đang chọn còn nguyên.
 - Provider cần đăng nhập OpenAI/AWS (`openai`, `amazon-bedrock`) không được
   liệt kê chéo. Ẩn một provider khỏi danh sách gộp:
   `[model_providers.<id>.capabilities] list_models = false`.
 - Effort của model mới về mặc định của nó, chỉnh lại bằng `/model`.
-- Những `/new` sau đó trong cùng process dùng provider vừa chọn.
+- Những `/new` sau đó trong cùng process dùng provider vừa chọn, chỉ khi lần đổi thành công.
+- Đang có lượt chạy thì không đổi provider: lời nhắc bảo bấm Esc hoặc chờ. Chữ đang gõ dở theo
+  sang chat mới.
 - Đường tắt gõ tay: `/provider use <id> [model]` (hoặc `/provider <id> <model>`);
   "Use it now" trong wizard `/provider` cũng chuyển ngay tại chỗ thay vì mở
   thread mới.
@@ -1564,8 +1683,13 @@ Kết quả ghi vào:
 - `~/.hcodex/<id>.config.toml` → profile (`model_provider`, `model`)
 - nếu chọn "mặc định": thêm `model_provider`/`model` ở đầu `config.toml`
 
-Chạy lại `/provider` với cùng id thì cập nhật đè. Ô nhập key được mask; key không
-được nhận trong dạng lệnh một dòng để tránh rơi vào history. Muốn dùng biến môi
+Chạy lại `/provider` với cùng id thì cập nhật đè. Không gõ key: cùng base URL thì **giữ key đang
+lưu**, đổi base URL thì key cũ bị gỡ (không gửi key của chỗ này sang chỗ khác) và lời nhắc nói rõ.
+Id trùng provider có sẵn (`local-proxy`, `openai`, `ollama`…) bị từ chối ngay ở bước đầu, vì
+`config.toml` khai lại chúng thì hcodex không mở được nữa. Trước khi ghi, config sau khi sửa được nạp
+thử trên một bản sao; nạp không được thì không file nào bị đổi (26/12/2026).
+
+Ô nhập key được mask; key không được nhận trong dạng lệnh một dòng để tránh rơi vào history. Muốn dùng biến môi
 trường thay cho credential file thì sửa provider: xoá bảng `auth`, thêm
 `env_key = "X"`.
 
@@ -2333,13 +2457,16 @@ Script bảo vệ mày thế nào:
 - Trước khi rebase: tag `harness-pre-sync-<UTC>` trên `my-harness`. Sync hỏng thì
   `git rebase --abort && git reset --hard <tag>` là về y cũ.
 - `rerere` bật: conflict đã resolve một lần sẽ tự resolve lại lần sau.
-- Trước khi cài: backup binary đang dùng vào `~/.hcodex/backup/`, chạy unit test
-  harness (`codex-model-provider`, `provider_setup`, `command_popup`), build release,
+- Rebase không bắt đầu được (hook, `index.lock`, file chưa track nằm đúng chỗ) thì script dừng với
+  lỗi, không build. Lần sync trước dừng vì conflict rồi `reset` về tag thì lần sau gặp lại conflict
+  đó, không báo "already up to date" (26/12/2026; test `SY01`–`SY09`).
+- Trước khi cài: backup binary đang dùng vào `~/.hcodex/backup/`, chạy mọi nhóm unit test
+  trong `scripts/harness-unit-groups.txt`, build release,
   rồi `scripts/harness-smoke.sh` trên binary **mới build**: version, danh tính trong
   request cho 3 họ model (không cần mạng), `/model` phải lấy list từ proxy, 1 turn
   `exec` qua proxy mặc định, và 1 turn thật cho từng dòng `provider model` trong
   `~/.hcodex/smoke-turns.txt`. Sau smoke là `scripts/harness-test.sh` trên cùng binary
-  (117 ca với provider giả lập, khoảng 1 phút; xem mục "Bộ test của harness"). Fail ở
+  (hơn 350 ca với provider giả lập, vài phút; xem mục "Bộ test của harness"). Fail ở
   bước nào thì binary cũ vẫn nguyên, không symlink đè. Provider tự chết hoặc hết quota
   chỉ là WARN, không chặn cài (chi tiết ở mục "Sự cố thường gặp").
 - Cảnh báo nếu `Cargo.lock` nâng `v8` khác với artifact V8 đang cache.
@@ -2464,32 +2591,38 @@ trong một home tạm trỏ vào provider đó, rồi kiểm cả hai đầu: h
 trả lời (kể cả 429, 500, stream đứt, tool call, sub-agent).
 
 ```bash
-scripts/harness-test.sh                 # 117 ca offline, khoảng 1 phút, test hcodex trên PATH
+scripts/harness-test.sh                 # mọi ca offline, vài phút, test hcodex trên PATH
 scripts/harness-test.sh --live          # thêm 22 ca kiểm ~/.hcodex thật của máy này
 scripts/harness-test.sh --list          # in toàn bộ ca test: mã, mô tả
 scripts/harness-test.sh -k RT -k AS21   # chỉ chạy ca có mã/tên chứa chuỗi đó
 scripts/harness-test.sh path/to/hcodex  # test một binary khác (bản vừa build, bản backup)
 ```
 
-| Nhóm | Số ca | File | Canh cái gì |
-|---|---|---|---|
-| `ID` danh tính | 8 | `test_identity.py` | home mặc định `~/.hcodex`, không tạo `~/.codex`; provider mặc định `local-proxy`, model mặc định `claude-sonnet-5.5`; `HCODEX_PROXY_URL` / `HCODEX_PROXY_API_KEY`; `CODEX_HOME`; banner `hcodex` |
-| `RQ` request gửi provider | 8 | `test_request.py` | prompt hệ thống mở đầu trung lập cho 5 họ model (gemini, claude, gpt, qwen, glm); không có tool kiểu `namespace`; tool multi-agent và MCP được trải phẳng, call MCP trải phẳng về đúng server; tên model giữ nguyên; gọi `POST /responses` có `stream` |
-| `TN` lượt chạy | 9 | `test_turn.py` | trả lời, tool shell khứ hồi, sandbox chỉ đọc chặn ghi, `workspace-write` ghi được trong và không ghi được ngoài workspace, `resume` mang đủ hội thoại cũ, `--ephemeral`, đếm token |
-| `RT` lỗi provider và retry | 11 | `test_retry.py` | 429 được retry và tôn trọng `Retry-After`; 429 mãi thì báo lỗi chứ không treo; `server_is_overloaded` và rate limit trong stream được retry cấp turn; 500 và stream đứt giữa chừng được retry; 400 và 401 không retry; provider chết thì báo "Reconnecting" |
-| `MD` model | 16 | `test_models.py` | danh sách model lấy từ provider, không trộn catalog OpenAI; gộp id `-effort-*`; effort mặc định; `context_window` và `input_modalities` từ `/models`; `model_overrides.toml` (chung, theo provider, `instructions`, `instructions_file`); `/models` hỏng vẫn chạy được turn |
-| `PV` provider | 11 | `test_providers.py` | turn chỉ tới đúng provider; `-c model_provider=`; profile `<tên>.config.toml`; `provider-credential`; key qua `auth.command` gửi cả ở `/responses` lẫn `/models`; `env_key`; `experimental_bearer_token`; key không lọt sang provider khác; các cờ harness nạp sạch |
-| `AG` sub-agent | 8 | `test_agents.py` | task tới sub-agent dưới dạng message `user` thuần; không còn item `agent_message`; cha nhận được câu trả lời của con; `default_subagent_model`; role chạy trên provider riêng khi bật `agent_role_provider` và bị bỏ qua khi tắt; `developer_instructions` của role |
-| `AS` hợp đồng app-server của app desktop | 40 | `test_app_server.py` | đúng các lệnh `hcodex-app` gọi: `initialize`, phiên Chat chỉ đọc, phiên Code ghi được, xin duyệt khi lệnh đòi thoát sandbox, item và token của một turn, lỗi provider, `turn/interrupt`, `thread/list` mọi provider và lọc theo thư mục, `thread/read`, resume sau khi khởi động lại, fork sang provider khác giữ hội thoại và giữ quyền, đổi model theo turn, sub-agent hiện trong thread cha, `fs/*`, `fs/watch`, `command/exec`, terminal `process/*`, trang Skills/Plugins/MCP, lệnh không sandbox hỏi được launchd (trang Proxies) |
-| `SC` script | 11 | `test_scripts.py` | mọi script harness qua `bash -n` và có quyền chạy; `hc-find-session.sh`; skill trong `docs/hcodex-skills` đúng định dạng; app `hcodex-app` type-check với giao thức sinh từ binary đang test, và luôn gửi quyền Chat/Code khi start, resume, fork; `proxies/fusebox` đủ file và không có config, key hay dữ liệu tài khoản nào nằm trong git; app và `fusebox.sh` khai cùng một job, địa chỉ, provider |
-| `LV` máy thật (`--live`) | 22 | `test_live.py` | `~/.hcodex/config.toml` hợp lệ và hcodex nạp được; provider nào cũng có `base_url`; profile và role trỏ tới provider có thật; **model của từng role và `default_subagent_model` có trong `/models` của provider đó** (hỏi provider thật, provider chết thì bỏ qua); `auth.command` chạy được và có key; file token mode 600; skill không có symlink gãy; `hcodex` trên PATH đúng là bản đã cài; job kiểm upstream hằng đêm còn chạy; Fusebox đang chạy bằng job launchd và `hibox` liệt kê được model. Chỉ đọc, không in key |
+Số ca của từng nhóm: `scripts/harness-test.sh --list` (bảng này không ghi số vì nó cũ rất nhanh).
+
+| Nhóm | File | Canh cái gì |
+|---|---|---|
+| `ID` danh tính | `test_identity.py` | home mặc định `~/.hcodex`, không tạo `~/.codex`; provider mặc định `local-proxy`, model mặc định `claude-sonnet-5.5`; `HCODEX_PROXY_URL` / `HCODEX_PROXY_API_KEY`; `CODEX_HOME`; banner `hcodex` |
+| `RQ` request gửi provider | `test_request.py` | prompt hệ thống mở đầu trung lập cho 5 họ model (gemini, claude, gpt, qwen, glm); không có tool kiểu `namespace`; tool multi-agent và MCP được trải phẳng, call MCP trải phẳng về đúng server; tên model giữ nguyên; gọi `POST /responses` có `stream` |
+| `TN` lượt chạy | `test_turn.py` | trả lời, tool shell khứ hồi, sandbox chỉ đọc chặn ghi, `workspace-write` ghi được trong và không ghi được ngoài workspace, `resume` mang đủ hội thoại cũ, `--ephemeral`, đếm token |
+| `RT` lỗi provider và retry | `test_retry.py` | 429 được retry và tôn trọng `Retry-After`; 429 mãi thì báo lỗi chứ không treo; `server_is_overloaded` và rate limit trong stream được retry cấp turn; 500 và stream đứt giữa chừng được retry; 400 và 401 không retry; provider chết thì báo "Reconnecting" |
+| `MD` model | `test_models.py` | danh sách model lấy từ provider, không trộn catalog OpenAI; gộp id `-effort-*`; effort mặc định; `context_window` và `input_modalities` từ `/models`; `model_overrides.toml` (chung, theo provider, `instructions`, `instructions_file`); `/models` hỏng vẫn chạy được turn |
+| `PV` provider | `test_providers.py` | turn chỉ tới đúng provider; `-c model_provider=`; profile `<tên>.config.toml`; `provider-credential`; key qua `auth.command` gửi cả ở `/responses` lẫn `/models`; `env_key`; `experimental_bearer_token`; key không lọt sang provider khác; các cờ harness nạp sạch |
+| `AG` sub-agent | `test_agents.py` | task tới sub-agent dưới dạng message `user` thuần; không còn item `agent_message`; cha nhận được câu trả lời của con; `default_subagent_model`; role chạy trên provider riêng khi bật `agent_role_provider` và bị bỏ qua khi tắt; `developer_instructions` của role |
+| `AS` hợp đồng app-server của app desktop | `test_app_server.py` | đúng các lệnh `hcodex-app` gọi: `initialize`, phiên Chat chỉ đọc, phiên Code ghi được, xin duyệt khi lệnh đòi thoát sandbox, item và token của một turn, lỗi provider, `turn/interrupt`, `thread/list` mọi provider và lọc theo thư mục, `thread/read`, resume sau khi khởi động lại, fork sang provider khác giữ hội thoại và giữ quyền, đổi model theo turn, sub-agent hiện trong thread cha, `fs/*`, `fs/watch`, `command/exec`, terminal `process/*`, trang Skills/Plugins/MCP, lệnh không sandbox hỏi được launchd (trang Proxies) |
+| `SC` script | `test_scripts.py` | mọi script harness qua `bash -n` và có quyền chạy; `hc-find-session.sh`; skill trong `docs/hcodex-skills` đúng định dạng; app `hcodex-app` type-check với giao thức sinh từ binary đang test, và luôn gửi quyền Chat/Code khi start, resume, fork; `proxies/fusebox` đủ file và không có config, key hay dữ liệu tài khoản nào nằm trong git; app và `fusebox.sh` khai cùng một job, địa chỉ, provider |
+| `MM` trí nhớ | `test_memories.py` | tóm tắt giữa các phiên, model của job nền trên provider riêng, Windows |
+| `SK` skill | `test_skills.py` | liệt kê, cụm từ kích hoạt, skill của máy không lọt vào home tạm |
+| `PL` plugin | `test_plugins.py` | marketplace, cài, bật tắt, skill và MCP của plugin, duyệt hook |
+| `BN`, `HL`, `IN`, `SS`, `SY` (không cần binary) | `test_*_unit.py` | chấm điểm bench; thư viện test; bộ cài với một release giả; script nằm trong skill; phần git của `sync-upstream.sh` trong repo tạm |
+| `LV` máy thật (`--live`) | `test_live.py` | `~/.hcodex/config.toml` hợp lệ và hcodex nạp được; provider nào cũng có `base_url`; profile và role trỏ tới provider có thật; **model của từng role và `default_subagent_model` có trong `/models` của provider đó** (hỏi provider thật, provider chết thì bỏ qua); `auth.command` chạy được và có key; file token mode 600; skill không có symlink gãy; `hcodex` trên PATH đúng là bản đã cài; job kiểm upstream hằng đêm còn chạy; Fusebox đang chạy bằng job launchd và `hibox` liệt kê được model. Chỉ đọc, không in key |
 
 Bốn lớp test của harness, từ rẻ đến đắt:
 
 | Lớp | Chạy bằng | Cần | Bắt được |
 |---|---|---|---|
-| Unit test Rust của bản vá lõi | gate trong `sync-upstream.sh` | build debug (lâu) | logic bên trong lõi |
-| **Bộ test này** | `scripts/harness-test.sh`, và tự chạy trong `sync-upstream.sh` sau smoke, trước khi cài | binary, 1 phút, không mạng | hành vi nhìn từ ngoài của binary; **không phụ thuộc gate cargo**, nên bản build bằng `SKIP_TESTS=1` vẫn được canh |
+| Unit test Rust của bản vá lõi | `scripts/harness-unit.sh rust`, gate trong `sync-upstream.sh` | build debug (lâu) | logic bên trong lõi |
+| **Bộ test này** | `scripts/harness-test.sh`, và tự chạy trong `sync-upstream.sh` sau smoke, trước khi cài | binary, vài phút, không mạng | hành vi nhìn từ ngoài của binary; **không phụ thuộc gate cargo**, nên bản build bằng `SKIP_TESTS=1` vẫn được canh |
 | Smoke | `scripts/harness-smoke.sh` | provider thật đang sống | provider thật trả lời qua hcodex |
 | Kiểm máy | `scripts/harness-test.sh --live` | `~/.hcodex` | cấu hình trôi: role trỏ model đã bị provider gỡ, key mất, symlink gãy |
 
@@ -2618,8 +2751,9 @@ Picker upstream chỉ có chấm xanh/xám (thread còn mở/đã đóng) và c�
 - Cột phải: `running` + model + thời gian chạy + lệnh đang chạy (hoặc câu cuối); `done N ago` +
   câu cuối; `idle` khi chưa thấy chạy lần nào trong tiến trình này (vd session vừa resume);
   `closed`.
-- Lọc: gõ `running` / `done` / `idle` / `closed` ngay trong picker (search có sẵn của
-  SelectionView, từ khoá nằm trong `search_value` cùng tên và uuid).
+- Lọc: gõ `running` / `done` / `idle` / `closed`, tên hoặc id ngay trong picker. Tới 26/12/2026 ô
+  gõ này chưa bao giờ được bật (`is_searchable` thiếu) dù mục này đã ghi là có; giờ có dòng "Type to
+  filter agents…", bảng vẽ lại thì chữ lọc còn nguyên, và các dòng không còn số thứ tự.
 - Thời gian chỉ tính từ lúc tiến trình TUI này thấy agent chạy; resume phiên cũ thì agent cũ
   hiện `idle`/`done` không có "N ago".
 
@@ -2631,8 +2765,8 @@ Ba lý do thường gặp và cách xử lý:
    `digital-monorepo/esign-service` không hiện khi mày đứng ở root monorepo và ngược
    lại. Trong picker bấm **Ctrl+A** để xem mọi thư mục (có thêm cột CWD), hoặc chạy
    `hcodex resume --all`.
-2. **Ô tìm kiếm của picker chỉ khớp tên thread và câu đầu tiên mày gõ**, không tìm trong
-   nội dung. Mỗi trang 25 phiên, cuộn xuống để tải thêm; Ctrl+E xem trước transcript.
+2. **Ô tìm kiếm của picker chỉ khớp tên thread, câu đầu tiên mày gõ và câu cuối** (cùng dấu
+   "bị ngắt" / "đang mở" nếu có), không tìm trong nội dung. Mỗi trang 25 phiên, cuộn xuống để tải thêm; Ctrl+E xem trước transcript.
 3. Phiên chạy bằng `hcodex exec` bị ẩn; thêm `--include-non-interactive` nếu cần.
 
 Tìm theo **nội dung** (từ khoá bất kỳ trong hội thoại, kể cả câu trả lời của model):
@@ -2685,7 +2819,7 @@ không ai resume tự hết sau 7 ngày. Thoát với lỗi fatal vẫn để l�
 |---|---|
 | Sổ phiên đang mở: ghi, khoá, đọc trạng thái, dọn | `tui/src/hcodex_open_sessions.rs` |
 | Ghi khi phiên được gắn làm phiên chính | `tui/src/app/thread_routing.rs`, sau `self.primary_thread_id = Some(thread_id)` |
-| Xoá khi thoát không phải fatal | `tui/src/lib.rs`, cuối `run_main` |
+| Xoá khi thoát không phải fatal | `hcodex_open_sessions::exited`, gọi ở `tui/src/lib.rs`, cuối `run_main` |
 | Gắn dấu vào `preview` và tên phiên của từng dòng | `tui/src/resume_picker.rs`, `load_app_server_page` |
 
 Giới hạn: đóng tab terminal bằng nút X mà không `/quit` cũng tính là bị ngắt (hệ điều hành không
@@ -2796,8 +2930,8 @@ không có mạng nên "không kết nối được"). Đã đổi sang bản th
 
 ```toml
 [mcp_servers.jira]
-command = "/Users/hiepln/.local/bin/uvx"
-args = ["mcp-atlassian", "--env-file", "/Users/hiepln/.hcodex/jira.env"]   # JIRA_URL, JIRA_USERNAME, JIRA_API_TOKEN
+command = "/Users/you/.local/bin/uvx"
+args = ["mcp-atlassian", "--env-file", "/Users/you/.hcodex/jira.env"]   # JIRA_URL, JIRA_USERNAME, JIRA_API_TOKEN
 startup_timeout_sec = 60
 ```
 
@@ -2807,14 +2941,16 @@ sau khi sửa vì token cũ đã nằm trong rollout.
 **`Error: this CLI has no complete local package; install a packaged Codex CLI…`**
 khi mở `hcodex` (từ sync 13/10/2026): upstream mặc định chạy TUI qua một
 app-server daemon nền và tự cài "package" của CLI; bản build từ source không có
-package đó. hcodex tắt sẵn trong `~/.hcodex/config.toml`:
+package đó. Từ 26/12/2026 hcodex để `daemon_auto_start` **tắt mặc định** (`features/src/lib.rs`), nên
+máy mới cài mở được ngay; trước đó chỉ máy nào có hai dòng này trong `~/.hcodex/config.toml` mới mở được:
 
 ```toml
 [features]
 daemon_auto_start = false      # chạy app-server nhúng, tương đương --no-daemon
 ```
 
-Hệ quả: `hcodex agents` (command center dùng chung daemon) không dùng được;
+Hệ quả: `hcodex agents` (command center dùng chung daemon) không dùng được, và
+`hcodex remote-control` không có đối số chạy ở foreground;
 `/agents` và `/subagents` trong TUI vẫn chạy bình thường.
 
 
@@ -2835,16 +2971,18 @@ Hệ quả: `hcodex agents` (command center dùng chung daemon) không dùng đ�
 - `exceeded retry limit, last status: 429 Too Many Requests` ngay sau 1 request →
   provider trả 429 (rate limit). codex gốc không retry 429 (với OpenAI 429 = hết
   quota). hcodex: provider **không phải OpenAI** được retry ở lớp HTTP, tôn trọng
-  `Retry-After` (tối đa 60s), không có header thì chờ 2s/4s/8s/16s/30s; số lượt =
+  `Retry-After` (tối đa 60s; `0`, `1` hay một giờ đã qua thì coi như không có), không có thì chờ
+  2s/4s/8s/16s/30s; số lượt =
   `request_max_retries` (mặc định 4). Tăng nếu proxy hay giới hạn:
   ```toml
   [model_providers.cliproxy]
   request_max_retries = 8
   ```
 - Proxy trả `usage_limit_reached` để probe quota hoặc `rate_limit_exceeded` trong
-  SSE → hcodex không ghi nó thành quota OpenAI. Harness retry lại toàn request
-  theo `stream_max_retries`, hiện status `Provider rate limit, retrying...` và
-  chỉ báo lỗi khi hết lượt.
+  SSE → hcodex không ghi nó thành quota OpenAI. `rate_limit_exceeded` trong stream: retry lại
+  toàn request theo `stream_max_retries` (chờ 2s→30s), hiện status `Provider rate limit,
+  retrying...`. `usage_limit_reached` đến bằng HTTP 429: chỉ retry ở lớp HTTP theo
+  `request_max_retries`, hết lượt là báo lỗi.
 - Sub-agent "đứng" hàng giờ, block sub-agents vẫn hiện lệnh cuối, main cứ
   `Waiting for agents` (gặp 03/11/2026 với `reviewer` trên cliproxy): proxy trả 503
   kèm `Retry-After: 12353` (3h26m) và core **ngủ đúng chừng đó** trước khi thử lại,

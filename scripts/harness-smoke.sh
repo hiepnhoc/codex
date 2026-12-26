@@ -41,7 +41,9 @@ echo "binary: $("$BIN" --version)"
 limited() {
   local secs="$1"; shift
   "$@" & local pid=$!
-  ( sleep "$secs"; kill "$pid" 2>/dev/null ) & local watcher=$!
+  # Its output is closed: killing the watcher leaves its `sleep` behind, and a `$(limited …)`
+  # would wait for that to let go of the pipe.
+  ( sleep "$secs"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 & local watcher=$!
   local rc=0; wait "$pid" 2>/dev/null || rc=$?
   kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null || true
   return "$rc"
@@ -143,6 +145,10 @@ const timer = setTimeout(() => { console.log("TIMEOUT"); child.kill(); process.e
 })().catch((e) => { console.log("ERROR " + e.message); child.kill(); process.exit(1); });
 EOF
 }
+
+# config.toml is read with tomllib, which Python has since 3.11 (macOS ships 3.9).
+python3 -I -c 'import tomllib' 2>/dev/null || \
+  echo "WARN: python3 is older than 3.11 and cannot read $REAL_HOME/config.toml: the configured provider and the provider turns are not checked"
 
 # ---------------------------------------------------------------- 3 + 4. default provider
 # The default that matters is the one in the real config. When it names a provider other than
@@ -255,8 +261,11 @@ fi
 # re-sync silently disables every hook until re-approved). Warn only: not a build fault.
 # Uses the real ~/.hcodex (not the throwaway CODEX_HOME above) and the caller's cwd.
 if [[ -x "$HERE/hc-approve-hooks.sh" ]]; then
-  hooks="$(env -u CODEX_HOME HCODEX_BIN="$BIN" "$HERE/hc-approve-hooks.sh" --dry-run "$ORIG_PWD" 2>&1 || true)"
-  if grep -q "^approving" <<<"$hooks"; then
+  hooks_ok=1
+  hooks="$(env -u CODEX_HOME HCODEX_BIN="$BIN" "$HERE/hc-approve-hooks.sh" --dry-run "$ORIG_PWD" 2>&1)" || hooks_ok=0
+  if (( ! hooks_ok )); then
+    echo "WARN: could not list the plugin hooks:"; tail -3 <<<"$hooks"
+  elif grep -q "^approving" <<<"$hooks"; then
     echo "WARN: plugin hooks need re-approval (run scripts/hc-approve-hooks.sh):"; grep "^  " <<<"$hooks"
   else
     echo "hooks: $(grep -c "^trusted" <<<"$hooks") trusted, none pending"

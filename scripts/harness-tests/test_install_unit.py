@@ -204,9 +204,10 @@ class WindowsRelease:
     main = "hcodex.exe"
 
     @staticmethod
-    def program(case, version: str | None) -> bytes:
-        """A stand-in hcodex.exe: prints its version; with no version, prints nothing and exits 1."""
-        if version not in _WINDOWS_PROGRAMS:
+    def program(case, version: str | None, noise: str = "") -> bytes:
+        """A stand-in hcodex.exe: prints its version (after `noise` on stderr); with no version,
+        prints nothing and exits 1. With the argument `hold` it stays open, like a session."""
+        if (version, noise) not in _WINDOWS_PROGRAMS:
             compiler = csc()
             if not compiler:
                 case.skipTest("no C# compiler (.NET Framework csc.exe) to build a stand-in hcodex.exe")
@@ -214,16 +215,19 @@ class WindowsRelease:
             os.makedirs(folder, exist_ok=True)
             source, exe = os.path.join(folder, "program.cs"), os.path.join(folder, "program.exe")
             body = f'System.Console.WriteLine("hcodex {version}"); return 0;' if version else "return 1;"
+            if noise:
+                body = f'System.Console.Error.WriteLine("{noise}"); ' + body
+            hold = 'if (args.Length > 0 && args[0] == "hold") { System.Threading.Thread.Sleep(120000); return 0; } '
             with open(source, "w", encoding="ascii") as f:
-                f.write("class Program { static int Main() { " + body + " } }\n")
+                f.write("class Program { static int Main(string[] args) { " + hold + body + " } }\n")
             done = subprocess.run(
                 [compiler, "/nologo", "/target:exe", "/out:" + exe, source],
                 env=dict(os.environ, TMP=folder, TEMP=folder), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
             )
             case.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            _WINDOWS_PROGRAMS[version] = read(exe)
+            _WINDOWS_PROGRAMS[(version, noise)] = read(exe)
             shutil.rmtree(folder, ignore_errors=True)
-        return _WINDOWS_PROGRAMS[version]
+        return _WINDOWS_PROGRAMS[(version, noise)]
 
     @staticmethod
     def archive(files: dict) -> bytes:
@@ -738,3 +742,62 @@ class Ps1Installer(Scenarios):
     def test_IN26_ps1_unavailable_release_installs_nothing(self):
         """ps1: a release that is not there, or an archive published without its checksum, installs nothing."""
         self.unavailable_release()
+
+    def hold(self):
+        """Leave the installed hcodex.exe running, as an open session does."""
+        process = subprocess.Popen([os.path.join(self.box.install, "hcodex.exe"), "hold"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_IN27_ps1_updates_while_older_sessions_are_open(self):
+        """ps1: an update goes through while hcodex.exe is running, and so does the next one while that first session is still open; the leftovers go once nothing runs them."""
+        self.existing(self.box.install)
+        server, files = self.release()
+        open_sessions = []
+        for update in ("first", "second"):
+            with self.subTest(update=update):
+                open_sessions.append(self.hold())
+                code, output = self.install(server)
+                self.assertEqual(code, 0, output)
+                for name, data in files.items():
+                    self.assertEqual(read(os.path.join(self.box.install, name)), data)
+                self.assertTrue(all(session.poll() is None for session in open_sessions), "an open session was ended")
+        for session in open_sessions:
+            session.kill()
+            session.wait()
+        code, output = self.install(server)
+        self.assertEqual(code, 0, output)
+        self.assert_folder(self.box.install, files)
+
+    def test_IN28_ps1_a_replacement_that_fails_half_way_is_undone(self):
+        """ps1: when one of the five executables cannot be replaced, the ones already replaced are put back: no mix of two versions."""
+        old = self.existing(self.box.install)
+        server, _files = self.release()
+        # Python opens files without FILE_SHARE_DELETE, so this one can be read but not renamed.
+        with open(os.path.join(self.box.install, WindowsRelease.names[-1]), "rb"):
+            self.assert_failed(self.install(server))
+        self.assert_folder(self.box.install, old)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_IN29_ps1_a_warning_on_stderr_does_not_stop_the_install(self):
+        """ps1: an hcodex.exe that prints a warning on stderr before its version (PATH aliases it cannot create) installs, and is updated, all the same."""
+        noisy = WindowsRelease.program(self, NEW, noise="WARNING: proceeding, even though we could not update PATH")
+        files = {name: noisy if name == "hcodex.exe" else f"new {name}\n".encode() for name in WindowsRelease.names}
+        archive = WindowsRelease.archive(files)
+        asset = WindowsRelease.asset
+        server = self.serve({f"/{asset}": archive, f"/{asset}.sha256": f"{hashlib.sha256(archive).hexdigest()}  {asset}\n".encode()})
+        for run in ("install", "update"):
+            with self.subTest(run=run):
+                code, output = self.install(server)
+                self.assertEqual(code, 0, output)
+                self.assertIn(f"==> installed hcodex {NEW}\n", output)
+                self.assert_folder(self.box.install, files)
+        self.assertIn(f"==> backup current (hcodex {NEW}) -> ", output)
+
+    def test_IN30_ps1_downloads_without_the_progress_bar(self):
+        """ps1: the progress bar is off before the first download (in PowerShell 5.1 it makes a 60 MB download take minutes) and is put back at the end, because `irm | iex` runs in the user's session."""
+        script = read(PS1).decode("ascii")
+        off, download, back = (script.index(text) for text in ('$ProgressPreference = "SilentlyContinue"', "Invoke-WebRequest -", "$ProgressPreference = $OldProgress"))
+        self.assertLess(off, download)
+        self.assertLess(script.index("} finally {"), back)

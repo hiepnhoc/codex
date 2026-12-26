@@ -86,6 +86,8 @@ def clean_env(extra: dict[str, str], workspace: str, user_home: str) -> dict[str
 
 def provider_endpoint(provider: str) -> tuple[str, str]:
     """(origin the provider's `/v1` hangs under, key) from the owner's hcodex home."""
+    if tomllib is None:
+        sys.exit("cross.py reads the provider from config.toml, which needs Python 3.11 or newer")
     config = tomllib.loads(read(os.path.join(HCODEX_HOME, "config.toml")))
     base = config["model_providers"][provider]["base_url"].rstrip("/")
     if base.endswith("/v1"):

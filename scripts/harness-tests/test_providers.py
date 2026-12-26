@@ -1,8 +1,9 @@
 """PV: several providers side by side: routing, profiles, credentials, harness feature flags."""
 
 import os
+import unittest
 
-from harness_lib import BIN, HarnessTest, provider_toml
+from harness_lib import BIN, WINDOWS, HarnessTest, provider_toml
 
 
 class Providers(HarnessTest):
@@ -109,3 +110,39 @@ class Providers(HarnessTest):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing", result.output)
         self.assertEqual(len(a.turns()) + len(b.turns()), 0)
+
+    def test_PV12_provider_credential_refuses_what_is_not_a_stored_token(self):
+        """`provider-credential` prints nothing for an id that is a path, a missing or an empty token file."""
+        _a, _b, sandbox = self.pair()
+        os.chmod(sandbox.write("auth.token", "not-a-provider-token\n"), 0o600)
+        os.chmod(sandbox.write("provider-credentials/blank.token", " \n"), 0o600)
+        for provider_id, reason in (
+            ("../auth", "invalid provider credential id"),
+            ("..\\auth", "invalid provider credential id"),
+            ("", "invalid provider credential id"),
+            ("blank", "provider credential is empty"),
+            ("missing", ""),
+        ):
+            with self.subTest(provider_id=provider_id):
+                code, output = sandbox.run("provider-credential", provider_id)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(reason, output)
+                self.assertNotIn("not-a-provider-token", output)
+
+    @unittest.skipIf(WINDOWS, "file modes and symlinks are checked on Unix only")
+    def test_PV13_provider_credential_refuses_a_readable_or_linked_file(self):
+        """On Unix a token other users can read, or one behind a symlink, is refused and not printed."""
+        _a, _b, sandbox = self.pair()
+        path = sandbox.write("provider-credentials/b.token", "token-b-778\n")
+        for mode in (0o644, 0o640, 0o604):
+            os.chmod(path, mode)
+            code, output = sandbox.run("provider-credential", "b")
+            self.assertNotEqual(code, 0, oct(mode))
+            self.assertIn("0600 or stricter", output)
+            self.assertNotIn("token-b-778", output)
+        os.chmod(path, 0o600)
+        os.symlink(path, os.path.join(os.path.dirname(path), "linked.token"))
+        code, output = sandbox.run("provider-credential", "linked")
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("not a regular file", output)
+        self.assertNotIn("token-b-778", output)

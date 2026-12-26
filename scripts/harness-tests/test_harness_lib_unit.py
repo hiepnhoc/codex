@@ -576,3 +576,12 @@ class Provider(LibCase):
                 self.assertEqual(got["bin"], expected or got["fallback"])
         self.assertEqual(os.listdir(empty), [])
         self.assertTrue(harness_lib.BIN)
+
+    def test_HL33_a_filter_that_matches_nothing_is_an_error(self):
+        """`run.py -k <text>` exits with 2 and names the text when no test matches it, even next to a filter that does: a renamed area must not turn a check into a run of nothing."""
+        for filters, code in ((["ZZ-NOPE"], 2), (["HL-32", "ZZ-NOPE"], 2), (["HL-32"], 0)):
+            with self.subTest(filters=filters):
+                args = [arg for text in filters for arg in ("-k", text)]
+                done = subprocess.run([sys.executable, os.path.join(HERE, "run.py"), "--list", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                self.assertEqual("ZZ-NOPE" in done.stderr, code == 2)

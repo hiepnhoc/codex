@@ -13,10 +13,8 @@ These tests pin down the harness side of that, with a fixture skill and a mock p
   tools and the same sandbox as one that does not, and reaches the model unchanged.
 - The phrase inside a tool result stays tool output; it is never promoted to a user or
   developer message.
-- The user's own `~/.agents/skills` is read from the user home of the process, so a test
-  home sees only its own skills. KNOWN GAP on Windows (SK08, SK09): `dirs::home_dir()` asks
-  the system for the profile folder and ignores `USERPROFILE`, so the real folder leaks into
-  every request of the suite.
+- The user's own `~/.agents/skills` is read from the user home of the process (`USERPROFILE`
+  on Windows), so a test home sees only its own skills (SK08, SK09).
 
 Whether a given model then follows the description is model behaviour: it is measured with a
 live provider (bench), not here.

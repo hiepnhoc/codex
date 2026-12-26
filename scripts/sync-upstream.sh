@@ -15,6 +15,9 @@
 #   scripts/sync-upstream.sh --no-build   git sync only
 #   scripts/sync-upstream.sh --build-only skip git, just build + gate + install
 #   scripts/sync-upstream.sh --rollback   reinstall the binaries backed up by the last run
+#   scripts/sync-upstream.sh --snapshot-tests <file.snap>...
+#                                         print the tests that write these snapshots (what the sync
+#                                         runs to regenerate them); exit 1 when one has none
 #   scripts/sync-upstream.sh --unattended non-interactive (launchd): rebase cleanly -> build + gate + install;
 #                                         any conflict -> abort, reset to the pre-sync tag, report, exit 2
 #   env SKIP_TESTS=1                      skip the cargo test gate (still smoke-tests and runs the harness tests)
@@ -76,7 +79,17 @@ check_only() {
     exit 1
   fi
   behind="$(git rev-list --count "$BRANCH..upstream/main")"
-  conflicts="$(git merge-tree --write-tree --name-only upstream/main "$BRANCH" 2>/dev/null | sed -n '2,/^$/p' | sed '/^$/d' || true)"
+  # Exit code 0: merges cleanly, 1: conflicts, anything else: it could not tell (git older than
+  # 2.38 has no --write-tree), which must not read as "0 files would conflict".
+  local merged rc=0
+  merged="$(git merge-tree --write-tree --name-only upstream/main "$BRANCH" 2>/dev/null)" || rc=$?
+  if (( rc > 1 )); then
+    msg="$stamp check: upstream is $behind commit(s) ahead; cannot simulate the merge with $(git --version) (needs 2.38)"
+    echo "$msg"; echo "$msg" >"$status"
+    exit 1
+  fi
+  conflicts=""
+  (( rc == 0 )) || conflicts="$(sed -n '2,/^$/p' <<<"$merged" | sed '/^$/d')"
   real="$(grep -vE "$GENERATED_RE" <<<"$conflicts" | sed '/^$/d' || true)"
   n_real="$(sed '/^$/d' <<<"$real" | wc -l | tr -d ' ')"
   n_gen="$(grep -cE "$GENERATED_RE" <<<"$conflicts" || true)"
@@ -130,12 +143,49 @@ uninstall_nightly() {
   exit 0
 }
 
+rebasing() {
+  local git_dir; git_dir="$(git rev-parse --absolute-git-dir)"
+  [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]
+}
+
+# The tests that write the given .snap files, one name per line. A snapshot is named after its
+# test only when the assertion gives no name of its own: the harness's two picker snapshots are
+# named in the assertion, so the test is the last `fn` above the line that quotes the name.
+snapshot_tests() {
+  local snap name source found missing=0
+  for snap in "$@"; do
+    name="${snap##*/}"; name="${name%.snap}"; name="${name##*__}"
+    # insta writes the file of the assertion into the snapshot, relative to codex-rs.
+    source="$(sed -n 's/^source: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$snap" 2>/dev/null | head -1)"
+    found=""
+    if [[ -n "$source" && -f "$ROOT/codex-rs/$source" ]]; then
+      found="$(awk -v want="\"$name\"" -v auto="${name%-[0-9]*}" '
+        match($0, /fn [A-Za-z0-9_]+/) {
+          test = substr($0, RSTART + 3, RLENGTH - 3)
+          # No name in the assertion: insta uses the function, less `test_`, plus `-2`, `-3`.
+          if (test == auto || test == "test_" auto) by_function = test
+        }
+        index($0, want) && test != "" { print test; named = 1 }
+        END { if (!named && by_function != "") print by_function }' "$ROOT/codex-rs/$source" | sort -u)"
+    fi
+    if [[ -n "$found" ]]; then
+      echo "$found"
+    else
+      echo "no test found that writes $snap" >&2
+      missing=1
+    fi
+  done
+  return $missing
+}
+
 # Called when `git rebase` stops. While every conflicted file is a generated one,
 # take upstream's copy, remember the file for regen_generated, and carry on.
-# Returns 1 as soon as a hand-written file conflicts (left for a human).
+# Returns 1 as soon as a hand-written file conflicts (left for a human), and when the
+# rebase is not stopped but never started (a hook, a lock, an untracked file in the way).
 resolve_generated_conflicts() {
   local git_dir conflicted other f
   git_dir="$(git rev-parse --absolute-git-dir)"
+  rebasing || return 1
   while [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]; do
     conflicted="$(git diff --name-only --diff-filter=U)"
     [[ -n "$conflicted" ]] || return 1
@@ -160,21 +210,22 @@ resolve_generated_conflicts() {
 regen_generated() {
   [[ -s "$REGEN_MARKER" ]] || return 0
   say "regenerate generated files"
-  local files f name filters=()
+  local files f snaps=() filters=()
   files="$(sort -u "$REGEN_MARKER")"
   sed 's/^/  /' <<<"$files"
   if grep -q 'config\.schema\.json$' <<<"$files"; then
     cargo run -q -p codex-config-schema --bin codex-write-config-schema
   fi
   while IFS= read -r f; do
-    [[ "$f" == codex-rs/tui/*.snap ]] || continue
-    name="${f##*/}"; name="${name%.snap}"
-    filters+=("${name##*__}")
+    [[ "$f" == codex-rs/tui/*.snap ]] && snaps+=("$f")
   done <<<"$files"
+  if (( ${#snaps[@]} > 0 )); then
+    while IFS= read -r f; do [[ -n "$f" ]] && filters+=("$f"); done < <(snapshot_tests "${snaps[@]}")
+  fi
   if (( ${#filters[@]} > 0 )); then
     # insta rewrites the .snap files in place; a failing assertion elsewhere is the gate's job.
     INSTA_UPDATE=always RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}" \
-      cargo test -q -j "${BUILD_JOBS:-4}" -p codex-tui -- "${filters[@]}" || true
+      cargo test -q -j "${BUILD_JOBS:-4}" -p codex-tui --lib -- "${filters[@]}" || true
   fi
   cargo metadata --format-version 1 >/dev/null   # completes Cargo.lock for harness-only deps
   (
@@ -192,8 +243,12 @@ rollback() {
   [[ -x "$BACKUP_DIR/hcodex" ]] || { echo "no backup in $BACKUP_DIR" >&2; exit 1; }
   say "rollback: restoring $BACKUP_DIR/* into $INSTALL_DIR"
   mkdir -p "$INSTALL_DIR"
-  cp -f "$BACKUP_DIR/hcodex" "$INSTALL_DIR/hcodex"
-  cp -f "$BACKUP_DIR/codex-code-mode-host" "$INSTALL_DIR/codex-code-mode-host"
+  # Copy next to it, then rename, as the install does: macOS remembers the signature of the file
+  # it has run, and may kill a program whose bytes were replaced in place.
+  local b
+  for b in hcodex codex-code-mode-host; do
+    cp -f "$BACKUP_DIR/$b" "$INSTALL_DIR/$b.new" && mv -f "$INSTALL_DIR/$b.new" "$INSTALL_DIR/$b"
+  done
   ln -sf "$INSTALL_DIR/hcodex" "$BIN_DIR/hcodex"
   ln -sf "$INSTALL_DIR/codex-code-mode-host" "$BIN_DIR/codex-code-mode-host"
   rm -f "$HCODEX_HOME"/models_cache*.json
@@ -201,6 +256,11 @@ rollback() {
   exit 0
 }
 [[ "$MODE" == "--rollback" ]] && rollback
+if [[ "$MODE" == "--snapshot-tests" ]]; then
+  shift
+  snapshot_tests "$@" && exit 0
+  exit 1
+fi
 
 git_sync() {
   if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
@@ -227,20 +287,36 @@ git_sync() {
     echo "harness files:"; harness_files | sed 's/^/  /'
     exit 0
   fi
-  [[ "$behind" == "0" ]] && { echo "already up to date"; return 0; }
+  # main is moved before the rebase, so after a sync that stopped on a conflict and was undone,
+  # main equals upstream while the harness is still on the old base: that is not up to date.
+  local unmerged
+  unmerged="$(git rev-list --count "$BRANCH..main")"
+  if [[ "$behind" == "0" && "$unmerged" == "0" ]]; then
+    echo "already up to date"
+    return 0
+  fi
+  [[ "$unmerged" == "0" ]] || echo "$BRANCH lacks $unmerged commit(s) of main (an earlier sync did not finish)"
 
   local tag="harness-pre-sync-$(date -u +%Y%m%dT%H%M%SZ)"
   git tag -f "$tag" "$BRANCH" >/dev/null
   echo "tagged current $BRANCH as $tag (rollback: git reset --hard $tag)"
 
+  # main moves without being checked out: a checkout would stop half-way on an untracked file
+  # that upstream has added since, and leave the working tree on main.
   say "update main"
-  git checkout -q main
-  git merge --ff-only upstream/main
+  git checkout -q "$BRANCH"
+  git fetch -q . refs/remotes/upstream/main:refs/heads/main || {
+    echo "main has commits of its own and cannot be fast-forwarded to upstream/main" >&2
+    exit 1
+  }
   git push -q origin main 2>/dev/null || echo "(skip push main to origin)"
 
   say "rebase $BRANCH onto main"
-  git checkout -q "$BRANCH"
   if ! git rebase main && ! resolve_generated_conflicts; then
+    if ! rebasing; then
+      echo "the rebase did not start (see git's message above); $BRANCH is unchanged. Fix that and run the sync again." >&2
+      exit 1
+    fi
     if [[ "$UNATTENDED" == "1" ]]; then
       echo "rebase conflict in unattended mode; aborting and restoring $tag" >&2
       git diff --name-only --diff-filter=U | sed 's/^/  conflict: /' >&2
@@ -260,6 +336,10 @@ Abort and go back:
 Harness files (the usual suspects):
 $(harness_files | sed 's/^/  /')
 MSG
+    exit 1
+  fi
+  if [[ "$(git branch --show-current)" != "$BRANCH" || "$(git rev-list --count "$BRANCH..main")" != "0" ]]; then
+    echo "the rebase ended but $BRANCH is not on top of main; not building. Before the sync it was $tag." >&2
     exit 1
   fi
   say "harness commits on top of main:"
@@ -309,7 +389,8 @@ build_gate_install() {
     export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"   # core/tui tests overflow the default stack (see justfile)
     # Full output goes to the gate log (the console only shows the summary), and a
     # failing group is re-run once: timeout-sensitive tests flake when the machine swaps.
-    GATE_LOG="$HOME/.hcodex/log/sync-gate-$(date +%Y%m%d-%H%M%S).log"
+    mkdir -p "$HCODEX_HOME/log"   # without it every group "fails" on the redirection
+    GATE_LOG="$HCODEX_HOME/log/sync-gate-$(date +%Y%m%d-%H%M%S).log"
     echo "gate log: $GATE_LOG"
     gate_run() {
       local attempt

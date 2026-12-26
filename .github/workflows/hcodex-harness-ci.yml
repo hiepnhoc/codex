@@ -13,16 +13,21 @@ on:
     branches: ["my-harness"]
     paths:
       - "codex-rs/**"
+      - "scripts/harness-*"
       - "scripts/harness-tests/**"
-      - "scripts/harness-test.sh"
-      - "scripts/harness-unit.sh"
-      - "scripts/harness-unit-groups.txt"
       - "scripts/harness-bench/**"
+      - "scripts/hc-*"
+      - "scripts/hc-agents/**"
       - "scripts/install/**"
+      - "scripts/sync-upstream.sh"
+      - "scripts/fusebox.sh"
+      - "scripts/ov-index-repo.sh"
       - ".gitattributes"
       - "hcodex-app/**"
       - "docs/hcodex-skills/**"
+      - "proxies/**"
       - ".github/workflows/hcodex-harness-ci.yml"
+      - ".github/workflows/hcodex-release.yml"
       - ".github/actions/setup-rusty-v8/**"
   workflow_dispatch:
 
@@ -220,3 +225,98 @@ jobs:
           rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*   # see the build job
           # The groups live in scripts/harness-unit-groups.txt, shared with sync-upstream.sh.
           bash ../scripts/harness-unit.sh rust
+
+  # The shell of the desktop app has code of its own per system (the login shell's environment,
+  # how a server is ended, where programs are looked for), so it is tested on the two systems
+  # the app is for. The repository is public: these runners cost nothing.
+  app-shell:
+    name: Desktop app shell (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: hcodex-app/src-tauri
+          cache-on-failure: true
+
+      - name: Set up pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          (cd hcodex-app && pnpm install --frozen-lockfile)
+
+      - name: Unit tests of the app on this system
+        shell: bash
+        run: cd hcodex-app && pnpm test
+
+      - name: Tests of the shell
+        shell: bash
+        run: bash scripts/harness-unit.sh desktop
+
+      # `pnpm build` generates the protocol types from an hcodex binary, which this job does not
+      # have; Vite needs no types. SC07 of the suite does the type check against the real one.
+      - name: The app builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd hcodex-app
+          pnpm exec tauri build --debug --no-bundle --config '{"build":{"beforeBuildCommand":"pnpm exec vite build"}}'
+
+  # The local proxy lives in this repository and no other workflow runs its tests: the ones in
+  # its own .github folder only run in a repository of its own.
+  fusebox:
+    name: Fusebox proxy tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: proxies/fusebox
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Dashboard and script tests
+        run: |
+          set -euo pipefail
+          node --test tests/*.test.cjs
+          python3 -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: proxies/fusebox
+          cache-on-failure: true
+
+      # Dependencies are built optimised, SQLite above all: half the time, as in its own workflow.
+      - name: Rust tests
+        run: cargo test --locked --config "profile.dev.package.'*'.opt-level=2"

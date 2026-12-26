@@ -15,8 +15,11 @@ and recover from their own tool-call mistakes.
   answered with "applied nothing" and the way to write a change, not with "Success".
 - A patch whose context lines lost their one-space prefix (deepseek writes `}` at column 0) is
   repaired and applied; the lines around the change keep the file's own text.
+- The same line in a unified diff stays part of its hunk, so a hunk that fits two places changes
+  the one it names; a hunk that only adds lines and gives nothing but a line number is refused.
 - A model that used tools and then ends its turn mid-work ("Now let me check the file:") or with
   an empty message is asked to continue; a turn without tools, or a real answer, is left alone.
+  `features.hcodex_unfinished_turn_nudge = false` turns that off.
 - With `features.hcodex_turn_meter` (a trial, off by default) the model sees one line after each
   tool step: its context use and the turn's elapsed time.
 """
@@ -117,6 +120,39 @@ class RequestTools(HarnessTest):
         with open(os.path.join(sandbox.cwd, "config.json"), encoding="utf-8") as f:
             self.assertEqual(f.read(), before.replace("max_retries", "retry_limit"), result.output[-800:])
 
+    def test_RQ27_a_unified_diff_changes_the_function_its_context_names(self):
+        """A unified diff whose context line `def second():` has no leading space changes that function, not the first one with the same body."""
+        before = "def first():\n    return 1\n\n\ndef second():\n    return 1\n"
+        diff = "--- a/twins.py\n+++ b/twins.py\n@@ -5,2 +5,2 @@\ndef second():\n-    return 1\n+    return 2\n"
+        provider, sandbox = self.single(replies=[call("apply_patch", {"input": diff}, "patch-7"), say("done")])
+        with open(os.path.join(sandbox.cwd, "twins.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(before)
+        result = sandbox.exec("make second return 2", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 2, result.output[-800:])
+        self.assertIn("Success", output_for(turns[1], "patch-7") or "", output_for(turns[1], "patch-7"))
+        with open(os.path.join(sandbox.cwd, "twins.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "def first():\n    return 1\n\n\ndef second():\n    return 2\n", result.output[-800:])
+
+    def test_RQ28_new_lines_with_only_a_line_number_are_refused(self):
+        """A unified hunk that only adds lines (`@@ -1,0 +1 @@`, no context) is answered with how to name the place; the lines do not land at the end of the file."""
+        diff = "--- a/pricing.py\n+++ b/pricing.py\n@@ -1,0 +1 @@\n+import math\n"
+        placed = "*** Begin Patch\n*** Update File: pricing.py\n@@\n+import math\n def bill(units):\n*** End Patch\n"
+        replies = [call("apply_patch", {"input": diff}, "patch-8"), call("apply_patch", {"input": placed}, "patch-9"), say("done")]
+        provider, sandbox = self.single(replies=replies)
+        with open(os.path.join(sandbox.cwd, "pricing.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(PRICING)
+        result = sandbox.exec("import math at the top", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, result.output[-800:])
+        feedback = output_for(turns[1], "patch-8") or ""
+        self.assertIn("applied nothing", feedback, feedback)
+        self.assertIn("only adds lines", feedback, feedback)
+        self.assertNotIn("Success", feedback)
+        self.assertIn("Success", output_for(turns[2], "patch-9") or "", output_for(turns[2], "patch-9"))
+        with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "import math\n" + PRICING, result.output[-800:])
+
     def test_RQ14_an_invented_mcp_server_gets_the_real_server_names_back(self):
         """`read_mcp_resource` with a server that does not exist answers with the configured servers and a pointer to the shell."""
         mcp = (
@@ -190,6 +226,17 @@ class RequestTools(HarnessTest):
         result = sandbox.exec("list them", "--dangerously-bypass-approvals-and-sandbox")
         self.assertEqual(len(provider.turns()), 3, result.output[-600:])
         self.assertEqual(result.last_message.strip(), "Options:")
+
+    def test_RQ29_the_nudge_can_be_turned_off(self):
+        """With `features.hcodex_unfinished_turn_nudge = false` a turn that stops mid-work ends there: no further request, no `[hcodex]` message."""
+        tool = call("exec_command", {"cmd": "echo hi"}, "c-1")
+        provider, sandbox = self.single(replies=[tool, say("Now let me check the client.py file:"), say("never sent")],
+                                        config_extra="[features]\nhcodex_unfinished_turn_nudge = false\n")
+        result = sandbox.exec("check the file", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 2, result.output[-800:])
+        self.assertFalse([t for turn in turns for t in user_texts(turn) if "[hcodex]" in t])
+        self.assertEqual(result.last_message.strip(), "Now let me check the client.py file:", result.output[-600:])
 
     def test_RQ19_a_patch_written_as_text_is_nudged_into_a_tool_call(self):
         """After tool use, a reply that contains the patch as text (no call) is told to call apply_patch; the call then applies it."""

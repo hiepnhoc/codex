@@ -170,14 +170,15 @@ class Recorder:
         self.scheme, self.netloc = parsed.scheme, parsed.netloc
         self.prefix = parsed.path.rstrip("/")
         self.token = token
-        self.rows: dict[str, list[dict]] = {}
-        self.lock = threading.Lock()
+        self.rows: dict[str, list[tuple[int, dict]]] = {}  # with the number of the request
+        self.lock = threading.Condition()
+        self.open: dict[str, int] = {}  # requests still being answered, per attempt
         # Set to a folder to keep each attempt's first agent request (the one that offers
         # tools) for reading. Bodies only; they can hold local paths, so the folder stays local.
         self.dump_dir: str | None = None
         self.dumped: set[str] = set()
         self.dump_all = False  # every request and response, numbered, for reading one attempt
-        self.sequence = 0
+        self.sequence = 0  # requests so far, numbered as they arrive
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -203,9 +204,13 @@ class Recorder:
     def close(self) -> None:
         self.server.shutdown()
 
-    def take(self, attempt: str) -> list[dict]:
+    def take(self, attempt: str, wait: float = 10.0) -> list[dict]:
+        """An attempt's rows, once, in the order the requests arrived. A harness has its answer a
+        moment before the row is written, so requests still open are waited for, and a second
+        request can be written down before the first."""
         with self.lock:
-            return self.rows.pop(attempt, [])
+            self.lock.wait_for(lambda: not self.open.get(attempt), timeout=wait)
+            return [row for _, row in sorted(self.rows.pop(attempt, []), key=lambda numbered: numbered[0])]
 
     def handle(self, h: BaseHTTPRequestHandler) -> None:
         m = re.match(r"/a/([^/]+)(/.*)?$", h.path)
@@ -213,6 +218,18 @@ class Recorder:
             h.send_error(404)
             return
         attempt, rest = m.group(1), m.group(2) or "/"
+        with self.lock:
+            self.open[attempt] = self.open.get(attempt, 0) + 1
+            self.sequence += 1
+            number = self.sequence
+        try:
+            self.relay(h, attempt, rest, number)
+        finally:
+            with self.lock:
+                self.open[attempt] -= 1
+                self.lock.notify_all()
+
+    def relay(self, h: BaseHTTPRequestHandler, attempt: str, rest: str, number: int) -> None:
         body = h.rfile.read(int(h.headers.get("Content-Length") or 0))
         headers = {k: v for k, v in h.headers.items() if k.lower() not in HOP_BY_HOP and k.lower() not in KEY_HEADERS}
         sent = {k.lower() for k in h.headers.keys()}
@@ -267,9 +284,6 @@ class Recorder:
             h.close_connection = True
         row["seconds"] = round(time.time() - row.pop("started"), 3)
         if self.dump_dir and self.dump_all:
-            with self.lock:
-                self.sequence += 1
-                number = self.sequence
             os.makedirs(self.dump_dir, exist_ok=True)
             for kind, data in (("request.json", body), ("response.txt", bytes(kept))):
                 with open(os.path.join(self.dump_dir, f"{attempt}.{number:03d}.{kind}"), "wb") as f:
@@ -283,7 +297,7 @@ class Recorder:
         else:
             row["error_body"] = bytes(kept[:300]).decode("utf-8", "replace")
         with self.lock:
-            self.rows.setdefault(attempt, []).append(row)
+            self.rows.setdefault(attempt, []).append((number, row))
 
 
 def summarize(rows: list[dict]) -> dict:

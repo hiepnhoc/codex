@@ -84,6 +84,11 @@ def ranking(summary):
 
 
 def main(argv):
+    # Windows gives a pipe the ANSI code page: names in Vietnamese would be garbled on the way in
+    # and stop the script on the way out.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     as_json = "--json" in argv
     paths = [arg for arg in argv if arg == "-" or not arg.startswith("--")]
     if len(paths) != 1:
@@ -98,7 +103,7 @@ def main(argv):
     summary = summarize(records)
     ranked = ranking(summary)
     if as_json:
-        print(json.dumps({"candidates": summary, "ranking": ranked, "skipped": skipped}, indent=2))
+        print(json.dumps({"candidates": summary, "ranking": ranked, "skipped": skipped}, indent=2, ensure_ascii=False))
         return 0
     for name in [row["candidate"] for row in ranked]:
         item = summary[name]

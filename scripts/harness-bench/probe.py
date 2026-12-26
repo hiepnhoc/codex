@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -94,6 +95,14 @@ def provider_block(name: str, base_url: str, binary: str) -> str:
     )
 
 
+def write_private(path: str, text: str) -> None:
+    """A file only its owner can read, from its first byte on."""
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def make_home(home: str, real_home: str, name: str, base_url: str, key_file: str, binary: str) -> None:
     os.makedirs(os.path.join(home, "provider-credentials"), mode=0o700, exist_ok=True)
     config = os.path.join(home, "config.toml")
@@ -103,13 +112,13 @@ def make_home(home: str, real_home: str, name: str, base_url: str, key_file: str
             text = f.read()
     if f"[model_providers.{name}]" not in text:
         text += provider_block(name, base_url, binary)
-    with open(config, "w", encoding="utf-8") as f:
-        f.write(text)
+    # The real config can hold keys of its own (`http_headers`, an inline bearer).
+    write_private(config, text)
     if os.path.isfile(os.path.join(real_home, "AGENTS.md")):
         shutil.copyfile(os.path.join(real_home, "AGENTS.md"), os.path.join(home, "AGENTS.md"))
     token = os.path.join(home, "provider-credentials", name + ".token")
-    shutil.copyfile(key_file, token)
-    os.chmod(token, 0o600)
+    with open(key_file, encoding="utf-8") as f:
+        write_private(token, f.read())
 
 
 def main() -> int:

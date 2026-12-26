@@ -9,6 +9,7 @@
 
 The binary under test: $HCODEX_BIN, else `hcodex` on PATH, else ~/.hcodex/bin/hcodex.
 Exit code 0 when nothing failed; known gaps (expected failures) and skips do not fail the run.
+A -k that matches no test exits with 2: a run of nothing must not look like a pass.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ AREAS = {
     "BN": "harness bench: pure functions and task checkers",
     "HL": "the test library itself",
     "IN": "installers against a fake release",
+    "SS": "scripts shipped inside skills",
+    "SY": "sync-upstream.sh against throwaway repositories",
     "LV": "this machine's ~/.hcodex (live)",
 }
 
@@ -133,14 +136,20 @@ def main() -> int:
         modules = [m for m in modules if m != "test_live"]
     loader = unittest.TestLoader()
     suites = {}
+    unmatched = set(args.k)
     for module in modules:
         tests = [t for t in flatten(loader.loadTestsFromName(module))]
         if args.k:
-            tests = [t for t in tests if any(k.lower() in f"{case_id(t)} {t._testMethodName}".lower() for k in args.k)]
+            matched = {t: [k for k in args.k if k.lower() in f"{case_id(t)} {t._testMethodName}".lower()] for t in tests}
+            tests = [t for t in tests if matched[t]]
+            unmatched -= {k for keys in matched.values() for k in keys}
         if tests:
             suites[module] = sorted(tests, key=lambda t: t._testMethodName)
     if loader.errors:
         print("\n".join(loader.errors))
+        return 2
+    if unmatched:
+        print(f"no test matches: {', '.join(sorted(unmatched))} (run.py --list prints them)", file=sys.stderr)
         return 2
 
     if args.list:

@@ -20,7 +20,7 @@ import base64
 import json
 import re
 import sys
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 # Requests that are the page itself, not its API.
 STATIC_TYPES = {"document", "stylesheet", "image", "font", "script", "media", "manifest", "ping", "preflight"}
@@ -52,6 +52,7 @@ HEX = re.compile(r"^[0-9a-f]{16,}$", re.I)
 JWT = re.compile(r"^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$")
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE = re.compile(r"^\+?\d[\d ().-]{6,}$")
 OPAQUE = re.compile(r"^(?=.*\d)[A-Za-z0-9_\-=+.~%]{20,}$")
 MAX_DEPTH = 8
 MAX_ITEMS = 20
@@ -94,7 +95,11 @@ def scalar_type(text: str) -> str:
 
 
 def looks_generated(key: str) -> bool:
-    return bool(re.match(r"^\d+$", key) or UUID.match(key) or HEX.match(key) or OPAQUE.match(key))
+    """A key (or a path segment) that is data, not a name somebody chose for a field."""
+    return bool(
+        re.match(r"^\d+$", key) or UUID.match(key) or HEX.match(key) or OPAQUE.match(key) or JWT.match(key)
+        or EMAIL.match(key) or DATE.match(key) or PHONE.match(key) or re.match(r"^https?://", key)
+    )
 
 
 def shape(value, depth: int = 0):
@@ -179,11 +184,8 @@ def alike(a: set, b: set) -> bool:
 
 
 def template_segment(segment: str) -> str:
-    if re.match(r"^\d+$", segment) or UUID.match(segment) or HEX.match(segment):
-        return "{id}"
-    if JWT.match(segment) or OPAQUE.match(segment) or EMAIL.match(segment):
-        return "{id}"
-    return segment
+    # `some.user%40mail.test` is an address too.
+    return "{id}" if looks_generated(segment) or looks_generated(unquote(segment)) else segment
 
 
 def header_map(headers) -> dict:
@@ -281,7 +283,9 @@ def outline(har: dict, origins: list, keep_static: bool, hide: list) -> tuple:
         if url.scheme not in ("http", "https"):
             skipped["static"] += 1
             continue
-        origin = f"{url.scheme}://{url.netloc}".lower()
+        # `https://user:password@host`: the address is the host, the rest is a credential.
+        userinfo, _, host = url.netloc.rpartition("@")
+        origin = f"{url.scheme}://{host}".lower()
         content = response.get("content") or {}
         mime = str(content.get("mimeType") or "").split(";")[0].strip().lower()
         if not keep_static and (
@@ -296,6 +300,9 @@ def outline(har: dict, origins: list, keep_static: bool, hide: list) -> tuple:
             skipped["other_origin"] += 1
             continue
 
+        if userinfo:
+            auth_kinds.add("basic")
+            secrets.update(part for part in (userinfo, unquote(userinfo.partition(":")[2])) if len(part) >= 8)
         headers = header_map(request.get("headers"))
         for name, value in headers.items():
             if name == "cookie":
@@ -373,7 +380,7 @@ def outline(har: dict, origins: list, keep_static: bool, hide: list) -> tuple:
 
         segments = [template_segment(s) for s in url.path.split("/")]
         for text in hide:
-            segments = ["{hidden}" if text and text.lower() in s.lower() else s for s in segments]
+            segments = ["{hidden}" if text and text.lower() in unquote(s).lower() else s for s in segments]
         if method == "POST" and LOGIN_PATH.search(url.path):
             login_like.add((method, "/".join(segments)))
 

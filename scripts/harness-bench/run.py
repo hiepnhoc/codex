@@ -72,6 +72,30 @@ def read(path: str) -> str:
 # ---------------------------------------------------------------- one attempt
 
 
+def kill_tree(process: subprocess.Popen) -> None:
+    """End a program and what it started. On Windows a kill reaches only the program itself, and
+    a command it left running keeps the output pipe open."""
+    if WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        process.kill()
+
+
+def run_limited(args: list[str], cwd: str, env: dict, timeout: float) -> tuple[int, str]:
+    """Run a program to its end or to the time limit; (exit code, output). 124 is the limit."""
+    process = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        output, _ = process.communicate(timeout=timeout)
+        return process.returncode, output.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        kill_tree(process)
+    try:
+        output, _ = process.communicate(timeout=10)
+    except subprocess.TimeoutExpired as e:  # something it started survived and holds the pipe
+        output = e.stdout or b""
+    return 124, output.decode("utf-8", "replace") + "\n[timed out]"
+
+
 def run_attempt(provider: str, model: str, task: str, effort: str | None, timeout: float, config: tuple[str, ...] = ()) -> dict:
     task_dir = os.path.join(TASKS_DIR, task)
     scratch = tempfile.mkdtemp(prefix=f"hcodex-bench-{task}-")
@@ -94,13 +118,7 @@ def run_attempt(provider: str, model: str, task: str, effort: str | None, timeou
 
     env = dict(os.environ, NO_PROXY="127.0.0.1,localhost")
     started = time.time()
-    try:
-        done = subprocess.run(args, cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-        output = done.stdout.decode("utf-8", "replace")
-        code = done.returncode
-    except subprocess.TimeoutExpired as e:
-        output = (e.stdout or b"").decode("utf-8", "replace") + "\n[timed out]"
-        code = 124
+    code, output = run_limited(args, workspace, env, timeout)
     seconds = time.time() - started
 
     message = read(last) if os.path.exists(last) else ""
@@ -230,7 +248,8 @@ def resumable_rows(results_path: str) -> list[dict]:
         return []
     rows = [json.loads(l) for l in read(results_path).splitlines() if l.strip()]
     crashed_models = {r["model"] for r in rows if r.get("exit_code") in CRASH_EXIT_CODES}
-    kept = [r for r in rows if not (r.get("status") == "fail" and r.get("tokens") is None and r.get("exit_code") in CRASH_EXIT_CODES)]
+    # `status` is no part of the test: a row of the runner's own error had none before 26/12/2026.
+    kept = [r for r in rows if not (not r["passed"] and r.get("tokens") is None and r.get("exit_code") in CRASH_EXIT_CODES)]
     # A "refused twice, skipped" row of a model that also crashed was decided on bad evidence: redo it.
     return [r for r in kept if not (r.get("exit_code") == -2 and r["model"] in crashed_models)]
 
@@ -306,13 +325,14 @@ def main() -> int:
     rows: list[dict] = list(done_rows)
     lock = threading.Lock()
 
-    def one(attempt):
+    def one(attempt) -> dict:
         spec, provider, model, task, rep = attempt
         try:
             row = run_attempt(provider, model, task, opts.effort, opts.timeout, tuple(opts.config))
         except Exception as e:  # one broken attempt must not end the run
-            row = {"provider": provider, "model": model, "task": task, "passed": False, "exit_code": -1, "seconds": 0,
-                   "tokens": None, "tool_calls": None, "tool_errors": None, "patches": None, "commands": None,
+            # Not the model's failure: kept out of its pass rate, and run again by --resume.
+            row = {"provider": provider, "model": model, "task": task, "passed": False, "status": "unavailable", "reason": "runner error",
+                   "exit_code": -1, "seconds": 0, "tokens": None, "tool_calls": None, "tool_errors": None, "patches": None, "commands": None,
                    "session_id": None, "check_output": f"runner error: {e}", "last_message": "", "error_tail": "", "workspace": ""}
         row["rep"] = rep
         with lock:
@@ -321,6 +341,7 @@ def main() -> int:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
             mark = "PASS" if row["passed"] else ("UNAV" if row.get("status") == "unavailable" else "FAIL")
             print(f"{mark}  {spec:34} {task:28} rep {rep}  {row['seconds']:>6}s  tokens {row['tokens']}  calls {row['tool_calls']}  errors {row['tool_errors']}  [{len(rows)}/{len(attempts) + len(done_rows)}]", flush=True)
+        return row
 
     # One worker per model keeps a model's attempts sequential; different models overlap.
     by_model: dict[str, list] = {}
@@ -343,10 +364,9 @@ def main() -> int:
                         f.write(json.dumps(row, ensure_ascii=False) + "\n")
                     print(f"UNAV  {spec:34} {task:28} rep {rep}  skipped  [{len(rows)}/{len(attempts) + len(done_rows)}]", flush=True)
                 continue
-            before = len(rows)
-            one(a)
-            last = rows[-1] if len(rows) > before else None
-            strikes = strikes + 1 if last and last.get("status") == "unavailable" else 0
+            row = one(a)
+            if row["exit_code"] != -1:  # an error of the runner says nothing about the provider
+                strikes = strikes + 1 if row.get("status") == "unavailable" else 0
             if opts.pause:
                 time.sleep(opts.pause)
 

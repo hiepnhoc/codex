@@ -29,6 +29,13 @@ $Binaries = @("hcodex", "codex-code-mode-host", "codex-windows-sandbox-setup", "
 
 function Step([string]$Message) { Write-Host "==> $Message" }
 
+# Windows PowerShell 5.1 turns a line on a program's stderr into an error, and "Stop" would end
+# the install on it: hcodex prints a warning there when it cannot create its PATH aliases.
+function Get-HcodexVersion([string]$Exe) {
+    $ErrorActionPreference = "Continue"
+    (& $Exe --version 2>$null | Out-String).Trim()
+}
+
 $arch = $env:PROCESSOR_ARCHITEW6432
 if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 switch ($arch) {
@@ -53,6 +60,10 @@ if ($env:HCODEX_DRY_RUN -eq "1") {
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("hcodex-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $Tmp | Out-Null
+# The progress bar of Invoke-WebRequest makes a 60 MB download take minutes in PowerShell 5.1.
+# Put back at the end: under `irm | iex` this script runs in the user's own session.
+$OldProgress = $ProgressPreference
+$ProgressPreference = "SilentlyContinue"
 try {
     Step "download $Base/$Asset"
     $ZipPath = Join-Path $Tmp $Asset
@@ -70,19 +81,20 @@ try {
     foreach ($b in $Binaries) {
         if (-not (Test-Path -LiteralPath (Join-Path $Extract "$b.exe"))) { throw "archive is missing $b.exe" }
     }
-    $NewVersion = (& (Join-Path $Extract "hcodex.exe") --version 2>$null | Out-String).Trim()
+    $NewVersion = Get-HcodexVersion (Join-Path $Extract "hcodex.exe")
     if (-not $NewVersion) { throw "downloaded hcodex.exe does not run" }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-    # Leftovers from a previous update (an .old is a renamed, then-running exe).
+    # Leftovers from a previous update (an .old is a renamed, then-running exe). One that is
+    # still running stays, whatever its session: this update uses a name of its own.
     Get-ChildItem -LiteralPath $InstallDir -Filter "*.old" -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
     }
 
     $CurrentExe = Join-Path $InstallDir "hcodex.exe"
     if ((Test-Path -LiteralPath $CurrentExe) -and -not $NoBackup) {
-        $OldVersion = try { (& $CurrentExe --version 2>$null | Out-String).Trim() } catch { "unknown" }
+        $OldVersion = try { Get-HcodexVersion $CurrentExe } catch { "unknown" }
         Step "backup current ($OldVersion) -> $BackupDir"
         New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
         foreach ($b in $Binaries) {
@@ -92,14 +104,25 @@ try {
     }
 
     Step "install -> $InstallDir"
-    foreach ($b in $Binaries) {
-        $dest = Join-Path $InstallDir "$b.exe"
-        if (Test-Path -LiteralPath $dest) {
-            # A running exe cannot be overwritten but can be renamed; this is
-            # what happens when hcodex itself launches the update.
-            Move-Item -LiteralPath $dest -Destination "$dest.old" -Force
+    $Stamp = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $Replaced = @()
+    try {
+        foreach ($b in $Binaries) {
+            $dest = Join-Path $InstallDir "$b.exe"
+            if (Test-Path -LiteralPath $dest) {
+                # A running exe cannot be overwritten but can be renamed; this is
+                # what happens when hcodex itself launches the update.
+                Move-Item -LiteralPath $dest -Destination "$dest.$Stamp.old"
+                $Replaced += $dest
+            }
+            Move-Item -LiteralPath (Join-Path $Extract "$b.exe") -Destination $dest -Force
         }
-        Move-Item -LiteralPath (Join-Path $Extract "$b.exe") -Destination $dest -Force
+    } catch {
+        # The five programs belong together: put back the ones already replaced.
+        foreach ($dest in $Replaced) {
+            Move-Item -LiteralPath "$dest.$Stamp.old" -Destination $dest -Force -ErrorAction SilentlyContinue
+        }
+        throw
     }
     Get-ChildItem -LiteralPath $InstallDir -Filter "*.old" -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
@@ -122,5 +145,6 @@ try {
     Write-Host "    $CurrentExe"
     Write-Host "    hooks and scripts of the harness are bash: install Git for Windows so 'bash' is on PATH."
 } finally {
+    $ProgressPreference = $OldProgress
     Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

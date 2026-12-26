@@ -4,6 +4,7 @@
 model can read an API without the cookies, tokens and personal data the capture holds. The
 tests build a capture in memory with marked values in every place a value can sit, run the
 script the way the skill runs it (as a program), and look for those values in what it prints.
+`review-code/scripts/score.py` adds up the scores of a review.
 
 No hcodex binary, no provider, no network.
 """
@@ -23,6 +24,7 @@ from harness_lib import REPO, test_root_dir
 
 SKILLS = os.path.join(REPO, "docs", "hcodex-skills")
 OUTLINE = os.path.join(SKILLS, "reverse-api", "scripts", "har_outline.py")
+SCORE = os.path.join(SKILLS, "review-code", "scripts", "score.py")
 API = "https://api.shop.test"
 
 # Values planted in the capture. None of them may reach the outline.
@@ -255,6 +257,102 @@ class Outline(unittest.TestCase):
         self.assertEqual(out["endpoints"][0]["response"], {"content_type": "application/json", "body": None})
         self.assertTrue(any("had no body" in note for note in out["notes"]), out["notes"])
         self.assertTrue(any("No API request was kept" in note for note in self.outline({"log": {"entries": []}})["notes"]))
+
+
+    def test_SS12_people_as_map_keys_are_values_too(self):
+        """An object keyed by e-mail address, phone number, day or URL is a map: its keys are data and print as {key}."""
+        for keys in (("some.user@mail.test", "other@mail.test"), ("+84 912 345 678", "0912-345-678"), ("2026-12-01", "2026-12-02"), ("https://a.test/x", "https://b.test/y")):
+            with self.subTest(keys=keys):
+                done = self.run_outline({"log": {"entries": [entry("GET", f"{API}/members", body={"by": {k: {"role": "admin"} for k in keys}, "total": 2})]}})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                text = done.stdout.decode("utf-8")
+                for key in keys:
+                    self.assertNotIn(key, text)
+                self.assertEqual(json.loads(text)["endpoints"][0]["response"]["body"], {"by": {"{key}": {"role": "string"}}, "total": "integer"})
+
+    def test_SS13_a_percent_encoded_address_in_a_path_is_masked(self):
+        """`/users/some.user%40mail.test` is the same address with another spelling: a placeholder, and --hide finds an encoded name."""
+        har = {"log": {"entries": [
+            entry("GET", f"{API}/users/some.user%40mail.test/profile", body={"ok": True}),
+            entry("GET", f"{API}/home/D%C5%A9ng/settings", body={"ok": True}),
+        ]}}
+        done = self.run_outline(har, "--hide", "dũng")
+        text = done.stdout.decode("utf-8")
+        self.assertEqual([e["path"] for e in json.loads(text)["endpoints"]], ["/home/{hidden}/settings", "/users/{id}/profile"])
+        self.assertNotIn("some.user", text)
+
+    def test_SS14_a_password_in_the_address_is_not_part_of_the_origin(self):
+        """`https://user:password@host` is reported as its host with `basic` authentication, and --origin matches it without the password."""
+        har = {"log": {"entries": [entry("GET", "https://some.user:hunter2-password@api.shop.test:8443/v1/me", body={"ok": True})]}}
+        for args in ((), ("--origin", "https://api.shop.test:8443")):
+            with self.subTest(args=args):
+                done = self.run_outline(har, *args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                text = done.stdout.decode("utf-8")
+                self.assertNotIn("hunter2", text)
+                self.assertNotIn("some.user", text)
+                out = json.loads(text)
+                self.assertEqual(out["origins"], ["https://api.shop.test:8443"])
+                self.assertEqual(out["auth"]["kinds"], ["basic"])
+
+
+class Score(unittest.TestCase):
+    """review-code/scripts/score.py: the arithmetic of a review, run through pipes as the skill does."""
+
+    def score(self, *records, args: tuple = ("-",)) -> subprocess.CompletedProcess:
+        lines = [r if isinstance(r, str) else json.dumps(r, ensure_ascii=False) for r in records]
+        # No PYTHONIOENCODING: the pipe has the encoding the system gives it.
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        return subprocess.run([sys.executable, SCORE, *args], input="\n".join(lines).encode("utf-8"), env=env, capture_output=True, timeout=60)
+
+    def scored(self, *records) -> dict:
+        done = self.score(*records, args=("-", "--json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.decode("utf-8"))
+
+    def test_SS15_the_verdict_follows_the_lowest_criterion(self):
+        """Ready from a mean of 15 on every criterion, not ready below 10 on any, needs work between; one low criterion is not averaged away."""
+        for low, verdict in ((15, "ready"), (14, "needs work"), (10, "needs work"), (9, "not ready")):
+            with self.subTest(low=low):
+                out = self.scored({"criterion": "correctness", "score": low}, {"criterion": "tests", "score": 20})
+                self.assertEqual(out["candidates"]["change"]["verdict"], verdict)
+
+    def test_SS16_evaluators_far_apart_are_reported(self):
+        """Scores six or more apart on one criterion mark it as disputed, five do not; the mean, the range, the count and the reward are printed."""
+        out = self.scored(*({"criterion": c, "score": n} for c, n in (("a", 8), ("a", 14), ("b", 9), ("b", 14))))["candidates"]["change"]
+        self.assertEqual(out["criteria"]["a"], {"mean": 11, "min": 8, "max": 14, "n": 2, "disputed": True})
+        self.assertFalse(out["criteria"]["b"]["disputed"])
+        self.assertEqual(out["reward"], round(((11 - 1) / 19 + (11.5 - 1) / 19) / 2, 3))
+        text = self.score({"criterion": "a", "score": 8}, {"criterion": "a", "score": 14}).stdout.decode("utf-8")
+        self.assertRegex(text, r"(?m)^  a +mean 11\.00  range 8-14  n=2  DISPUTED\r?$")
+
+    def test_SS17_candidates_are_ranked_and_close_ones_say_so(self):
+        """Several candidates are ranked by reward; one within 0.05 of the one before it is marked as not told apart."""
+        out = self.scored(*({"candidate": c, "criterion": "x", "score": n} for c, n in (("low", 5), ("best", 19), ("near", 19), ("near", 18))))
+        self.assertEqual([(r["candidate"], r["too_close_to_previous"]) for r in out["ranking"]], [("best", False), ("near", True), ("low", False)])
+
+    def test_SS18_lines_that_are_no_score_are_named_and_skipped(self):
+        """A line that is not JSON, a score out of 1..20, a boolean, a fraction or no criterion is reported with its line number and never guessed; with nothing usable the exit code is 1, with no file named it is 2."""
+        bad = ["not json", {"criterion": "a", "score": 21}, {"criterion": "a", "score": 0}, {"criterion": "a", "score": True}, {"criterion": "a", "score": 9.5}, {"criterion": " ", "score": 9}, {"score": 9}]
+        out = self.scored({"criterion": "a", "score": 12}, *bad)
+        self.assertEqual(out["candidates"]["change"]["criteria"]["a"]["n"], 1)
+        self.assertEqual([line.split(":")[0] for line in out["skipped"]], [f"line {n}" for n in range(2, 9)])
+        nothing = self.score(*bad)
+        self.assertEqual((nothing.returncode, nothing.stdout), (1, b""))
+        self.assertIn(b"no usable score records", nothing.stderr)
+        usage = self.score(args=())
+        self.assertEqual(usage.returncode, 2)
+        self.assertIn(b"usage: score.py", usage.stderr)
+
+    def test_SS19_names_in_vietnamese_go_through_a_pipe(self):
+        """Candidate and criterion names outside the system's code page come out as they went in, as text and as JSON."""
+        record = {"candidate": "bản sửa của Người Dùng", "criterion": "độ đúng đắn", "score": 16}
+        done = self.score(record, {**record, "candidate": "bản cũ", "score": 9})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = done.stdout.decode("utf-8")
+        self.assertIn("bản sửa của Người Dùng: reward", text)
+        self.assertIn("độ đúng đắn", text)
+        self.assertEqual(list(self.scored(record)["candidates"]), ["bản sửa của Người Dùng"])
 
 
 class SkillFiles(unittest.TestCase):

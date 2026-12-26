@@ -1,5 +1,8 @@
 # Hướng dẫn đọc source Codex CLI
 
+> Viết trên upstream `4389a526d5` (20/11/2026). Số dòng đã trôi sau các lần sync, nên hãy tìm theo **tên hàm hoặc tên
+> kiểu** trong file, đừng tin số dòng. Phần do hcodex thêm vào nằm ở `HCODEX.md` và `HCODEX-DEV.md`.
+
 Tài liệu này bóc kiến trúc Codex CLI theo **luồng chạy thật**, thay vì liệt kê thư mục. Mục tiêu là giúp người mới lần được một request từ frontend tới model, tool, sandbox, persistence và test harness.
 
 ## Mục lục
@@ -368,7 +371,7 @@ Input mới tạo turn:
 2. Capture `TurnContext`.
 3. Tạo cancellation token.
 4. Emit turn lifecycle.
-5. Spawn `RegularTask`.
+5. Chạy task thường (`tasks/regular.rs`, hàm `run`).
 
 ### Khi session đang chạy
 
@@ -385,7 +388,7 @@ Ví dụ user có thể nói trong lúc agent chạy:
 Đừng sửa file đó nữa, chuyển sang cách B.
 ```
 
-`RegularTask` nằm tại `codex-rs/core/src/tasks/regular.rs:30`. Nó có thể gọi `run_turn()` nhiều lần nếu mailbox vẫn còn pending input.
+Task thường nằm tại `codex-rs/core/src/tasks/regular.rs`, do `tasks/worker.rs` gọi. Nó có thể gọi `run_turn()` nhiều lần nếu mailbox vẫn còn pending input.
 
 ```rust
 loop {
@@ -873,7 +876,7 @@ Các crate/file chính:
 - Manager: `codex-rs/sandboxing/src/manager.rs:279`.
 - macOS Seatbelt: `codex-rs/sandboxing/src/seatbelt.rs:1`.
 - Linux bubblewrap: `codex-rs/sandboxing/src/bwrap.rs:1`.
-- Linux Landlock: `codex-rs/sandboxing/src/landlock.rs:1`.
+- Linux (chọn chính sách, Landlock): `codex-rs/sandboxing/src/linux.rs`, `linux_policy.rs`; tiến trình helper ở `codex-rs/linux-sandbox/src/linux_run_main.rs`.
 - Windows: `codex-rs/sandboxing/src/windows.rs:1`.
 
 Backend tổng quát:
@@ -883,7 +886,7 @@ Backend tổng quát:
 - Windows: restricted token, ACL, private desktop và WFP/network handling.
 - Remote environment: exec-server có thể materialize sandbox.
 
-Sandbox denial detection còn kiểm tra signal, known exit code và nội dung stderr/stdout. Xem `codex-rs/sandboxing/src/denial.rs:13`.
+Sandbox denial detection còn kiểm tra signal, known exit code và nội dung stderr/stdout. Xem `SandboxDenial::detect` trong `codex-rs/sandboxing/src/violation.rs`.
 
 ## 13. Persistence, rollout, resume và fork
 
@@ -2235,7 +2238,7 @@ Mục tiêu: trace function call tới runtime.
 
 1. `codex-rs/core/src/tools/sandboxing.rs:308`.
 2. `codex-rs/core/src/tools/approvals.rs:1`.
-3. `codex-rs/execpolicy/src/policy.rs:1`.
+3. `codex-rs/execpolicy-rules/src/policy.rs:1`.
 4. `codex-rs/sandboxing/src/manager.rs:279`.
 
 Mục tiêu: phân biệt authorization, policy và enforcement.
@@ -2274,7 +2277,7 @@ Mục tiêu: hiểu core events được chuyển thành UX/public API thế nà
 - Ngày 1: `Op`, `Event`, `CodexThread`.
 - Ngày 2: `ThreadManager`, session startup.
 - Ngày 3: `submission_loop`.
-- Ngày 4: `turn_input` và `RegularTask`.
+- Ngày 4: `turn_input` và `tasks/regular.rs`.
 - Ngày 5-7: trace một turn đơn giản bằng integration test.
 
 #### Tuần 2: Model loop và context

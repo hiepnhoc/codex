@@ -7,13 +7,18 @@ the task's repo.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 from unittest import mock
 
@@ -424,6 +429,103 @@ PARSE_DURATION = '''    import re
     hours, minutes, seconds = (int(part or 0) for part in match.groups())
     return hours * 3600 + minutes * 60 + seconds
 '''
+
+
+class BenchRunner(BenchCase):
+    """The main loop of run.py with the attempts themselves replaced."""
+
+    def bench_run(self, attempt, *args: str, resume: str | None = None) -> tuple[list[dict], list[tuple[str, str]]]:
+        """Run `run.py --tasks t1,t2,t3,t4 *args`; returns the recorded rows and the attempts made."""
+        made = []
+
+        def run_attempt(provider, model, task, *_rest):
+            made.append((model, task))
+            return attempt(model, task)
+
+        results = self.scratch()
+        argv = ["run.py", "--tasks", "t1,t2,t3,t4", *args] + (["--resume", resume] if resume else [])
+        version = subprocess.CompletedProcess([], 0, stdout="hcodex 0.0.0\n", stderr="")
+        # Names of the module are replaced, never the real `subprocess`: other test files run in
+        # threads of this process.
+        with (
+            mock.patch.object(bench, "run_attempt", run_attempt),
+            mock.patch.object(bench, "RESULTS_DIR", results),
+            mock.patch.object(bench, "BIN", sys.executable),
+            mock.patch.object(bench, "subprocess", types.SimpleNamespace(run=lambda *_args, **_kwargs: version)),
+            mock.patch.object(bench, "utf8_console"),
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(bench.main(), 0)
+        folder = resume or os.path.join(results, os.listdir(results)[0])
+        self.folder = folder
+        with open(os.path.join(folder, "results.jsonl"), encoding="utf-8") as f:
+            return [json.loads(line) for line in f], made
+
+    def test_BN59_two_refusals_skip_the_rest_of_that_model_only(self):
+        """run.py: a model its provider refuses twice in a row is not asked again, and another model running at the same time is neither skipped with it nor keeps it going."""
+        b_may_go_on = threading.Event()
+
+        def attempt(model, task):
+            # `refused` and `good` interleave: every answer of `good` lands between two of `refused`.
+            if model == "good":
+                b_may_go_on.wait(5)
+                return row(model, task, "pass")
+            b_may_go_on.set()
+            time.sleep(0.02)
+            return row(model, task, "unavailable", reason="quota")
+
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                b_may_go_on.clear()
+                rows, made = self.bench_run(attempt, "--models", "p:refused,p:good", "--jobs", jobs)
+                self.assertEqual([task for model, task in made if model == "refused"], ["t1", "t2"])
+                self.assertEqual([task for model, task in made if model == "good"], ["t1", "t2", "t3", "t4"])
+                skipped = [r["task"] for r in rows if r["exit_code"] == -2]
+                self.assertEqual(skipped, ["t3", "t4"])
+                self.assertEqual(len(rows), 8)
+
+    def test_BN60_an_error_of_the_runner_is_not_the_models_failure(self):
+        """run.py: an attempt the runner itself broke on is recorded as unavailable, does not count as a refusal, stays out of the pass rate, and is run again by --resume."""
+        def broken(model, task):
+            if task in ("t1", "t2"):
+                raise OSError("disk full")
+            return row(model, task, "pass")
+
+        rows, made = self.bench_run(broken, "--models", "p:m")
+        self.assertEqual([task for _model, task in made], ["t1", "t2", "t3", "t4"], "two runner errors skipped the model")
+        self.assertEqual([(r["task"], r["status"], r.get("reason")) for r in rows[:2]], [("t1", "unavailable", "runner error"), ("t2", "unavailable", "runner error")])
+        self.assertIn("disk full", rows[0]["check_output"])
+        self.assertIn("| p:m | 2 | 2/2 (100%) | 2 (runner error) |", bench.summarize(rows))
+        rows, made = self.bench_run(lambda model, task: row(model, task, "pass"), "--models", "p:m", resume=self.folder)
+        self.assertEqual([task for _model, task in made], ["t1", "t2"])
+        self.assertEqual(sorted(r["task"] for r in rows if r["passed"]), ["t1", "t2", "t3", "t4"])
+        self.assertEqual(len(rows), 4)
+
+    def test_BN61_rows_of_a_runner_error_without_a_status_are_run_again(self):
+        """On resume, the rows run.py wrote for its own errors before they had a `status` are dropped too."""
+        old = row("a", "t1", "fail", exit_code=-1, tokens=None)
+        del old["status"]
+        path = self.write(os.path.join(self.scratch(), "results.jsonl"), json.dumps(old) + "\n")
+        self.assertEqual(bench.resumable_rows(path), [])
+
+    def test_BN62_a_time_limit_ends_the_program_and_what_it_started(self):
+        """run.py: an attempt over its time limit ends within seconds with code 124 and the output so far, even when a command the program left running still holds its output."""
+        # The child prints, starts a grandchild that inherits the pipe, and waits.
+        child = (
+            "import subprocess, sys, time\n"
+            "print('working on it', flush=True)\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "time.sleep(60)\n"
+        )
+        started = time.time()
+        code, output = bench.run_limited([sys.executable, "-c", child], self.scratch(), dict(os.environ), 6)
+        self.assertEqual(code, 124)
+        self.assertLess(time.time() - started, 40)
+        self.assertIn("[timed out]", output)
+        self.assertIn("working on it", output)
+        code, output = bench.run_limited([sys.executable, "-c", "print('done')"], self.scratch(), dict(os.environ), 60)
+        self.assertEqual((code, output.strip()), (0, "done"))
 
 
 class BenchCheckers(BenchCase):

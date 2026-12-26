@@ -1,8 +1,9 @@
 """RT: provider errors: what is retried, what is not, and that nothing hangs."""
 
+import json
 import time
 
-from harness_lib import HarnessTest, Reply, http_error, say, sse, stream_failed
+from harness_lib import HarnessTest, Reply, http_error, say, sse, stream_failed, user_texts
 
 FEW_RETRIES = "request_max_retries = 2\nstream_max_retries = 2\n"
 
@@ -10,6 +11,13 @@ FEW_RETRIES = "request_max_retries = 2\nstream_max_retries = 2\n"
 def cut_stream() -> Reply:
     """HTTP 200 and a started response, then the stream ends without `response.completed`."""
     return Reply(200, sse([{"type": "response.created", "response": {"id": "resp-cut"}}]), "text/event-stream")
+
+
+def content_filter() -> Reply:
+    """A response the provider's content filter stopped, as OpenAI-compatible proxies report it."""
+    created = {"type": "response.created", "response": {"id": "resp-blocked"}}
+    stopped = {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "content_filter"}}}
+    return Reply(200, sse([created, stopped]), "text/event-stream")
 
 
 class Retry(HarnessTest):
@@ -106,3 +114,17 @@ class Retry(HarnessTest):
         self.assertNotEqual(result.returncode, 0, result.output[-600:])
         self.assertLess(time.time() - started, 60)
         self.assertIn("Connection failed", result.output)
+
+    def test_RT12_a_blocked_message_stays_out_after_resume(self):
+        """A message the content filter blocked gets one retry and an error; `resume` in a new process does not send it again."""
+        provider, sandbox = self.single(replies=[content_filter(), content_filter(), say("still here")], provider_extra=FEW_RETRIES)
+        blocked = sandbox.exec("REFUSED-TEXT", timeout=120)
+        self.assertEqual(len(provider.turns()), 2, blocked.output[-800:])
+        self.assertIn("REFUSED-TEXT", json.dumps(provider.turns()[1]))
+        self.assertIn("content filter blocked this request", blocked.output)
+        result = sandbox.exec("next-question", "resume", "--last", timeout=120)
+        self.assertEqual(result.last_message.strip(), "still here", result.output[-800:])
+        body = provider.turns()[2]
+        self.assertTrue(any("next-question" in text for text in user_texts(body)), user_texts(body))
+        self.assertNotIn("REFUSED-TEXT", json.dumps(body))
+        self.assertIn("hcodex_blocked_turn", json.dumps(body))
