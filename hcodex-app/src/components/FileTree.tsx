@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { readDir, join, basename, type DirEntry } from "../lib/fs";
 import { listFiles } from "../lib/git";
 import type { FileStatus } from "../lib/diff";
+import { useTreeMemory, type Memory, type TreeMemory } from "../lib/paneMemory";
 import { FileIcon, Icon } from "./Icon";
 
 /** Uncommitted changes by absolute path, plus every folder that contains one. */
@@ -9,6 +10,8 @@ export type TreeChanges = { files: Map<string, FileStatus>; dirs: Set<string> };
 
 type Props = {
   root: string;
+  /** Kept by the pane around the tree; without it the tree keeps its own while it is shown. */
+  memory?: Memory<TreeMemory>;
   onOpen: (path: string) => void;
   /** Bumped when something under the root changes on disk: open folders read themselves again. */
   version: number;
@@ -35,8 +38,15 @@ export function search(paths: string[], query: string): string[] {
 }
 
 /** The workspace's files: a tree, and a search box that finds a file by any part of its path. */
-export function FileTree({ root, onOpen, version, changes }: Props) {
-  const [query, setQuery] = useState("");
+export function FileTree({ root, memory, onOpen, version, changes }: Props) {
+  const own = useTreeMemory(root);
+  const [{ query, open: openDirs }, setMemory] = memory ?? own;
+  const setQuery = (text: string) => setMemory((m) => ({ ...m, query: text }));
+  // Closing a folder closes the ones below it, so it opens again with a short list.
+  const toggle = useCallback(
+    (path: string) => setMemory((m) => ({ ...m, open: m.open.includes(path) ? m.open.filter((d) => d !== path && !d.startsWith(`${path}/`)) : [...m.open, path] })),
+    [setMemory],
+  );
   const [paths, setPaths] = useState<string[] | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [cursor, setCursor] = useState(0);
@@ -109,7 +119,7 @@ export function FileTree({ root, onOpen, version, changes }: Props) {
         </div>
       ) : (
         <div className="tree">
-          <Dir path={root} name={basename(root) || root} depth={0} open onOpen={onOpen} version={version} changes={changes} />
+          <Dir path={root} name={basename(root) || root} depth={0} openDirs={openDirs} onToggle={toggle} onOpen={onOpen} version={version} changes={changes} />
         </div>
       )}
     </div>
@@ -120,14 +130,15 @@ type DirProps = {
   path: string;
   name: string;
   depth: number;
-  open?: boolean;
+  openDirs: string[];
+  onToggle: (path: string) => void;
   onOpen: (p: string) => void;
   version: number;
   changes: TreeChanges;
 };
 
-function Dir({ path, name, depth, open: initialOpen, onOpen, version, changes }: DirProps) {
-  const [open, setOpen] = useState(!!initialOpen);
+function Dir({ path, name, depth, openDirs, onToggle, onOpen, version, changes }: DirProps) {
+  const open = openDirs.includes(path);
   const [entries, setEntries] = useState<DirEntry[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -146,7 +157,7 @@ function Dir({ path, name, depth, open: initialOpen, onOpen, version, changes }:
 
   return (
     <div>
-      <div className="tree-row" style={{ paddingLeft: 6 + depth * 14 }} onClick={() => setOpen((o) => !o)}>
+      <div className="tree-row" style={{ paddingLeft: 6 + depth * 14 }} onClick={() => onToggle(path)}>
         <span className={`caret ${open ? "open" : ""}`}>
           <Icon name="chevronRight" size={11} />
         </span>
@@ -165,7 +176,9 @@ function Dir({ path, name, depth, open: initialOpen, onOpen, version, changes }:
           entries?.map((e) => {
             const child = join(path, e.fileName);
             if (e.isDirectory) {
-              return <Dir key={e.fileName} path={child} name={e.fileName} depth={depth + 1} onOpen={onOpen} version={version} changes={changes} />;
+              return (
+                <Dir key={e.fileName} path={child} name={e.fileName} depth={depth + 1} openDirs={openDirs} onToggle={onToggle} onOpen={onOpen} version={version} changes={changes} />
+              );
             }
             const status = changes.files.get(child);
             return (

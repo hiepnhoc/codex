@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from "react";
-import { beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
-import { act, fireEvent, flush, render, screen, waitFor } from "./dom";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
+import { act, fireEvent, flush, render, screen, waitFor, within } from "./dom";
 
 import type { ChatPane } from "../src/components/ChatPane";
 import type { RightPane } from "../src/components/RightPane";
@@ -24,7 +24,7 @@ vi.mock("../src/lib/rpc", () => ({
 }));
 vi.mock("../src/lib/transport", () => ({
   inTauri: false,
-  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn() },
+  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn(), setUnsaved: vi.fn(), onCloseRequest: vi.fn(), closeWindow: vi.fn() },
 }));
 // jsdom reports no platform; say so outright rather than depend on its user agent.
 vi.mock("../src/lib/platform", async (original) => ({ ...(await original<typeof import("../src/lib/platform")>()), isWindows: false }));
@@ -36,6 +36,7 @@ vi.mock("../src/lib/store", async (original) => ({
   useThread: vi.fn(),
   useThreads: vi.fn(),
   useDiff: vi.fn(),
+  useHasItems: vi.fn(),
   useAgentRows: vi.fn(),
 }));
 
@@ -64,7 +65,7 @@ vi.mock("../src/components/ProxiesPage", () => ({
 
 import App from "../src/App";
 import { rpc } from "../src/lib/rpc";
-import { resumeThread, useAgentRows, useDiff, useThread, useThreads, wireStore, type AgentRow, type AgentState, type ThreadMeta } from "../src/lib/store";
+import { resumeThread, useAgentRows, useDiff, useHasItems, useThread, useThreads, wireStore, type AgentRow, type AgentState, type ThreadMeta } from "../src/lib/store";
 import { transport } from "../src/lib/transport";
 import type { InitializeResponse } from "../src/protocol/InitializeResponse";
 import type { Thread } from "../src/protocol/v2/Thread";
@@ -82,9 +83,11 @@ let routes: Record<string, Handler>;
 /** The sessions `thread/list` answers with. */
 let sessions: Thread[];
 /** What the app subscribed with, so a test can play a log line or the server's exit. */
-let server: { log: (line: string) => void; exit: () => void; offLog: Mock<() => void>; offExit: Mock<() => void> };
+let server: { log: (line: string) => void; exit: () => void; closeWindow: () => void; offLog: Mock<() => void>; offExit: Mock<() => void> };
 /** Live state of threads, as the store would report it. */
 let threadStates: Record<string, AgentState>;
+/** Threads that have a message by now. */
+let begun: Set<string>;
 
 const calls = (method: string) => request.mock.calls.filter(([m]) => m === method).map(([, params]) => params as Record<string, unknown>);
 const last = <T,>(list: T[]): T | undefined => list[list.length - 1];
@@ -164,6 +167,9 @@ const tabIds = () => rightProps().panes.tabs.map((t) => t.id);
 async function ready() {
   const view = render(<App />);
   await screen.findByTestId("chat-pane");
+  // The sidebar asks for its list from a timer it sets after this render, which a busy machine
+  // may only do after the `settle` below.
+  await waitFor(() => expect(calls("thread/list")).not.toHaveLength(0));
   await settle();
   return view;
 }
@@ -187,11 +193,12 @@ beforeEach(() => {
   right.props = null;
   sessions = [];
   threadStates = {};
+  begun = new Set();
   // jsdom has no pointer capture; the resizers ask for it.
   Element.prototype.setPointerCapture = vi.fn();
   Element.prototype.releasePointerCapture = vi.fn();
 
-  server = { log: () => {}, exit: () => {}, offLog: vi.fn<() => void>(), offExit: vi.fn<() => void>() };
+  server = { log: () => {}, exit: () => {}, closeWindow: () => {}, offLog: vi.fn<() => void>(), offExit: vi.fn<() => void>() };
   vi.mocked(rpc.onLog).mockImplementation((handler) => {
     server.log = handler;
     return server.offLog;
@@ -203,6 +210,10 @@ beforeEach(() => {
   vi.mocked(rpc.start).mockResolvedValue({ pid: 4242, codex_bin: "/usr/local/bin/hcodex", codex_home: null });
   vi.mocked(rpc.initialize).mockResolvedValue(initResponse());
   vi.mocked(transport.defaultCwd).mockResolvedValue(CWD);
+  vi.mocked(transport.onCloseRequest).mockImplementation((cb) => {
+    server.closeWindow = cb;
+    return () => {};
+  });
 
   routes = {
     "fs/createDirectory": () => ({}),
@@ -230,6 +241,7 @@ beforeEach(() => {
   vi.mocked(useThreads).mockReturnValue({});
   vi.mocked(useThread).mockImplementation((id) => (id && threadStates[id] ? ({ id, state: threadStates[id] } as ThreadMeta) : null));
   vi.mocked(useDiff).mockReturnValue(null);
+  vi.mocked(useHasItems).mockImplementation((id) => !!id && begun.has(id));
   vi.mocked(useAgentRows).mockReturnValue([]);
   vi.mocked(resumeThread).mockImplementation(async (id) => id);
 });
@@ -331,7 +343,7 @@ describe("App: starting", () => {
   it("lists the saved sessions of every folder in the sidebar", async () => {
     sessions = [thread("t-1", { name: "Fix login" }), thread("t-2", { name: "Viết unit test", cwd: "/work/site" })];
     await ready();
-    expect(calls("thread/list")).toEqual([{ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: null, modelProviders: [], cwd: null }]);
+    expect(calls("thread/list")).toEqual([{ limit: 60, sortKey: "recency_at", cursor: null, searchTerm: null, modelProviders: [], cwd: null }]);
     expect(Array.from(document.querySelectorAll(".session-title")).map((t) => t.textContent)).toEqual(["Fix login", "Viết unit test"]);
   });
 });
@@ -434,6 +446,53 @@ describe("App: a start that fails", () => {
   });
 });
 
+describe("App: a server that starts and says nothing", () => {
+  const said = () => bootScreen()?.textContent ?? "";
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is given 30 seconds, then the screen says so and offers its log and Restart", async () => {
+    vi.mocked(rpc.initialize).mockReturnValue(new Promise(() => {}));
+    render(<App />);
+    await pass(0);
+    act(() => server.log("đang đợi khoá của tệp cấu hình"));
+    await pass(29_999);
+    expect(said()).not.toContain("has not answered");
+    expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
+    await pass(1);
+    expect(said()).toContain("hcodex started but has not answered for 30 seconds.");
+    expect(document.querySelector(".logs-pre")!.textContent).toBe("đang đợi khoá của tệp cấu hình");
+    expect(screen.getByRole("button", { name: "Restart" })).toBeTruthy();
+    // It is not taken for a failure: the answer may still come.
+    expect(bootScreen()!.classList.contains("status-booting")).toBe(true);
+  });
+
+  it("may still answer after that, and the app opens", async () => {
+    const init = deferred<InitializeResponse>();
+    vi.mocked(rpc.initialize).mockReturnValue(init.promise);
+    render(<App />);
+    await pass(31_000);
+    init.resolve(initResponse());
+    await pass(0);
+    expect(bootScreen()).toBeNull();
+    expect(screen.queryByTestId("chat-pane")).not.toBeNull();
+  });
+
+  it("is not blamed once it has answered, however long the rest of the start takes", async () => {
+    routes["config/read"] = () => new Promise(() => {});
+    render(<App />);
+    await pass(60_000);
+    expect(bootScreen()).not.toBeNull();
+    expect(said()).not.toContain("has not answered");
+  });
+});
+
 describe("App: the server going away", () => {
   it("replaces the workspace with an error when the server exits", async () => {
     await ready();
@@ -457,6 +516,18 @@ describe("App: the server going away", () => {
     expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
     act(() => server.exit());
     expect(screen.getByRole("button", { name: "Restart" })).toBeTruthy();
+  });
+
+  it("starts where there is no storage to read: nothing is remembered, and that is all", async () => {
+    const refuse = () => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuse);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuse);
+    await ready();
+    expect(chatProps().cwd).toBe(CWD);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
+    expect(columns()).toContain("252px");
   });
 
   it("says the server exited when it does so during the start", async () => {
@@ -494,7 +565,7 @@ describe("App: Chat and Code", () => {
   it("lists the chat history, asked for by the chat folder", async () => {
     await ready();
     await clickTab("Chat");
-    expect(last(calls("thread/list"))).toEqual({ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: null, modelProviders: [], cwd: CHAT_DIR });
+    expect(last(calls("thread/list"))).toEqual({ limit: 60, sortKey: "recency_at", cursor: null, searchTerm: null, modelProviders: [], cwd: CHAT_DIR });
     expect(document.querySelector(".side-heading .grow")?.textContent).toBe("History");
   });
 
@@ -543,6 +614,61 @@ describe("App: Chat and Code", () => {
     act(() => chatProps().onChoice({ provider: "ollama", model: "qwen3" }));
     await clickTab("Chat");
     expect(chatProps().choice).toEqual({ provider: "ollama", model: "qwen3" });
+  });
+});
+
+describe("App: the model of each mode", () => {
+  const OLLAMA = { provider: "ollama", model: "qwen3" };
+  const HIBOX = { provider: "hibox", model: "claude-opus-4" };
+
+  // Sending on another provider would move the session there by a fork, unasked.
+  it("is the open session's own again when its mode comes back", async () => {
+    sessions = [
+      thread("t-code", { name: "Fix login", modelProvider: "ollama", model: "qwen3" }),
+      thread("t-chat", { name: "Hỏi đáp", cwd: CHAT_DIR, modelProvider: "hibox", model: "claude-opus-4" }),
+    ];
+    await ready();
+    await openSession("Fix login");
+    await clickTab("Chat");
+    await openSession("Hỏi đáp");
+    expect(chatProps().choice).toEqual(HIBOX);
+    await clickTab("Code");
+    expect(chatProps().rootId).toBe("t-code");
+    expect(chatProps().choice).toEqual(OLLAMA);
+    await clickTab("Chat");
+    expect(chatProps().rootId).toBe("t-chat");
+    expect(chatProps().choice).toEqual(HIBOX);
+  });
+
+  it("is kept as well when a session of the other mode is opened straight from the list", async () => {
+    sessions = [thread("t-code", { name: "Fix login", modelProvider: "hibox", model: "claude-opus-4" })];
+    await ready();
+    await clickTab("Chat");
+    act(() => void chatProps().onRootChange("t-chat"));
+    act(() => chatProps().onChoice(OLLAMA));
+    await openSession("Fix login");
+    expect([chatProps().kind, chatProps().choice]).toEqual(["code", HIBOX]);
+    await clickTab("Chat");
+    expect(chatProps().choice).toEqual(OLLAMA);
+  });
+
+  it("is what the user picked for that session, when they changed it there", async () => {
+    sessions = [thread("t-code", { name: "Fix login", modelProvider: "ollama", model: "qwen3" })];
+    await ready();
+    await openSession("Fix login");
+    act(() => chatProps().onChoice({ provider: "hibox", model: "gpt-5" }));
+    await clickTab("Chat");
+    act(() => chatProps().onChoice(OLLAMA));
+    await clickTab("Code");
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "gpt-5" });
+  });
+
+  it("is the last one chosen anywhere where no session is open", async () => {
+    sessions = [thread("t-code", { name: "Fix login", modelProvider: "ollama", model: "qwen3" })];
+    await ready();
+    await openSession("Fix login");
+    await clickTab("Chat");
+    expect(chatProps().choice).toEqual(OLLAMA);
   });
 });
 
@@ -893,6 +1019,39 @@ describe("App: the session in the conversation", () => {
     expect(sessionRow("Brand new")).not.toBeNull();
   });
 
+  it("fetches it once more at the first message: the server lists a session only from then on", async () => {
+    const view = await ready();
+    act(() => chatProps().onRootChange("t-new"));
+    await settle();
+    expect(document.querySelector(".session-row")).toBeNull();
+    const before = { key: rightProps().refreshKey, lists: calls("thread/list").length };
+    sessions = [thread("t-new", { name: null, preview: "Fix the login" })];
+    begun.add("t-new");
+    view.rerender(<App />);
+    await settle();
+    expect(sessionRow("Fix the login").classList.contains("selected")).toBe(true);
+    // Every further message is no news to the list.
+    view.rerender(<App />);
+    await settle();
+    expect(rightProps().refreshKey).toBe(before.key + 1);
+    expect(calls("thread/list")).toHaveLength(before.lists + 1);
+  });
+
+  it("does not do so for a session opened with its history, nor for the next one", async () => {
+    await ready();
+    const asked = () => rightProps().refreshKey;
+    const before = asked();
+    begun.add("t-old").add("t-older");
+    act(() => chatProps().onRootChange("t-old"));
+    expect(asked()).toBe(before + 1);
+    act(() => chatProps().onRootChange("t-older"));
+    expect(asked()).toBe(before + 2);
+    // A blank one left for one with a history: that history is not its first message.
+    act(() => chatProps().onRootChange("t-blank"));
+    act(() => chatProps().onRootChange("t-old"));
+    expect(asked()).toBe(before + 4);
+  });
+
   it("does not fetch the list for a conversation that was cleared", async () => {
     await ready();
     act(() => chatProps().onRootChange("t-1"));
@@ -1013,6 +1172,50 @@ describe("App: when the main thread finishes a turn", () => {
     view.rerender(<App />);
     view.rerender(<App />);
     expect(rightProps().refreshKey).toBe(before + 1);
+  });
+});
+
+describe("App: a thread whose start is answered late", () => {
+  it.each([
+    ["New session was clicked", () => fireEvent.click(screen.getByRole("button", { name: "New session" }))],
+    [
+      "another folder was opened",
+      () => {
+        fireEvent.click(screen.getByRole("button", { name: "Open another folder" }));
+        const input = document.querySelector<HTMLInputElement>("input.add-folder")!;
+        fireEvent.change(input, { target: { value: "/work/site" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      },
+    ],
+  ])("is not opened once %s, but listed", async (_, goOn) => {
+    await ready();
+    // What the conversation holds while the server makes the thread.
+    const made = chatProps().onRootChange;
+    goOn();
+    await settle();
+    const lists = calls("thread/list").length;
+    let adopted: boolean | void = undefined;
+    act(() => {
+      adopted = made("t-late");
+    });
+    await settle();
+    expect(adopted).toBe(false);
+    expect(chatProps().rootId).toBeNull();
+    expect(calls("thread/list").length).toBeGreaterThan(lists);
+  });
+
+  it("is opened in its own mode while the other one is looked at", async () => {
+    await ready();
+    const made = chatProps().onRootChange;
+    await clickTab("Chat");
+    let adopted: boolean | void = undefined;
+    act(() => {
+      adopted = made("t-code");
+    });
+    expect(adopted).toBe(true);
+    expect(chatProps().rootId).toBeNull();
+    await clickTab("Code");
+    expect(chatProps().rootId).toBe("t-code");
   });
 });
 
@@ -1384,6 +1587,51 @@ describe("App: opening a saved session", () => {
     expect(footer()).toBe(STARTED);
   });
 
+  it("takes the failure off the footer for a new session", async () => {
+    sessions = [thread("t-1", { name: "Broken" })];
+    vi.mocked(resumeThread).mockRejectedValue(new Error("boom"));
+    await ready();
+    await openSession("Broken");
+    expect(footer()).toBe("open session failed: Error: boom");
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(footer()).toBe(STARTED);
+  });
+
+  it("shows the session clicked last, whichever is read first", async () => {
+    sessions = [thread("t-1", { name: "Slow", modelProvider: "ollama", model: "qwen3" }), thread("t-3", { name: "Fast" })];
+    const slow = deferred<string>();
+    vi.mocked(resumeThread).mockImplementation(async (id) => (id === "t-1" ? slow.promise : id));
+    await ready();
+    await openSession("Slow");
+    await openSession("Fast");
+    expect(chatProps().rootId).toBe("t-3");
+    await act(async () => slow.resolve("t-1"));
+    await settle();
+    expect(chatProps().rootId).toBe("t-3");
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "claude-opus-4" });
+  });
+
+  it.each([
+    ["New session", () => fireEvent.click(screen.getByRole("button", { name: "New session" }))],
+    ["Chat", () => fireEvent.click(screen.getByRole("tab", { name: "Chat" }))],
+  ])("does not open a session after the user went on to %s, nor say that it failed", async (_, goOn) => {
+    sessions = [thread("t-1", { name: "Slow" }), thread("t-2", { name: "Broken" })];
+    const slow = deferred<string>();
+    const broken = deferred<string>();
+    vi.mocked(resumeThread).mockImplementation((id) => (id === "t-1" ? slow.promise : broken.promise));
+    await ready();
+    await openSession("Slow");
+    goOn();
+    await act(async () => slow.resolve("t-1"));
+    await settle();
+    expect(chatProps().rootId).toBeNull();
+    await openSession("Broken");
+    goOn();
+    await act(async () => broken.reject(new Error("boom")));
+    await settle();
+    expect(footer()).toBe(STARTED);
+  });
+
   it("keeps an open page when the session could not be opened", async () => {
     routes["skills/list"] = () => ({ data: [] });
     sessions = [thread("t-1", { name: "Fix login" })];
@@ -1609,6 +1857,60 @@ describe("App: opening a file", () => {
     expect(rightProps().panes.active).toBe("files");
     expect(rightHost().className).toBe("hidden");
     expect(warn).toHaveBeenCalledWith("open failed:", expect.any(Error));
+    expect(footer()).toBe("could not open gone.ts: No such file or directory");
+    // Until something opens.
+    routes["fs/readFile"] = () => ({ dataBase64: btoa("x") });
+    await openFile("/work/app/there.ts");
+    expect(footer()).toBe(STARTED);
+  });
+
+  it("does not open a file that is too large, and says how large it is", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    routes["fs/getMetadata"] = () => ({ isDirectory: false, isFile: true, sizeBytes: 12 * 1024 * 1024 });
+    await ready();
+    await openFile("/work/app/server.log");
+    expect(rightProps().files).toEqual([]);
+    expect(calls("fs/readFile")).toEqual([]);
+    expect(footer()).toBe("could not open server.log: it is 12.0 MB large, and the app opens files of up to 5.0 MB");
+  });
+
+  it("goes to the line a link names, again each time, and keeps the unsaved text", async () => {
+    await ready();
+    const go = (line?: number) => act(async () => chatProps().onOpenFile("src/main.ts", line));
+    await go(42);
+    expect(rightProps().files[0]).toMatchObject({ path: PATH, reveal: { line: 42 } });
+    const first = rightProps().files[0].reveal!.seq;
+    act(() => rightProps().setFiles((files) => files.map((f) => ({ ...f, content: "edited" }))));
+    await go(42);
+    expect(rightProps().files[0]).toMatchObject({ content: "edited", reveal: { line: 42 } });
+    expect(rightProps().files[0].reveal!.seq).toBeGreaterThan(first);
+    // Opened without a line it stays where it is.
+    const now = rightProps().files;
+    await go();
+    expect(rightProps().files).toBe(now);
+  });
+
+  it("has one tab and one text for a file, however its path is spelled", async () => {
+    vi.mocked(transport.defaultCwd).mockResolvedValue("C:\\work\\app");
+    await ready();
+    for (const path of ["src/a.ts", "C:\\work\\app\\src\\a.ts", "c:/Work/App/SRC/A.ts"]) await openFile(path);
+    expect(rightProps().files.map((f) => f.path)).toEqual(["C:\\work\\app/src/a.ts"]);
+    expect(tabIds().filter((id) => id.startsWith("file:"))).toEqual(["file:C:\\work\\app/src/a.ts"]);
+    expect(calls("fs/readFile")).toHaveLength(1);
+  });
+
+  it("does not open a file of a workspace that was left while it was read", async () => {
+    const read = deferred<unknown>();
+    routes["fs/readFile"] = () => read.promise;
+    sessions = [thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    await ready();
+    act(() => void chatProps().onOpenFile(PATH));
+    fireEvent.click(document.querySelector('.workspace-row[title="/work/site"]')!);
+    await act(async () => read.resolve({ dataBase64: btoa("late") }));
+    await settle();
+    expect(chatProps().cwd).toBe("/work/site");
+    expect(rightProps().files).toEqual([]);
+    expect(tabIds()).toEqual(["changes", "files", "terminal-1"]);
   });
 
   it("forgets a file's text when its tab is closed", async () => {
@@ -1650,6 +1952,262 @@ describe("App: opening a file", () => {
     const saved = JSON.parse(localStorage.getItem("hcodex.panes")!) as { tabs: Array<{ id: string }>; active: string };
     expect(saved.tabs.map((t) => t.id)).toEqual(["changes", "files", "terminal-1"]);
     expect(saved.active).toBe("files");
+  });
+});
+
+describe("App: unsaved edits", () => {
+  const A = "/work/app/a.ts";
+  const B = "/work/app/ghi chú.md";
+  /** What is on the server's disk, by path. */
+  let disk: Record<string, string>;
+  const text = (b64: unknown) => new TextDecoder().decode(Uint8Array.from(atob(String(b64)), (c) => c.charCodeAt(0)));
+  const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
+
+  const edit = (path: string, content: string) => act(() => rightProps().setFiles((files) => files.map((f) => (f.path === path ? { ...f, content } : f))));
+  /** The app with files open, the named ones edited. */
+  async function open(edited: Record<string, string>, ...others: string[]) {
+    await ready();
+    for (const path of [...Object.keys(edited), ...others]) await act(async () => chatProps().onOpenFile(path));
+    for (const [path, content] of Object.entries(edited)) edit(path, content);
+  }
+
+  const dialog = () => screen.queryByRole("alertdialog");
+  const title = () => dialog()?.querySelector(".dialog-title")?.textContent;
+  const answer = async (name: string) => {
+    fireEvent.click(within(dialog()!).getByRole("button", { name }));
+    await settle();
+    await settle();
+  };
+  const openPaths = () => rightProps().files.map((f) => f.path);
+
+  beforeEach(() => {
+    disk = { [A]: "a on disk", [B]: "ghi chú trên đĩa" };
+    sessions = [thread("t-1", { name: "Here" }), thread("t-2", { name: "Site work", cwd: "/work/site" })];
+    routes["fs/readFile"] = ({ path }) => ({ dataBase64: b64(disk[String(path)]) });
+    routes["fs/writeFile"] = ({ path, dataBase64 }) => {
+      disk[String(path)] = text(dataBase64);
+      return {};
+    };
+  });
+
+  /** Every way out of the open files, and how to see that it was taken. */
+  const WAYS: Array<[string, { leave: () => void; left: () => boolean }]> = [
+    ["another folder is opened", { leave: () => fireEvent.click(document.querySelector('.workspace-row[title="/work/site"]')!), left: () => chatProps().cwd === "/work/site" }],
+    ["a session of another folder is opened", { leave: () => fireEvent.click(sessionRow("Site work")), left: () => chatProps().rootId === "t-2" }],
+    ["the tab is closed", { leave: () => act(() => rightProps().onClosePane(`file:${A}`)), left: () => !tabIds().includes(`file:${A}`) }],
+    ["the window is closed", { leave: () => act(() => void server.closeWindow()), left: () => vi.mocked(transport.closeWindow).mock.calls.length > 0 }],
+  ];
+
+  describe.each(WAYS)("when %s", (_, { leave, left }) => {
+    it("asks first, and Cancel leaves everything as it was", async () => {
+      await open({ [A]: "edited" });
+      leave();
+      await settle();
+      expect(title()).toBe("Save a.ts?");
+      expect(left()).toBe(false);
+      await answer("Cancel");
+      expect(dialog()).toBeNull();
+      expect(left()).toBe(false);
+      expect(rightProps().files).toEqual([{ path: A, content: "edited", saved: "a on disk" }]);
+      expect(resumeThread).not.toHaveBeenCalled();
+      expect(disk[A]).toBe("a on disk");
+    });
+
+    it("writes the file on Save, then goes on", async () => {
+      await open({ [A]: "đã sửa" });
+      leave();
+      await settle();
+      await answer("Save");
+      expect(disk[A]).toBe("đã sửa");
+      expect(left()).toBe(true);
+    });
+
+    it("goes on without writing on Don't save", async () => {
+      await open({ [A]: "edited" });
+      leave();
+      await settle();
+      await answer("Don't save");
+      expect(calls("fs/writeFile")).toEqual([]);
+      expect(left()).toBe(true);
+    });
+
+    it("stays when the file cannot be written, and says why", async () => {
+      routes["fs/writeFile"] = () => Promise.reject(new Error("disk full"));
+      await open({ [A]: "edited" });
+      leave();
+      await settle();
+      await answer("Save");
+      expect(left()).toBe(false);
+      expect(rightProps().files[0].content).toBe("edited");
+      expect(footer()).toBe("could not save a.ts: disk full");
+    });
+
+    it("asks again before it overwrites what somebody else wrote meanwhile", async () => {
+      await open({ [A]: "edited" });
+      disk[A] = "written by an agent";
+      leave();
+      await settle();
+      await answer("Save");
+      expect(title()).toBe("a.ts changed on disk");
+      await answer("Cancel");
+      expect(left()).toBe(false);
+      expect(disk[A]).toBe("written by an agent");
+      expect(rightProps().files[0].content).toBe("edited");
+    });
+
+    it("asks nothing when there is nothing to lose", async () => {
+      await open({}, A);
+      leave();
+      await settle();
+      expect(dialog()).toBeNull();
+      expect(left()).toBe(true);
+    });
+  });
+
+  it("names all the files with edits, and saves them all", async () => {
+    await open({ [A]: "a2", [B]: "b2" }, "/work/app/a.ts");
+    WAYS[0][1].leave();
+    await settle();
+    expect(title()).toBe("Save 2 files?");
+    expect(dialog()!.textContent).toContain("a.ts, ghi chú.md have edits that are not saved.");
+    await answer("Save all");
+    expect(disk).toEqual({ [A]: "a2", [B]: "b2" });
+    expect(chatProps().cwd).toBe("/work/site");
+  });
+
+  it("keeps what is left to save when one of several cannot be written", async () => {
+    routes["fs/writeFile"] = ({ path }) => (path === B ? Promise.reject(new Error("read-only")) : ((disk[String(path)] = "a2"), {}));
+    await open({ [A]: "a2", [B]: "b2" });
+    WAYS[0][1].leave();
+    await settle();
+    await answer("Save all");
+    expect(chatProps().cwd).toBe(CWD);
+    expect(rightProps().files.map((f) => [f.path, f.content === f.saved])).toEqual([[A, true], [B, false]]);
+  });
+
+  it("asks only about the file whose tab is closed", async () => {
+    await open({ [A]: "a2", [B]: "b2" });
+    act(() => rightProps().onClosePane(`file:${B}`));
+    await settle();
+    expect(title()).toBe("Save ghi chú.md?");
+    await answer("Don't save");
+    expect(openPaths()).toEqual([A]);
+    expect(rightProps().files[0].content).toBe("a2");
+  });
+
+  it("are safe where the files stay open: a session of the same folder, a new session, Chat", async () => {
+    await open({ [A]: "edited" });
+    await openSession("Here");
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    await clickTab("Chat");
+    expect(dialog()).toBeNull();
+    expect(rightProps().files[0].content).toBe("edited");
+  });
+
+  it("are told to the window as they come and go, so that it knows when to ask", async () => {
+    const told = () => last(vi.mocked(transport.setUnsaved).mock.calls)?.[0];
+    await open({ [A]: "edited" });
+    expect(told()).toBe(true);
+    edit(A, "a on disk");
+    expect(told()).toBe(false);
+  });
+
+  it("are asked about once when the window is closed again while the question is open", async () => {
+    await open({ [A]: "edited" });
+    act(() => void server.closeWindow());
+    act(() => void server.closeWindow());
+    await settle();
+    await answer("Cancel");
+    expect(dialog()).toBeNull();
+    // And again at the next try.
+    act(() => void server.closeWindow());
+    await settle();
+    expect(title()).toBe("Save a.ts?");
+    await answer("Don't save");
+    expect(transport.closeWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it("hold the page when it is about to be loaded again, and only while there are any", async () => {
+    const stays = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    await open({ [A]: "edited" });
+    expect(stays()).toBe(true);
+    edit(A, "a on disk");
+    expect(stays()).toBe(false);
+  });
+
+  describe("after the server is gone", () => {
+    const reload = vi.fn();
+    let writeText: Mock<(text: string) => Promise<void>>;
+    const restart = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Restart" }));
+      await settle();
+    };
+
+    beforeEach(() => {
+      vi.stubGlobal("location", { ...window.location, reload });
+      writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      Reflect.deleteProperty(navigator, "clipboard");
+    });
+
+    it("are not dropped by Restart without a question, and can be copied first", async () => {
+      await open({ [A]: "đã sửa" });
+      act(() => server.exit());
+      await restart();
+      expect(title()).toBe("Restart with unsaved edits?");
+      expect(reload).not.toHaveBeenCalled();
+      await answer("Copy the text");
+      expect(writeText.mock.calls).toEqual([["đã sửa"]]);
+      // The question stays, and says that it was done.
+      expect(within(dialog()!).getAllByRole("button").map((b) => b.textContent)).toEqual(["Cancel", "Copied", "Restart"]);
+      await answer("Restart");
+      expect(reload).toHaveBeenCalledTimes(1);
+      // The page is let go this time.
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+    });
+
+    it("are copied with their names when there are several", async () => {
+      await open({ [A]: "a2", [B]: "b2" });
+      act(() => server.exit());
+      await restart();
+      await answer("Copy the text");
+      expect(writeText.mock.calls).toEqual([[`===== ${A} =====\na2\n===== ${B} =====\nb2`]]);
+      await answer("Cancel");
+      expect(reload).not.toHaveBeenCalled();
+      expect(bootScreen()).not.toBeNull();
+    });
+
+    it("are not said to be copied when the clipboard refused", async () => {
+      writeText.mockRejectedValue(new Error("denied"));
+      await open({ [A]: "a2" });
+      act(() => server.exit());
+      await restart();
+      await answer("Copy the text");
+      expect(within(dialog()!).queryByRole("button", { name: "Copied" })).toBeNull();
+      await answer("Cancel");
+    });
+
+    it("cannot be saved when the window is closed: the screen says so, and it stays open", async () => {
+      await open({ [A]: "a2" });
+      routes["fs/readFile"] = routes["fs/writeFile"] = () => Promise.reject(new Error("app-server is not running"));
+      act(() => server.exit());
+      act(() => void server.closeWindow());
+      await settle();
+      await answer("Save");
+      expect(transport.closeWindow).not.toHaveBeenCalled();
+      expect(bootScreen()!.querySelector("[role=alert]")!.textContent).toBe("could not save a.ts: app-server is not running");
+    });
+
+    it("are not asked about when there are none", async () => {
+      await open({}, A);
+      act(() => server.exit());
+      await restart();
+      expect(dialog()).toBeNull();
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn() } }));
 
-import { flush, renderHook } from "./dom";
+import { act, flush, renderHook } from "./dom";
 import type { Thread } from "../src/protocol/v2/Thread";
 import type { ThreadItem } from "../src/protocol/v2/ThreadItem";
 import type { Turn } from "../src/protocol/v2/Turn";
@@ -58,7 +58,7 @@ beforeEach(async () => {
   vi.resetModules();
   const { rpc } = await import("../src/lib/rpc");
   const notifications: Record<string, (params: unknown, method: string) => void> = {};
-  const serverRequests: Record<string, (params: unknown, id: number | string) => unknown> = {};
+  const serverRequests: Record<string, (params: unknown, id: number | string, method: string) => unknown> = {};
   vi.mocked(rpc.onNotification).mockImplementation((method, cb) => {
     notifications[method] = cb;
     return () => true;
@@ -74,7 +74,7 @@ beforeEach(async () => {
     return typeof reply === "function" ? reply(params) : reply;
   });
   emit = (method, params) => notifications[method](params, method);
-  ask = async (method, params, id) => serverRequests[method](params, id);
+  ask = async (method, params, id) => (serverRequests[method] ?? serverRequests["*"])(params, id, method);
   store = await import("../src/lib/store");
   store.wireStore();
 });
@@ -93,11 +93,21 @@ describe("wireStore", () => {
     expect(before).toBeGreaterThan(0);
   });
 
-  it("handles both kinds of approval request", async () => {
+  it("handles every request the protocol has, and has a handler for one it does not", async () => {
     const { rpc } = await import("../src/lib/rpc");
+    // The type of the store's own table names a method the protocol gained since.
     expect(vi.mocked(rpc.onServerRequest).mock.calls.map(([m]) => m).sort()).toEqual([
+      "*",
+      "account/chatgptAuthTokens/refresh",
+      "applyPatchApproval",
+      "attestation/generate",
+      "execCommandApproval",
       "item/commandExecution/requestApproval",
       "item/fileChange/requestApproval",
+      "item/permissions/requestApproval",
+      "item/tool/call",
+      "item/tool/requestUserInput",
+      "mcpServer/elicitation/request",
     ]);
   });
 });
@@ -192,6 +202,21 @@ describe("turns", () => {
     vi.setSystemTime(new Date("2026-12-19T03:00:09Z"));
     emit("turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "completed", durationMs: 8200, error: null } });
     expect(read(() => store.useThread("t1"))).toMatchObject({ state: "idle", lastTurnMs: 8200, turnStartedAt: null });
+  });
+
+  it("say when a thread has its first item, once, and not again for the ones after it", () => {
+    let renders = 0;
+    const h = renderHook(() => {
+      renders++;
+      return store.useHasItems("t1");
+    });
+    expect([h.result.current, read(() => store.useHasItems(null))]).toEqual([false, false]);
+    act(() => emit("item/started", { threadId: "other", item: command("c0", "ls") }));
+    expect([h.result.current, renders]).toEqual([false, 1]);
+    act(() => emit("item/started", { threadId: "t1", item: command("c1", "ls") }));
+    act(() => emit("item/started", { threadId: "t1", item: command("c2", "pwd") }));
+    expect([h.result.current, renders]).toEqual([true, 2]);
+    h.unmount();
   });
 
   it("leave nothing in progress: a command the turn was stopped on is over, with the status the server last gave", () => {
@@ -597,6 +622,190 @@ describe("approvals", () => {
     read(() => store.useApprovals("main"))[0].resolve("decline");
     await expect(first).resolves.toEqual({ decision: "decline" });
     expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["2"]);
+  });
+});
+
+/** The app's own lines in a thread's transcript. */
+const noticesIn = (threadId: string) =>
+  read(() => store.useItems(threadId)).flatMap(({ item }) => (item.type === "notice" ? [item.text] : []));
+const notices = () => read(() => store.useNotices()).map((n) => n.text);
+
+describe("the other questions of the server", () => {
+  const FORM = { mode: "form", message: "Which project?", requestedSchema: { type: "object", properties: { key: { type: "string" } } }, _meta: null };
+  const elicit = (over: Record<string, unknown> = {}) => ({ threadId: "main", turnId: "turn-1", serverName: "jira", ...FORM, ...over });
+
+  beforeEach(() => {
+    emit("thread/started", { thread: thread("main") });
+  });
+
+  it.each([
+    ["mcpServer/elicitation/request", elicit(), "elicitation"],
+    ["item/tool/requestUserInput", { threadId: "main", turnId: "turn-1", itemId: "i1", questions: [] }, "input"],
+    ["item/permissions/requestApproval", { threadId: "main", turnId: "turn-1", itemId: "i1", permissions: {} }, "permissions"],
+  ])("wait for the user like an approval: %s", async (method, params, kind) => {
+    const answer = ask(method, params, 5);
+    const [approval] = read(() => store.useApprovals("main"));
+    expect(approval).toMatchObject({ key: "5", kind, threadId: "main", params });
+    // The answer goes out whole, not wrapped as a decision.
+    approval.resolve({ answers: { q: { answers: ["yes"] } } });
+    await expect(answer).resolves.toEqual({ answers: { q: { answers: ["yes"] } } });
+    expect(read(() => store.useApprovals("main"))).toEqual([]);
+  });
+
+  it("leave when the server takes them back, and when their turn is over", () => {
+    void ask("mcpServer/elicitation/request", elicit(), 1);
+    void ask("item/tool/requestUserInput", { threadId: "main", turnId: "turn-1", itemId: "i1", questions: [] }, 2);
+    void ask("item/permissions/requestApproval", { threadId: "main", turnId: "turn-2", itemId: "i1", permissions: {} }, 3);
+    emit("serverRequest/resolved", { threadId: "main", requestId: 1 });
+    expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["2", "3"]);
+    emit("turn/completed", { threadId: "main", turn: { id: "turn-1", status: "interrupted", error: null, durationMs: null } });
+    expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["3"]);
+  });
+
+  it("are put to the user when an MCP tool asks to run, whatever its form looks like", () => {
+    const meta = { codex_approval_kind: "mcp_tool_call", persist: ["session", "always"] };
+    void ask("mcpServer/elicitation/request", elicit({ _meta: meta, requestedSchema: { type: "object", properties: {} } }), 1);
+    expect(read(() => store.useApprovals("main"))).toHaveLength(1);
+  });
+
+  it("are declined, with the reason in the transcript, when a form has a field the app cannot draw", async () => {
+    const requestedSchema = { type: "object", properties: { labels: { type: "array", items: { type: "string", enum: ["a", "b"] } } } };
+    await expect(ask("mcpServer/elicitation/request", elicit({ requestedSchema }), 1)).resolves.toEqual({ action: "decline", content: null, _meta: null });
+    expect(read(() => store.useApprovals("main"))).toEqual([]);
+    expect(noticesIn("main")).toEqual(['The MCP server jira asked a question that was declined, because the field "labels" takes a list: Which project?']);
+  });
+
+  it("are declined when they are of a kind newer than the app", async () => {
+    await expect(ask("mcpServer/elicitation/request", elicit({ mode: "hologram" }), 1)).resolves.toMatchObject({ action: "decline" });
+    expect(noticesIn("main")[0]).toContain('questions of the kind "hologram"');
+  });
+});
+
+describe("requests the app refuses", () => {
+  beforeEach(() => {
+    emit("thread/started", { thread: thread("main") });
+  });
+
+  it("tells the agent that a tool of another program was not run, and the user too", async () => {
+    const params = { threadId: "main", turnId: "turn-1", callId: "c1", namespace: "ide", tool: "open_tab", arguments: {} };
+    const text = "The tool ide.open_tab was not run: it belongs to another program, and this app has no tools of its own.";
+    await expect(ask("item/tool/call", params, 1)).resolves.toEqual({ contentItems: [{ type: "inputText", text }], success: false });
+    expect(noticesIn("main")).toEqual([text]);
+  });
+
+  it.each([
+    ["account/chatgptAuthTokens/refresh", {}, "Sign in again with `hcodex login`"],
+    ["attestation/generate", {}, "proof of the device"],
+  ])("answers %s with an error that every session shows", async (method, params, words) => {
+    await expect(ask(method, params, 1)).rejects.toThrow(words);
+    expect(notices()).toEqual([expect.stringContaining(words)]);
+  });
+
+  it.each([
+    ["applyPatchApproval", "A file change was refused"],
+    ["execCommandApproval", "A command was refused"],
+  ])("answers %s of the old protocol with an error, in the transcript of its thread", async (method, words) => {
+    await expect(ask(method, { conversationId: "main", callId: "c1" }, 1)).rejects.toThrow(words);
+    expect(noticesIn("main")).toEqual([expect.stringContaining(words)]);
+    expect(notices()).toEqual([]);
+  });
+
+  it("refuses a request newer than the app by its name, in the thread it came from when it names one", async () => {
+    await expect(ask("item/hologram/request", { threadId: "main" }, 1)).rejects.toThrow("(item/hologram/request)");
+    await expect(ask("server/hologram", null, 2)).rejects.toThrow("(server/hologram)");
+    expect(noticesIn("main")).toEqual([expect.stringContaining("(item/hologram/request)")]);
+    expect(notices()).toEqual([expect.stringContaining("(server/hologram)")]);
+  });
+});
+
+describe("errors and warnings of the server", () => {
+  const failing = (over: Record<string, unknown> = {}) => ({
+    threadId: "t1",
+    turnId: "turn-1",
+    willRetry: true,
+    error: { message: "Reconnecting... 2/5", additionalDetails: "stream disconnected: hết giờ", codexErrorInfo: null },
+    ...over,
+  });
+  const retry = () => read(() => store.useRetry("t1"));
+
+  beforeEach(() => {
+    emit("thread/started", { thread: thread("t1") });
+    emit("turn/started", { threadId: "t1", turn: { id: "turn-1" } });
+  });
+
+  it("keep why a request is tried again, with the provider's own words, and only for that thread", () => {
+    emit("error", failing());
+    expect(retry()).toBe("Reconnecting... 2/5\nstream disconnected: hết giờ");
+    expect(read(() => store.useRetry("other"))).toBe("");
+    expect(read(() => store.useRetry(null))).toBe("");
+    // The turn has not failed.
+    expect(read(() => store.useError("t1"))).toBe("");
+    expect(read(() => store.useThread("t1"))?.state).toBe("running");
+  });
+
+  it.each([
+    ["an item starts", "item/started", { threadId: "t1", turnId: "turn-1", item: message("m1", "") }],
+    ["an item completes", "item/completed", { threadId: "t1", turnId: "turn-1", item: message("m1", "ok") }],
+    ["the answer goes on", "item/agentMessage/delta", { threadId: "t1", turnId: "turn-1", itemId: "m1", delta: "o" }],
+    ["the next turn starts", "turn/started", { threadId: "t1", turn: { id: "turn-2" } }],
+    ["the turn is over", "turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "completed", error: null, durationMs: 1 } }],
+  ])("forget it as soon as %s", (_, method, params) => {
+    emit("error", failing());
+    emit(method, params);
+    expect(retry()).toBe("");
+  });
+
+  it("show an error that is not tried again as the turn's own, in place of the retry", () => {
+    emit("error", failing());
+    emit("error", failing({ willRetry: false, error: { message: "401: sai khoá", additionalDetails: null, codexErrorInfo: null } }));
+    expect(retry()).toBe("");
+    expect(read(() => store.useError("t1"))).toBe("401: sai khoá");
+  });
+
+  it("keep the provider's details of a turn that failed, once", () => {
+    const failed = (error: Record<string, unknown>) =>
+      emit("turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "failed", durationMs: 1, error } });
+    failed({ message: "stream failed", additionalDetails: "HTTP 503: đang bảo trì" });
+    expect(read(() => store.useError("t1"))).toBe("stream failed\nHTTP 503: đang bảo trì");
+    failed({ message: "stream failed (HTTP 503)", additionalDetails: "HTTP 503" });
+    expect(read(() => store.useError("t1"))).toBe("stream failed (HTTP 503)");
+  });
+
+  it.each(["warning", "guardianWarning"])("put a %s of a thread where its transcript has got to", (method) => {
+    emit("item/completed", { threadId: "t1", turnId: "turn-1", item: message("m1", "ok") });
+    emit(method, { threadId: "t1", message: "Sắp hết hạn mức." });
+    emit("item/completed", { threadId: "t1", turnId: "turn-1", item: message("m2", "ok") });
+    expect(read(() => store.useItems("t1")).map((x) => x.item.type)).toEqual(["agentMessage", "notice", "agentMessage"]);
+    expect(noticesIn("t1")).toEqual(["Sắp hết hạn mức."]);
+    expect(read(() => store.useItems("t1"))[1]).toMatchObject({ turnId: "turn-1", done: true });
+  });
+
+  it("say the same thing twice in a row once, and again after something else", () => {
+    for (const text of ["a", "a", "b", "a"]) emit("warning", { threadId: "t1", message: text });
+    expect(noticesIn("t1")).toEqual(["a", "b", "a"]);
+  });
+
+  it("keep a warning without a thread for every session, until the user has read it", () => {
+    emit("warning", { threadId: null, message: "one" });
+    emit("warning", { threadId: null, message: "one" });
+    emit("configWarning", {
+      summary: "Unknown key",
+      details: "`modle` is not a key",
+      path: "C:\\work\\config.toml",
+      range: { start: { line: 3, column: 1 }, end: { line: 3, column: 6 } },
+    });
+    emit("configWarning", { summary: "Plain", details: null });
+    expect(notices()).toEqual(["one", "Unknown key\n`modle` is not a key\nC:\\work\\config.toml:3", "Plain"]);
+
+    store.dismissNotice(read(() => store.useNotices())[0].id);
+    expect(notices()).toEqual(["Unknown key\n`modle` is not a key\nC:\\work\\config.toml:3", "Plain"]);
+  });
+
+  it("survive a read of the thread's history", async () => {
+    emit("warning", { threadId: "t1", message: "still here" });
+    replies["thread/read"] = { thread: thread("t1", { turns: [turn("turn-0", [message("m0", "earlier")])] }) };
+    await store.loadHistory("t1");
+    expect(noticesIn("t1")).toEqual(["still here"]);
   });
 });
 

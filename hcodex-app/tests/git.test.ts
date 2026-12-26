@@ -122,6 +122,17 @@ describe("workspaceDiff", () => {
     expect(await workspaceDiff("/work/app")).toEqual({ kind: "failed", reason: "program not found" });
   });
 
+  // The server stops the command at its limit and answers with this code and no other word.
+  it("is a failure that names the time limit when git was stopped at it, not an empty reason", async () => {
+    request.mockResolvedValue(exec("", 124));
+    expect(await workspaceDiff("/work/app")).toEqual({ kind: "failed", reason: expect.stringContaining("stopped after 15 seconds") });
+  });
+
+  it("does not take what a stopped git had written for the whole diff", async () => {
+    request.mockResolvedValue(exec(TWO_FILES, 124));
+    expect((await workspaceDiff("/work/app")).kind).toBe("failed");
+  });
+
   it("is a failure, with the shell's own words, where git is not installed", async () => {
     request.mockResolvedValue(exec("", 3, "bash: line 1: git: command not found\n"));
     expect(await workspaceDiff("/work/app")).toEqual({ kind: "failed", reason: "bash: line 1: git: command not found" });
@@ -165,6 +176,13 @@ describe("listFiles", () => {
 
   it("is an empty list for an empty folder", async () => {
     expect(await listFiles("/work/empty")).toEqual([]);
+  });
+
+  it("fails when nothing was listed by the time limit, and gives what there is otherwise", async () => {
+    request.mockResolvedValue(exec("", 124));
+    await expect(listFiles("/work/app")).rejects.toThrow("not ready after 15 seconds");
+    request.mockResolvedValue(exec("src/a.ts\n", 124));
+    expect(await listFiles("/work/app")).toEqual(["src/a.ts"]);
   });
 
   it("lets a failed request reach the caller", async () => {

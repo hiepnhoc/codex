@@ -27,6 +27,12 @@ export interface Transport {
   /** The folder the app was started in, when that names a project; `""` when it does not. */
   defaultCwd(): Promise<string>;
   log(level: string, message: string): void;
+  /** Tells the window whether closing it would lose something, so that it asks first. */
+  setUnsaved(unsaved: boolean): void;
+  /** `cb` runs when the user closed the window and it stayed open for the page to ask. */
+  onCloseRequest(cb: () => void): () => void;
+  /** Closes the window, whatever is unsaved. */
+  closeWindow(): void;
 }
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -59,6 +65,24 @@ class TauriTransport implements Transport {
 
   log(level: string, message: string) {
     invoke("frontend_log", { level, message }).catch(() => {});
+  }
+
+  setUnsaved(unsaved: boolean) {
+    invoke("set_unsaved", { unsaved }).catch(() => {});
+  }
+
+  onCloseRequest(cb: () => void) {
+    const stop = listen("close-requested", () => {
+      // The window closes at the second try when nobody answers the first: this page is alive,
+      // and will ask.
+      invoke("close_heard").catch(() => {});
+      cb();
+    });
+    return () => void stop.then((off) => off());
+  }
+
+  closeWindow() {
+    invoke("close_window").catch(() => {});
   }
 }
 
@@ -97,6 +121,13 @@ class WebSocketTransport implements Transport {
   }
 
   log() {}
+
+  // A browser asks by itself, when the page says that something would be lost (`beforeunload`).
+  setUnsaved() {}
+  onCloseRequest() {
+    return () => {};
+  }
+  closeWindow() {}
 }
 
 export const transport: Transport = inTauri ? new TauriTransport() : new WebSocketTransport();

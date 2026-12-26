@@ -219,6 +219,19 @@ describe("useStoredWidth", () => {
     expect(write).toHaveBeenCalledWith(KEY, "260");
   });
 
+  // It is read while the app starts: an error there would leave an empty window.
+  it("starts from the given width, and still resizes, where there is no storage", () => {
+    const refuse = () => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuse);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuse);
+    const { result } = renderHook(() => useStoredWidth(KEY, 252));
+    expect(result.current[0]).toBe(252);
+    act(() => result.current[1](300));
+    expect(result.current[0]).toBe(300);
+  });
+
   it("goes back to an earlier width", () => {
     const { result } = renderHook(() => useStoredWidth(KEY, 252));
     act(() => result.current[1](300));

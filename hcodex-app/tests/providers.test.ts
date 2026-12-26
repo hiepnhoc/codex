@@ -304,6 +304,11 @@ describe("storeKey", () => {
     expect(writes()[1]).toEqual([FILE, KEY]);
   });
 
+  it("does not put a blank in the place of a stored key", async () => {
+    await expect(storeKey(HOME, "hibox", " \r\n")).rejects.toThrow("The key is empty.");
+    expect(log).toEqual([]);
+  });
+
   it("sends nothing for an id that could leave the credentials folder", async () => {
     for (const id of ["../config", "a/b", "a\\b", "", "my.gw"]) {
       await expect(storeKey(HOME, id, KEY)).rejects.toThrow();
@@ -420,6 +425,19 @@ describe("editProvider", () => {
     const saved = await editProvider(env, { provider: hibox, source: reads("HIBOX_API_KEY") }, { ...same, key: { kind: "env", name: "HIBOX_API_KEY" } });
     expect(log).toEqual([]);
     expect(saved).toEqual({ provider: hibox, keyError: null });
+  });
+
+  it("leaves a provider on its variable when no program is known that could read a pasted key back", async () => {
+    const saved = await editProvider({ home: HOME, reader: null }, { provider: hibox, source: reads("HIBOX_API_KEY") }, { ...same, key: { kind: "paste", key: KEY } });
+    expect(saved.keyError).toMatch(/hcodex/);
+    expect(log).toEqual([]);
+  });
+
+  it("deletes no file for a provider whose id cannot name one", async () => {
+    const odd = gateway("../config", { mode: "externallyConfigured", envKey: null }, { name: "Hibox" });
+    const saved = await editProvider(env, { provider: odd, source: { kind: "stored" } as never }, { name: "Hibox", baseUrl: odd.baseUrl!, key: { kind: "none" } });
+    expect(saved).toMatchObject({ keyError: null, keyLeft: null });
+    expect(methods()).toEqual(["config/batchWrite"]);
   });
 
   it("sends only the name when only the name was changed", async () => {

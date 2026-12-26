@@ -1,23 +1,17 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { forwardLogs } from "./lib/log";
 import { transport } from "./lib/transport";
 
-// Forward errors + console.error/warn to the Rust side (visible in `pnpm tauri dev` output).
-const fwd = (level: string, ...args: unknown[]) =>
-  transport.log(level, args.map((a) => (a instanceof Error ? a.stack ?? a.message : typeof a === "string" ? a : JSON.stringify(a))).join(" "));
-window.addEventListener("error", (e) => fwd("error", e.message, e.error));
-window.addEventListener("unhandledrejection", (e) => fwd("unhandledrejection", e.reason));
-for (const level of ["error", "warn"] as const) {
-  const orig = console[level].bind(console);
-  console[level] = (...args: unknown[]) => {
-    orig(...args);
-    fwd(level, ...args);
-  };
-}
+// Visible in `pnpm tauri dev` output.
+forwardLogs(window, console, (level, message) => transport.log(level, message));
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

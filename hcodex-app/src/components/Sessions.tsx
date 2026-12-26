@@ -34,6 +34,9 @@ function title(t: Thread): string {
   return (t.name ?? t.preview ?? "").trim().split("\n")[0].trimEnd();
 }
 
+/** When a session was last worked in. The server leaves `updatedAt` at its start through every later turn. */
+const lastUsed = (t: Thread) => t.recencyAt ?? t.updatedAt;
+
 /** Chat history buckets, newest first. */
 export function dayBucket(seconds: number): string {
   const start = new Date();
@@ -69,7 +72,7 @@ export function Sessions({ kind, cwd, chatDir, activeRootId, refreshKey, onOpen,
       try {
         const r = await rpc.request<ThreadListResponse>("thread/list", {
           limit: PAGE,
-          sortKey: "updated_at",
+          sortKey: "recency_at",
           cursor: after,
           searchTerm: search.trim() || null,
           // Omitted, this filter defaults to the default provider and hides every other session.
@@ -101,7 +104,7 @@ export function Sessions({ kind, cwd, chatDir, activeRootId, refreshKey, onOpen,
     if (kind === "code" && cwd) by.set(pathKey(cwd), [cwd, []]);
     for (const t of threads) {
       if (kind === "code" && samePath(t.cwd, chatDir)) continue;
-      const shown = kind === "chat" ? dayBucket(t.updatedAt) : t.cwd;
+      const shown = kind === "chat" ? dayBucket(lastUsed(t)) : t.cwd;
       const key = kind === "chat" ? shown : pathKey(shown);
       const group = by.get(key) ?? [shown, []];
       group[1].push(t);
@@ -124,16 +127,16 @@ export function Sessions({ kind, cwd, chatDir, activeRootId, refreshKey, onOpen,
 
   const row = (t: Thread) => {
     const state = live[t.id]?.state;
-    const running = state === "running" || state === "waiting";
+    const waiting = state === "waiting";
     return (
       <div
         key={t.id}
         className={`session-row ${t.id === activeRootId ? "selected" : ""}`}
-        title={`${title(t) || "Untitled"}\n${t.modelProvider} · ${t.model ?? "?"}\n${t.cwd}`}
+        title={`${title(t) || "Untitled"}${waiting ? "\nWaiting for your answer" : ""}\n${t.modelProvider} · ${t.model ?? "?"}\n${t.cwd}`}
         onClick={() => onOpen(t)}
       >
         <span className={`session-title ${title(t) ? "" : "blank"}`}>{title(t) || "Untitled"}</span>
-        {running ? <span className="dot status-running" /> : <span className="session-age">{ago(t.updatedAt)}</span>}
+        {waiting ? <span className="dot status-waiting" /> : state === "running" ? <span className="dot status-running" /> : <span className="session-age">{ago(lastUsed(t))}</span>}
       </div>
     );
   };

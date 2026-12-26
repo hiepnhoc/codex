@@ -27,7 +27,7 @@ vi.mock("../src/lib/rpc", () => ({
 }));
 vi.mock("../src/lib/transport", () => ({
   inTauri: false,
-  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn() },
+  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn(), setUnsaved: vi.fn(), onCloseRequest: vi.fn(), closeWindow: vi.fn() },
 }));
 vi.mock("../src/lib/store", async (original) => ({
   ...(await original<typeof import("../src/lib/store")>()),
@@ -48,8 +48,10 @@ vi.mock("../src/components/ChatPane", () => ({
 }));
 vi.mock("../src/components/RightPane", () => ({ RightPane: () => null }));
 vi.mock("../src/components/Sidebar", () => ({
-  Sidebar: ({ onPage, onNew }: SidebarProps) => (
+  Sidebar: ({ onPage, onNew, onKind }: SidebarProps) => (
     <>
+      <button onClick={() => onKind("chat")}>Chat</button>
+      <button onClick={() => onKind("code")}>Code</button>
       <button onClick={() => onPage("providers")}>Open providers</button>
       <button onClick={onNew}>New session</button>
     </>
@@ -213,6 +215,23 @@ describe("App: the model picker after a provider changed", () => {
     removeOllama();
     await settle();
     expect(picker()).toEqual(["hibox"]);
+    expect(chat.props!.choice).toEqual({ provider: "hibox", model: "gpt-5" });
+  });
+
+  it("forgets a removed provider for the session left open in the other mode too", async () => {
+    await openProviders();
+    act(() => chat.props!.onRootChange("thr-1"));
+    act(() => chat.props!.onChoice({ provider: "ollama", model: "qwen3" }));
+    fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+    act(() => chat.props!.onChoice({ provider: "hibox", model: "gpt-5" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open providers" }));
+    await settle();
+    const removeOllama = () => fireEvent.click(screen.getAllByRole("button", { name: /^(Remove|Click again to remove)$/ })[1]);
+    removeOllama();
+    removeOllama();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Code" }));
+    expect(chat.props!.rootId).toBe("thr-1");
     expect(chat.props!.choice).toEqual({ provider: "hibox", model: "gpt-5" });
   });
 

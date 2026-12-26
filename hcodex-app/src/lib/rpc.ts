@@ -4,7 +4,8 @@
  * - request(method, params)  -> Promise<result>
  * - onNotification(method, cb)
  * - onServerRequest(method, handler) : handler must return the response payload
- *   (used for approvals / requestUserInput / tool calls).
+ *   (used for approvals / requestUserInput / tool calls). The method "*" stands for every one
+ *   without a handler of its own.
  */
 import { transport, type ServerInfo } from "./transport";
 import type { InitializeParams } from "../protocol/InitializeParams";
@@ -13,7 +14,8 @@ import type { InitializeResponse } from "../protocol/InitializeResponse";
 type Json = unknown;
 type Pending = { resolve: (v: Json) => void; reject: (e: Error) => void; method: string };
 type NotificationHandler = (params: Json, method: string) => void;
-type ServerRequestHandler = (params: Json, id: number | string) => Promise<Json> | Json;
+/** `method` is given to the handler of "*" only, which is asked about many. */
+type ServerRequestHandler = (params: Json, id: number | string, method: string) => Promise<Json> | Json;
 
 export class RpcError extends Error {
   constructor(public code: number, message: string, public data?: Json) {
@@ -122,13 +124,14 @@ export class CodexRpc {
     if (hasId && method) {
       // server -> client request
       const id = msg.id as number | string;
-      const handler = this.serverReqHandlers.get(method);
-      if (!handler) {
+      const own = this.serverReqHandlers.get(method) as ((params: Json, id: number | string) => Promise<Json> | Json) | undefined;
+      const any = this.serverReqHandlers.get("*");
+      if (!own && !any) {
         await transport.send(JSON.stringify({ id, error: { code: -32601, message: `unhandled server request ${method}` } }));
         return;
       }
       try {
-        const result = await handler(msg.params, id);
+        const result = await (own ? own(msg.params, id) : any!(msg.params, id, method));
         await transport.send(JSON.stringify({ id, result }));
       } catch (e) {
         await transport.send(JSON.stringify({ id, error: { code: -32000, message: String(e) } }));

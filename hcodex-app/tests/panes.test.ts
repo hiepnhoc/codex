@@ -83,6 +83,17 @@ describe("openFilePane", () => {
     expect(next.tabs).toBe(before.tabs);
   });
 
+  it("brings the tab forward however the path is spelled this time", () => {
+    const before = panes("files", files, file("C:\\work/src/a.ts"));
+    for (const path of ["C:\\work\\src\\a.ts", "c:/Work/src/A.ts"]) {
+      const next = openFilePane(before, path);
+      expect(next.active).toBe("file:C:\\work/src/a.ts");
+      expect(next.tabs).toBe(before.tabs);
+    }
+    // Where the disk tells the two apart, so does the app.
+    expect(openFilePane(panes(null, file("/work/a.ts")), "/work/A.ts").tabs).toHaveLength(2);
+  });
+
   it("keeps two files with the same name in different folders apart", () => {
     const next = openFilePane(openFilePane(panes(null), "C:\\work\\a\\index.ts"), "C:\\work\\b\\index.ts");
     expect(ids(next)).toEqual(["file:C:\\work\\a\\index.ts", "file:C:\\work\\b\\index.ts"]);

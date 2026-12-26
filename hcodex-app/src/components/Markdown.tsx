@@ -1,4 +1,5 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, useState, type ReactNode } from "react";
+import { fileLink } from "../lib/links";
 import { openExternal } from "../lib/open";
 import { Icon } from "./Icon";
 
@@ -112,13 +113,32 @@ export function parse(source: string): Block[] {
   return blocks;
 }
 
-// code span | [text](url) | **bold** | __bold__ | ~~strike~~ | *italic* | _italic_ | bare URL
+// code span | [text](url) or [text](<url with spaces>) | **bold** | __bold__ | ~~strike~~ | *italic* | _italic_ | bare URL
 // An underscore inside a word is part of the word. "Word" means any letter or digit, not only
 // ASCII ones: `số_một_hai` is one name, as `snake_case_name` is.
+// An address may hold a pair of brackets of its own: `app/(auth)/page.tsx`.
 const INLINE =
-  /(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\s](?:[^*]*?[^*\s])?)\*|(?<![\p{L}\p{N}\p{M}_])_([^_\s](?:[^_]*?[^_\s])?)_(?![\p{L}\p{N}\p{M}_])|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/gu;
+  /(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\[([^\]\n]+)\]\((<[^<>\n]+>|(?:[^()\s]|\([^()\s]*\))+)\)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^*\s](?:[^*]*?[^*\s])?)\*|(?<![\p{L}\p{N}\p{M}_])_([^_\s](?:[^_]*?[^_\s])?)_(?![\p{L}\p{N}\p{M}_])|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/gu;
 
+type OpenFile = (path: string, line?: number) => void;
+
+/** Opens a file of the workspace in the app; null where an answer is shown without one. */
+const OpenFileContext = createContext<OpenFile | null>(null);
+
+/** A web address opens in the browser, a file in the app; any other link is only its text. */
 function Link({ url, children }: { url: string; children: ReactNode }) {
+  const openFile = useContext(OpenFileContext);
+  if (!/^https?:\/\//i.test(url)) {
+    const file = openFile && fileLink(url);
+    if (!openFile || !file) return <>{children}</>;
+    const open = () => openFile(file.path, file.line ?? undefined);
+    // Without an `href`: a middle click would load the path as a page of the app.
+    return (
+      <a role="link" tabIndex={0} title={file.line == null ? file.path : `${file.path}:${file.line}`} onClick={open} onKeyDown={(e) => e.key === "Enter" && open()}>
+        {children}
+      </a>
+    );
+  }
   return (
     <a
       href={url}
@@ -149,7 +169,7 @@ function inline(text: string, keyPrefix = "i"): ReactNode[] {
     if (at > last) plain(text.slice(last, at));
     const key = `${keyPrefix}-${n++}`;
     if (m[2] !== undefined) out.push(<code key={key}>{m[2].trim() || m[2]}</code>);
-    else if (m[3] !== undefined) out.push(<Link key={key} url={m[4]}>{inline(m[3], key)}</Link>);
+    else if (m[3] !== undefined) out.push(<Link key={key} url={m[4].replace(/^<|>$/g, "")}>{inline(m[3], key)}</Link>);
     else if (m[5] !== undefined || m[6] !== undefined) out.push(<strong key={key}>{inline(m[5] ?? m[6], key)}</strong>);
     else if (m[7] !== undefined) out.push(<del key={key}>{inline(m[7], key)}</del>);
     else if (m[8] !== undefined || m[9] !== undefined) out.push(<em key={key}>{inline(m[8] ?? m[9], key)}</em>);
@@ -250,7 +270,11 @@ function renderBlock(block: Block, key: string): ReactNode {
   }
 }
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text, onOpenFile }: { text: string; onOpenFile?: OpenFile }) {
   const blocks = useMemo(() => parse(text), [text]);
-  return <div className="md">{blocks.map((b, i) => renderBlock(b, `b${i}`))}</div>;
+  return (
+    <OpenFileContext.Provider value={onOpenFile ?? null}>
+      <div className="md">{blocks.map((b, i) => renderBlock(b, `b${i}`))}</div>
+    </OpenFileContext.Provider>
+  );
 });

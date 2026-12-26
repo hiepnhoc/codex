@@ -354,6 +354,76 @@ describe("Providers page: adding a provider", () => {
     expect(button("Add").disabled).toBe(false);
   });
 
+  it("marks the field that is wrong, says what is wrong with it, and stops once it is right", async () => {
+    await setup();
+    const problem = () => form()!.querySelector(".settings-foot .minus")?.textContent ?? null;
+    const marked = () => Array.from(form()!.querySelectorAll("input")).filter((i) => i.classList.contains("invalid") || i.getAttribute("aria-invalid") === "true").length;
+    fireEvent.click(button("Add provider"));
+    // An empty form is not wrong yet.
+    expect([problem(), marked()]).toEqual([null, 0]);
+    type("Name", "G");
+    type("Name", " ");
+    expect([problem(), marked()]).toEqual(["A provider needs a name.", 1]);
+    expect(field("Name").className).toBe("invalid");
+    type("Name", "Gateway");
+    expect([problem(), marked()]).toEqual([null, 0]);
+    type("Base URL", "gw.example.dev");
+    expect([problem(), marked()]).toEqual(["An http(s) address, with no key, query or fragment in it.", 1]);
+    type("Base URL", " https://gw.example.dev/v1 ");
+    expect([problem(), marked()]).toEqual([null, 0]);
+    chooseKey("env");
+    expect([problem(), marked()]).toEqual([null, 0]);
+    expect(button("Add").disabled).toBe(true);
+    type("Variable name", "sk-live-123");
+    expect([problem(), marked()]).toEqual(["A variable's name: letters, digits and _, not starting with a digit.", 1]);
+    expect(field("Variable name").classList.contains("invalid")).toBe(true);
+    type("Variable name", " GATEWAY_KEY ");
+    expect([problem(), marked()]).toEqual([null, 0]);
+    expect(button("Add").disabled).toBe(false);
+    // The name of a variable the form no longer uses is not held against it.
+    type("Variable name", "sk-live-123");
+    chooseKey("none");
+    expect([problem(), marked()]).toEqual([null, 0]);
+    expect(button("Add").disabled).toBe(false);
+  });
+
+  it("sends nothing when Enter is pressed in a form that is not finished", async () => {
+    await setup();
+    startAdding("Gateway", "");
+    const mark = log.length;
+    fireEvent.submit(form()!);
+    await settle();
+    expect(log.length).toBe(mark);
+    expect(form()).not.toBeNull();
+  });
+
+  it("forgets a pasted key when the key is to come from somewhere else after all", async () => {
+    await setup();
+    startAdding();
+    chooseKey("paste");
+    type("Key", KEY);
+    expect(button("Add").disabled).toBe(false);
+    chooseKey("env");
+    chooseKey("paste");
+    expect(field("Key").value).toBe("");
+    expect(button("Add").disabled).toBe(true);
+  });
+
+  it("takes the reason of a refused save away while the next one is under way", async () => {
+    await setup();
+    override["modelProvider/config/write"] = () => {
+      throw new Error("modelProvider/config/write: The user configuration is not writable.");
+    };
+    startAdding();
+    fireEvent.click(button("Add"));
+    await settle();
+    expect(form()!.querySelector(".error")).not.toBeNull();
+    override["modelProvider/config/write"] = () => new Promise(() => {});
+    fireEvent.click(button("Add"));
+    await settle();
+    expect(form()!.querySelector(".error")).toBeNull();
+  });
+
   it("creates a provider without a key, then checks that it lists its models", async () => {
     const { props } = await setup();
     const mark = log.length;
@@ -719,6 +789,21 @@ describe("Providers page: editing a provider", () => {
     expect(note("ollama")?.className).toBe("provider-note bad");
   });
 
+  it("keeps one form open at a time, and closes it on a second Edit", async () => {
+    await setup();
+    const legend = () => Array.from(document.querySelectorAll("form.provider-editor legend")).map((l) => l.textContent);
+    press("hibox", "Edit");
+    expect(legend()).toEqual(["Edit hibox"]);
+    press("ollama", "Edit");
+    expect(legend()).toEqual(["Edit ollama"]);
+    fireEvent.click(button("Add provider"));
+    expect(legend()).toEqual(["New provider"]);
+    press("ollama", "Edit");
+    expect(legend()).toEqual(["Edit ollama"]);
+    press("ollama", "Edit");
+    expect(legend()).toEqual([]);
+  });
+
   it("closes the form on Discard and sends nothing", async () => {
     await setup();
     const before = log.length;
@@ -846,6 +931,39 @@ describe("Providers page: removing a provider", () => {
     expect(rowIds()).toEqual(["hibox", "ollama"]);
     expect(screen.queryByRole("status")).toBeNull();
   });
+
+  it("asks for two clicks again, and opens no form, for one added back right after it was removed", async () => {
+    await setup();
+    const table = server.tables.ollama;
+    press("ollama", "Edit");
+    press("ollama", "Remove");
+    press("ollama", "Click again to remove");
+    await settle();
+    expect(rowIds()).toEqual(["hibox"]);
+    expect(form()).toBeNull();
+    override["modelProvider/config/write"] = () => {
+      server.tables.ollama = table;
+      return { provider: summarize("ollama") };
+    };
+    startAdding("ollama", "http://localhost:11434/v1");
+    fireEvent.click(button("Add"));
+    await settle();
+    expect(actionNames("ollama")).toEqual(["Make default", "Edit", "Remove"]);
+    expect(form()).toBeNull();
+  });
+
+  it("takes the word about a removed provider away as soon as something else is done", async () => {
+    const said = () => document.querySelector(".provider-said")?.textContent ?? null;
+    await setup();
+    press("ollama", "Remove");
+    press("ollama", "Click again to remove");
+    await settle();
+    expect(said()).toContain("Removed ollama.");
+    startAdding();
+    fireEvent.click(button("Add"));
+    await settle();
+    expect(said()).toBeNull();
+  });
 });
 
 describe("Providers page: making a provider the default", () => {
@@ -944,6 +1062,17 @@ describe("Providers page: making a provider the default", () => {
     press("ollama", "Make default");
     await settle();
     expect(note("gateway")?.textContent).toBe("modelProvider/default/set: Model provider `gateway` is not configured.");
+  });
+
+  it("shows what the new default lists now, in place of the failure the app had for it", async () => {
+    server.model = null;
+    server.models.ollama = new Error("model/list: connection refused");
+    await setup();
+    expect(detail("ollama")).toContain("connection refused");
+    server.models.ollama = ["qwen3"];
+    press("ollama", "Make default");
+    await settle();
+    expect(detail("ollama")).toBe("1 model · http://localhost:11434/v1 · no key");
   });
 
   it("says nothing about the model when the config names none", async () => {

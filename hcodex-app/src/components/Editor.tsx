@@ -1,44 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import MonacoEditor from "@monaco-editor/react";
+import MonacoEditor, { type OnMount } from "@monaco-editor/react";
 import "../lib/monaco";
-import { rpc } from "../lib/rpc";
-import { readFile, writeFile, basename, languageFor, pathKey } from "../lib/fs";
-import type { FsChangedNotification } from "../protocol/v2/FsChangedNotification";
+import { basename, languageFor } from "../lib/fs";
+import { isDirty, patchFile, saveFile, type OpenFile } from "../lib/openFiles";
 import { isWindows } from "../lib/platform";
 import { monacoTheme, useColorScheme } from "../lib/theme";
 import { Icon } from "./Icon";
 
-export type OpenFile = { path: string; content: string; saved: string };
-type SetFiles = Dispatch<SetStateAction<OpenFile[]>>;
+export { useReloadOnChange, type OpenFile } from "../lib/openFiles";
 
-/** Open files without unsaved edits follow the disk, so what the agent writes shows up at once. */
-export function useReloadOnChange(files: OpenFile[], setFiles: SetFiles) {
-  const filesRef = useRef(files);
-  filesRef.current = files;
-  useEffect(() => {
-    return rpc.onNotification("fs/changed", async (p) => {
-      const { changedPaths } = p as FsChangedNotification;
-      // The server names a changed file its own way (`C:\work\a.ts`); the app opened `C:\work/a.ts`.
-      const changed = new Set(changedPaths.map(pathKey));
-      const touched = filesRef.current.filter((f) => changed.has(pathKey(f.path)) && f.content === f.saved);
-      if (!touched.length) return;
-      const fresh = new Map<string, string>();
-      await Promise.all(
-        touched.map(async (f) => {
-          try {
-            fresh.set(f.path, await readFile(f.path));
-          } catch {
-            // Deleted or unreadable: keep what is shown.
-          }
-        }),
-      );
-      // Skip a file the user started editing while it was being read.
-      setFiles((now) =>
-        now.map((f) => (fresh.has(f.path) && f.content === f.saved ? { ...f, content: fresh.get(f.path)!, saved: fresh.get(f.path)! } : f)),
-      );
-    });
-  }, [setFiles]);
-}
+type SetFiles = Dispatch<SetStateAction<OpenFile[]>>;
+type MonacoInstance = Parameters<OnMount>[0];
+
+/** The newest line that was gone to. The editor comes and goes with its tab; the place does not. */
+let revealed = 0;
 
 type Props = {
   /** Workspace folder; the path bar shows the path relative to it. */
@@ -52,28 +27,54 @@ export function Editor({ root, file, setFiles }: Props) {
   const scheme = useColorScheme();
   const fileRef = useRef(file);
   fileRef.current = file;
-  const [status, setStatus] = useState("");
+  // The outcome of the last save, by file: this editor shows one file after the other.
+  const [statuses, setStatuses] = useState<Record<string, string>>({});
+  const status = statuses[file.path] ?? "";
   const [copied, setCopied] = useState(false);
 
-  /** Takes "Saved" away after a moment. Stopped by the next save, so it never clears that one's outcome. */
-  const fade = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(fade.current), []);
+  /** Takes a "Saved" away after a moment. Stopped by the file's next save, so it never clears that one's outcome. */
+  const fades = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const running = fades.current;
+    return () => running.forEach((timer) => clearTimeout(timer));
+  }, []);
 
   const save = useCallback(async () => {
-    const { path, content, saved } = fileRef.current;
-    if (content === saved) return;
-    clearTimeout(fade.current);
+    const saving = fileRef.current;
+    const { path } = saving;
+    if (!isDirty(saving) || saving.readOnly) return;
+    const say = (text: string) => {
+      clearTimeout(fades.current.get(path));
+      setStatuses((all) => ({ ...all, [path]: text }));
+    };
+    clearTimeout(fades.current.get(path));
     try {
-      await writeFile(path, content);
-      setFiles((now) => now.map((f) => (f.path === path ? { ...f, saved: content } : f)));
-      setStatus("Saved");
-      clearTimeout(fade.current);
-      fade.current = setTimeout(() => setStatus(""), 1500);
+      const patch = await saveFile(saving);
+      if (!patch) {
+        say("Not saved");
+        return;
+      }
+      setFiles((now) => patchFile(now, path, patch));
+      say("Saved");
+      fades.current.set(path, setTimeout(() => setStatuses((all) => ({ ...all, [path]: "" })), 1500));
     } catch (e) {
-      clearTimeout(fade.current);
-      setStatus(`Save failed: ${e}`);
+      say(`Save failed: ${e}`);
     }
   }, [setFiles]);
+
+  // A link to a line, or a second one to another line of the same file.
+  const editorRef = useRef<MonacoInstance | null>(null);
+  const reveal = useCallback(() => {
+    const to = fileRef.current.reveal;
+    const editor = editorRef.current;
+    if (!editor || !to || to.seq <= revealed) return;
+    revealed = to.seq;
+    editor.revealLineInCenter(to.line);
+    editor.setPosition({ lineNumber: to.line, column: 1 });
+    editor.focus();
+  }, []);
+  // After the child's own effects, so the editor already shows this file.
+  useEffect(reveal, [reveal, file.path, file.reveal]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -89,7 +90,7 @@ export function Editor({ root, file, setFiles }: Props) {
 
   const relative = file.path.startsWith(root + "/") ? file.path.slice(root.length + 1) : file.path;
   const crumbs = relative.split("/").filter(Boolean);
-  const dirty = file.content !== file.saved;
+  const dirty = isDirty(file);
 
   const copyPath = () => {
     navigator.clipboard?.writeText(relative).then(
@@ -115,11 +116,16 @@ export function Editor({ root, file, setFiles }: Props) {
             ))}
           </bdi>
         </div>
-        <span className="tiny muted">{status || (dirty ? `Unsaved · ${isWindows ? "Ctrl+S" : "⌘S"}` : "")}</span>
+        <span className="tiny muted">{status || (file.readOnly ? "Read-only" : dirty ? `Unsaved · ${isWindows ? "Ctrl+S" : "⌘S"}` : "")}</span>
         <button className="icon-btn" onClick={copyPath} title="Copy the path" aria-label={`Copy the path of ${basename(file.path)}`}>
           <Icon name={copied ? "check" : "copy"} size={13} />
         </button>
       </div>
+      {(file.readOnly || file.stale) && (
+        <div className="editor-bar small" role="status">
+          {file.readOnly ?? "This file changed on disk while it had unsaved edits here. Saving asks which of the two to keep."}
+        </div>
+      )}
       <div className="editor-body">
         <MonacoEditor
           theme={monacoTheme(scheme)}
@@ -127,7 +133,11 @@ export function Editor({ root, file, setFiles }: Props) {
           language={languageFor(file.path)}
           value={file.content}
           onChange={(v) => setFiles((now) => now.map((f) => (f.path === file.path ? { ...f, content: v ?? "" } : f)))}
-          options={{ fontSize: 13, minimap: { enabled: false }, automaticLayout: true, scrollBeyondLastLine: false }}
+          onMount={(editor) => {
+            editorRef.current = editor;
+            reveal();
+          }}
+          options={{ fontSize: 13, minimap: { enabled: false }, automaticLayout: true, scrollBeyondLastLine: false, ...(file.readOnly ? { readOnly: true } : {}) }}
         />
       </div>
     </div>

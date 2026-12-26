@@ -307,12 +307,21 @@ const spies = {
   onChoice: vi.fn<(c: ModelChoice) => void>(),
   onRootChange: vi.fn<(id: string | null) => void>(),
   onOpenAgent: vi.fn<(id: string) => void>(),
-  onOpenFile: vi.fn<(path: string) => void>(),
+  onOpenFile: vi.fn<(path: string, line?: number) => void>(),
   onToggleRight: vi.fn<() => void>(),
   onShowAgents: vi.fn<() => void>(),
 };
 
-type Init = { kind?: SessionKind; cwd?: string; catalog?: Catalog; choice?: ModelChoice; rootId?: string | null; rightOpen?: boolean };
+type Init = {
+  kind?: SessionKind;
+  cwd?: string;
+  catalog?: Catalog;
+  choice?: ModelChoice;
+  rootId?: string | null;
+  rightOpen?: boolean;
+  /** The user has left the session a new thread was made for, so the app does not open it. */
+  gone?: boolean;
+};
 
 /** What App does around the pane: it owns the open thread and the model. */
 function Session({ init }: { init: Init }) {
@@ -331,6 +340,7 @@ function Session({ init }: { init: Init }) {
       rootId={rootId}
       onRootChange={(id) => {
         spies.onRootChange(id);
+        if (init.gone) return false;
         setRootId(id);
       }}
       onOpenFile={spies.onOpenFile}
@@ -1002,6 +1012,32 @@ describe("composer: when sending fails", () => {
     expect(last(requests())).toEqual(turnInput(NEW, "hello again"));
   });
 
+  it("drops that error in an open session as soon as the next message is under way", async () => {
+    openRoot();
+    server["turn/start"] = () => {
+      throw new Error("429 quota exhausted");
+    };
+    showRoot();
+    await send("hello");
+    expect(errorText()).toBe("Error: 429 quota exhausted");
+    server["turn/start"] = () => new Promise(() => {});
+    await send("hello again");
+    expect(errorText()).toBeUndefined();
+  });
+
+  it("drops the error of a failed move to another provider the same way", async () => {
+    openRoot();
+    server["thread/fork"] = () => {
+      throw new Error("provider openrouter is not configured");
+    };
+    showRoot({ choice: OTHER });
+    await send("try the other provider");
+    expect(errorText()).toBe("Error: provider openrouter is not configured");
+    server["thread/fork"] = () => new Promise(() => {});
+    await send("and again");
+    expect(errorText()).toBeUndefined();
+  });
+
   it("shows the failure to send rather than the failure of the turn before it", async () => {
     openRoot();
     server["thread/fork"] = () => {
@@ -1166,6 +1202,29 @@ describe("composer: each session has its own draft and its own send error", () =
     expect(composer().value).toBe("refactor the store");
   });
 
+  it("is busy only in the session whose message is under way", async () => {
+    const started = deferred<ThreadStartResponse>();
+    server["thread/start"] = () => started.promise;
+    render(<Sessions first={null} />);
+    await send("a slow start");
+    expect(one(".working")).not.toBeNull();
+
+    act(() => open(OTHER_ROOT));
+    expect(one(".working")).toBeNull();
+    await send("another one");
+    expect(requests().filter(([m]) => m === "turn/start")).toEqual([turnInput(OTHER_ROOT, "another one")]);
+
+    act(() => open(null));
+    expect(one(".working")).not.toBeNull();
+    // Nor is the pane left busy once that message is through.
+    await act(async () => {
+      started.resolve(adopted(thread(NEW)));
+      await flush();
+    });
+    act(() => open(null));
+    expect(one(".working")).toBeNull();
+  });
+
   it("shows a failure to send only in the session it happened in", async () => {
     server["turn/start"] = () => ({});
     server["thread/start"] = () => {
@@ -1180,6 +1239,20 @@ describe("composer: each session has its own draft and its own send error", () =
     act(() => open(null));
     expect(errorText()).toBe("Error: app-server is not running");
     expect(composer().value).toBe("hello");
+  });
+
+  it("shows why a first message did not go in the thread that was made for it", async () => {
+    server["turn/start"] = () => {
+      throw new Error("429 quota exhausted");
+    };
+    render(<Sessions first={null} />);
+    await send("hello");
+    expect(errorText()).toBe("Error: 429 quota exhausted");
+    expect(composer().value).toBe("hello");
+    // Not in the slot of the next new session.
+    act(() => open(null));
+    expect(errorText()).toBeUndefined();
+    expect(composer().value).toBe("");
   });
 
   it("moves into the thread a first message creates, with what was typed while it was being created", async () => {
@@ -1198,6 +1271,24 @@ describe("composer: each session has its own draft and its own send error", () =
     // The new-session slot is empty again.
     act(() => open(null));
     expect(composer().value).toBe("");
+  });
+});
+
+describe("composer: a first message whose session the user has left", () => {
+  it("leaves what was typed meanwhile where it was typed", async () => {
+    const started = deferred<ThreadStartResponse>();
+    server["thread/start"] = () => started.promise;
+    show({ gone: true });
+    await send("the first message");
+    type("typed in the session after it");
+    await act(async () => {
+      started.resolve(adopted(thread(NEW)));
+      await flush();
+    });
+    expect(spies.onRootChange.mock.calls).toEqual([[NEW]]);
+    expect(composer().value).toBe("typed in the session after it");
+    // The message itself still goes to the thread that was made for it.
+    expect(requests().filter(([m]) => m === "turn/start")).toEqual([turnInput(NEW, "the first message")]);
   });
 });
 
@@ -1664,6 +1755,13 @@ describe("transcript: activity blocks", () => {
     expect(texts(".row-time")).toEqual(["3s", "2m 11s"]);
   });
 
+  it("takes the first start and the last end of steps that ran side by side", () => {
+    itemCompleted(timed(command("c1"), T0 + 2000, T0 + 60_000));
+    itemCompleted(timed(command("c2"), T0, T0 + 5000));
+    itemCompleted(timed(command("c3"), T0 + 3000, T0 + 9000));
+    expect(blockTimes()).toEqual(["1m 00s"]);
+  });
+
   it("counts the time of a running step and of its block up every second", () => {
     vi.useFakeTimers({ now: T0 + 20_000 });
     turnStarted();
@@ -1895,6 +1993,26 @@ describe("transcript: file changes", () => {
     expect(fileRows()).toEqual([["Edited", "main.rs", "+2", "-1"]]);
   });
 
+  const moved = (from: string, to: string, diff: string): FileUpdateChange => ({ path: from, kind: { type: "update", move_path: to }, diff });
+
+  it("shows where a moved file went, and opens it there", () => {
+    itemCompleted(fileChange("f1", [moved("src/old.ts", "src/lib/mới.ts", "")]));
+    expect(fileRows()).toEqual([["Moved", "old.ts → mới.ts"]]);
+    expect(one(".file-row .name")!.getAttribute("title")).toBe("src/old.ts → src/lib/mới.ts");
+    fireEvent.click(one(".file-row > summary")!.querySelector("button")!);
+    expect(spies.onOpenFile.mock.calls).toEqual([["src/lib/mới.ts"]]);
+  });
+
+  it("says a file that moved was edited when its text changed as well", () => {
+    itemCompleted(fileChange("f1", [moved("a.ts", "b.ts", EDIT_DIFF)]));
+    expect(fileRows()).toEqual([["Edited", "a.ts → b.ts", "+2", "-1"]]);
+  });
+
+  it("names a group of files that only moved by that", () => {
+    itemCompleted(fileChange("f1", [moved("a.ts", "x/a.ts", ""), moved("b.ts", "x/b.ts", "")]));
+    expect(groupSummary()[0]).toBe("Moved 2 files");
+  });
+
   it("opens the file from its row without unfolding the diff", () => {
     itemCompleted(fileChange("f1", [change("src/lib/store.ts", "update", EDIT_DIFF)]));
     const open = one(".file-row > summary")!.querySelector('button[aria-label="Open src/lib/store.ts"]')!;
@@ -1978,6 +2096,14 @@ describe("transcript: file changes", () => {
     expect(last(groupSummary())).toBe("failed");
   });
 
+  it("stops saying it applies a change when its turn ended and it never completed", () => {
+    turnStarted();
+    itemStarted(fileChange("f1", [change("a.ts", "update", EDIT_DIFF), change("b.ts", "update", EDIT_DIFF)], "inProgress"));
+    expect(last(groupSummary())).toBe("applying…");
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(groupSummary()).toEqual(["Edited 2 files", "+4", "-2"]);
+  });
+
   it("shows no line for a change that touches no file", () => {
     itemCompleted(fileChange("f1", []));
     expect(all(".turn-block")).toHaveLength(1);
@@ -2008,7 +2134,7 @@ describe("transcript: other steps", () => {
 
   it("names a tool call by its server and tool, with its state while it is not complete", () => {
     itemStarted(tool("t1", { status: "inProgress" }));
-    expect(said()).toBe("Tool github.search_issues inProgress");
+    expect(said()).toBe("Tool github.search_issues running…");
     itemCompleted(tool("t1"));
     expect(row().querySelector(".mono")!.textContent).toBe("github.search_issues");
     expect(row().querySelector(".muted")).toBeNull();
@@ -2018,6 +2144,20 @@ describe("transcript: other steps", () => {
     itemStarted(tool("t1", { status: "inProgress" }));
     itemCompleted(tool("t1", { status: "failed" }));
     expect(said()).toBe("Tool github.search_issues failed");
+  });
+
+  it("shows why a tool call failed, unfolded", () => {
+    itemCompleted(tool("t1", { status: "failed", error: { message: "HTTP 401: hết hạn đăng nhập" } }));
+    expect((row() as HTMLDetailsElement).open).toBe(true);
+    expect(row().querySelector("summary")!.textContent).toContain("github.search_issues failed");
+    expect(row().querySelector("pre.act-body")!.textContent).toBe("HTTP 401: hết hạn đăng nhập");
+  });
+
+  it("says a tool call is stopped when its turn ended and it never completed", () => {
+    turnStarted();
+    itemStarted(tool("t1", { status: "inProgress" }));
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(said()).toBe("Tool github.search_issues stopped");
   });
 
   it("shows a step it has no view for by its type, with the item as JSON to unfold", () => {
@@ -2068,6 +2208,13 @@ describe("transcript: other steps", () => {
     expect(row().textContent).toBe("listAgents failed");
     fireEvent.click(row());
     expect(spies.onOpenAgent).not.toHaveBeenCalled();
+  });
+
+  it("says such a call is stopped when its turn ended and it never completed", () => {
+    turnStarted();
+    itemStarted(collab("k1", { tool: "listAgents", status: "inProgress" }));
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(row().textContent).toBe("listAgents stopped");
   });
 
   it("times a sub-agent step, a tool call and an unknown step like any other", () => {
@@ -2172,6 +2319,74 @@ describe("transcript: the agent's task list", () => {
     openSub();
     planUpdated(STEPS, { threadId: SUB });
     expect(one(".plan-card")).toBeNull();
+  });
+});
+
+describe("transcript: files an answer names", () => {
+  const link = () => one(".msg.assistant a")!;
+
+  it("opens the file at its line, in the app", () => {
+    openRoot();
+    showRoot();
+    itemCompleted(agentMessage("a1", "Xem [store.ts](src/lib/store.ts:42)."));
+    fireEvent.click(link());
+    expect(spies.onOpenFile.mock.calls).toEqual([["src/lib/store.ts", 42]]);
+  });
+
+  it("is plain text in a chat, which has no place to show a file", () => {
+    openRoot();
+    showRoot({ kind: "chat" });
+    itemCompleted(agentMessage("a1", "Xem [store.ts](src/lib/store.ts:42) và [docs](https://example.com)."));
+    expect(texts(".msg.assistant a")).toEqual(["docs"]);
+  });
+});
+
+describe("transcript: what the server warns of", () => {
+  const retrying = (message: string, additionalDetails: string | null = null) =>
+    emit("error", { threadId: ROOT, turnId: "turn-1", willRetry: true, error: { message, codexErrorInfo: null, additionalDetails, misalignment: null } });
+  const retry = () => one(".retry")?.textContent;
+
+  beforeEach(() => {
+    openRoot();
+    showRoot();
+  });
+
+  it("says under Working why the last request is tried again, until the answer goes on", () => {
+    turnStarted();
+    itemCompleted(userMessage("u1", "go"));
+    expect(retry()).toBeUndefined();
+    retrying("Reconnecting... 1/5", "hết giờ chờ");
+    expect(one(".working")!.nextElementSibling!.textContent).toBe("Reconnecting... 1/5\nhết giờ chờ");
+    retrying("Reconnecting... 2/5");
+    expect(retry()).toBe("Reconnecting... 2/5");
+    itemStarted(agentMessage("a1"));
+    expect(retry()).toBeUndefined();
+  });
+
+  it("says it inside the activity block as well, even while a step has not ended", () => {
+    turnStarted();
+    itemStarted(command("c1", { status: "inProgress" }));
+    expect(one(".working")).toBeNull();
+    retrying("Reconnecting... 1/5");
+    expect(one(".turn-rows > .working")).not.toBeNull();
+    expect(one(".turn-rows > .retry")!.textContent).toBe("Reconnecting... 1/5");
+    turnCompleted();
+    expect(retry()).toBeUndefined();
+  });
+
+  it("puts a warning between what came before it and what comes after", () => {
+    itemCompleted(command("c1"));
+    emit("warning", { threadId: ROOT, message: "Sắp hết hạn mức." });
+    itemCompleted(command("c2"));
+    expect(all(".items-inner > *").map((e) => e.className.split(" ")[0])).toEqual(["turn-block", "notice", "turn-block"]);
+    expect(one(".notice")!.textContent).toBe("Sắp hết hạn mức.");
+  });
+
+  it("shows a warning about no session in particular until it is dismissed", () => {
+    emit("configWarning", { summary: "Unknown key `modle`", details: null });
+    expect(one(".notice")!.textContent).toBe("Unknown key `modle`");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss the warning" }));
+    expect(one(".notice")).toBeNull();
   });
 });
 
@@ -2381,12 +2596,27 @@ describe("approvals", () => {
     expect(one(".approval pre")!.textContent).toBe("a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n… and 2 more");
   });
 
+  it("lists all six files of a change of six, without counting any", () => {
+    const paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"];
+    itemStarted(fileChange("f1", paths.map((p) => change(p, "update", EDIT_DIFF)), "inProgress"));
+    void askApproval("file", 8, fileApproval());
+    expect(one(".approval pre")!.textContent).toBe(paths.join("\n"));
+  });
+
   it("lists the change the question is about, not another one", () => {
     itemCompleted(fileChange("f0", [change("earlier.ts", "update", EDIT_DIFF)]));
     itemStarted(fileChange("f1", [change("asked.ts", "update", EDIT_DIFF), change("too.ts", "add", "x\n")], "inProgress"));
     itemStarted(command("f2"));
     void askApproval("file", 8, fileApproval());
     expect(one(".approval pre")!.textContent).toBe("asked.ts\ntoo.ts");
+  });
+
+  // Some providers number their calls from zero in every turn.
+  it("names no file rather than those of an earlier turn's change with the same id", () => {
+    itemCompleted(fileChange("f1", [change("earlier.ts", "update", EDIT_DIFF)]));
+    void askApproval("file", 8, fileApproval({ turnId: "turn-2" }));
+    expect(texts(".approval > div.small")).toEqual(["hcodex wants to change files"]);
+    expect(one(".approval pre")).toBeNull();
   });
 
   it("takes the newer of two changes that were given one id", () => {
@@ -2464,6 +2694,22 @@ describe("approvals", () => {
     void askApproval("command", 7, commandApproval({ threadId: "thread-late" }));
     expect(cards()).toHaveLength(1);
     threadStarted(thread("thread-late"));
+    expect(cards()).toHaveLength(0);
+  });
+
+  it("shows the other questions of the server in the same place, and takes them away the same way", async () => {
+    const elicit = serverRequests.get("mcpServer/elicitation/request")!;
+    let answer!: Promise<unknown>;
+    const params = { threadId: ROOT, turnId: "turn-1", serverName: "jira", mode: "form", message: "Tạo việc mới?", _meta: null, requestedSchema: { type: "object", properties: {} } };
+    act(() => {
+      answer = elicit(params, 9);
+      void elicit(params, 10);
+    });
+    expect(cards()).toHaveLength(2);
+    fireEvent.click(within(cards()[0]).getByRole("button", { name: "Accept" }));
+    await expect(answer).resolves.toEqual({ action: "accept", content: {}, _meta: null });
+    expect(cards()).toHaveLength(1);
+    emit("serverRequest/resolved", { threadId: ROOT, requestId: 10 });
     expect(cards()).toHaveLength(0);
   });
 

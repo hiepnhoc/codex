@@ -46,8 +46,13 @@ export function Resizer({ edge, onDrag, onReset }: Props) {
 /** A panel width kept in localStorage. */
 export function useStoredWidth(key: string, initial: number): [number, (w: number) => void] {
   const [width, setWidth] = useState(() => {
-    const saved = Number(localStorage.getItem(key));
-    return Number.isFinite(saved) && saved > 0 ? saved : initial;
+    try {
+      const saved = Number(localStorage.getItem(key));
+      return Number.isFinite(saved) && saved > 0 ? saved : initial;
+    } catch {
+      // No storage: this is read while the app starts, and must not stop it.
+      return initial;
+    }
   });
   const latest = useRef(width);
   const set = useCallback(
@@ -56,7 +61,11 @@ export function useStoredWidth(key: string, initial: number): [number, (w: numbe
       if (next === latest.current) return;
       latest.current = next;
       setWidth(next);
-      localStorage.setItem(key, String(next));
+      try {
+        localStorage.setItem(key, String(next));
+      } catch {
+        // The width just is not remembered.
+      }
     },
     [key],
   );

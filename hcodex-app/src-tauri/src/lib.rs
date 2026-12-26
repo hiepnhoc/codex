@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -38,6 +38,50 @@ struct ServerInfo {
     codex_home: Option<String>,
     pid: u32,
 }
+
+/// What stands between the window's close button and text that is not saved.
+#[derive(Default)]
+struct CloseGuard {
+    /// The page has edits that are not saved.
+    unsaved: bool,
+    /// When a close was stopped, until the page says that it heard of it.
+    stopped: Option<Instant>,
+}
+
+/// Two requests to close this near each other are one double click.
+const CLOSE_TWICE: Duration = Duration::from_millis(500);
+/// A page that has not answered a request to close by the next one within this time is taken to
+/// be dead. Its window has to close all the same.
+const CLOSE_AGAIN: Duration = Duration::from_secs(5);
+
+impl CloseGuard {
+    /// Whether the window stays open for the page to ask about its unsaved edits.
+    fn stops(&mut self, now: Instant) -> bool {
+        if !self.unsaved {
+            return false;
+        }
+        if let Some(at) = self.stopped {
+            let since = now.saturating_duration_since(at);
+            if since < CLOSE_TWICE {
+                return true;
+            }
+            if since < CLOSE_AGAIN {
+                return false;
+            }
+        }
+        self.stopped = Some(now);
+        true
+    }
+
+    /// The page heard of the request and asks its user. From here on it is the page that closes
+    /// the window, and a click on the close button is a new request.
+    fn heard(&mut self) {
+        self.stopped = None;
+    }
+}
+
+#[derive(Default)]
+struct CloseState(Mutex<CloseGuard>);
 
 /// A lock is taken whatever became of the thread that had it last: what it guards here is a
 /// handle or nothing, never something half-written.
@@ -502,7 +546,14 @@ fn stop(state: &ServerState) {
 /// Off the main thread: stopping a server waits for it, and on macOS the first start asks the
 /// login shell for its environment. The window must keep drawing meanwhile.
 #[tauri::command(async)]
-fn start_server(app: AppHandle, state: State<'_, ServerState>) -> Result<ServerInfo, String> {
+fn start_server(
+    app: AppHandle,
+    state: State<'_, ServerState>,
+    close: State<'_, CloseState>,
+) -> Result<ServerInfo, String> {
+    // The page that asks for a server was just loaded: it has nothing unsaved, whatever the
+    // one before it had.
+    *lock(&close.0) = CloseGuard::default();
     let _one_at_a_time = lock(&state.lifecycle);
     stop(&state);
 
@@ -610,24 +661,57 @@ fn frontend_log(level: String, message: String) {
     eprintln!("[webview:{level}] {message}");
 }
 
+/// The page says whether it has edits that closing the window would lose.
+#[tauri::command]
+fn set_unsaved(close: State<'_, CloseState>, unsaved: bool) {
+    lock(&close.0).unsaved = unsaved;
+}
+
+/// The page has heard that the window was to close, and asks its user.
+#[tauri::command]
+fn close_heard(close: State<'_, CloseState>) {
+    lock(&close.0).heard();
+}
+
+/// The page's user has answered: the window closes, whatever is unsaved.
+#[tauri::command]
+fn close_window(window: tauri::WebviewWindow, close: State<'_, CloseState>) -> Result<(), String> {
+    *lock(&close.0) = CloseGuard::default();
+    window.close().map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(ServerState::default())
+        .manage(CloseState::default())
         .invoke_handler(tauri::generate_handler![
             start_server,
             stop_server,
             rpc_send,
             default_cwd,
-            frontend_log
+            frontend_log,
+            set_unsaved,
+            close_heard,
+            close_window
         ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                let close: State<'_, CloseState> = window.state();
+                // The lock is let go before the page is told, which may answer at once.
+                let stopped = lock(&close.0).stops(Instant::now());
+                if stopped {
+                    api.prevent_close();
+                    let _ = window.emit("close-requested", ());
+                }
+            }
+            tauri::WindowEvent::Destroyed => {
                 let state: State<'_, ServerState> = window.state();
                 let _one_at_a_time = lock(&state.lifecycle);
                 stop(&state);
             }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

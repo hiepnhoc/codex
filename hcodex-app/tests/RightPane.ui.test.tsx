@@ -14,10 +14,10 @@ vi.mock("../src/components/Icon", () => ({
 // What goes inside the pane has tests of its own. Each stand-in shows the props it was given
 // and keeps the last ones, so a test can call the callbacks the pane handed down.
 type Seen = {
-  agents: { rootId: string | null; agentId: string | null; onSelect: (id: string) => void; onOpenFile: (path: string) => void } | null;
+  agents: { rootId: string | null; agentId: string | null; links: boolean; notes: Memory<AgentNotes>; onSelect: (id: string) => void; onOpenFile: (path: string) => void } | null;
   tasks: { rootId: string | null; onSelectAgent: (id: string) => void } | null;
   diff: { diff: string; onOpen: (path: string) => void } | null;
-  fileTree: { root: string; onOpen: (path: string) => void; version: number; changes: { files: Map<string, string>; dirs: Set<string> } } | null;
+  fileTree: { root: string; memory: Memory<TreeMemory>; onOpen: (path: string) => void; version: number; changes: { files: Map<string, string>; dirs: Set<string> } } | null;
   editor: { root: string; file: { path: string; content: string; saved: string }; setFiles: unknown } | null;
   reload: unknown[] | null;
   terminalMounts: number;
@@ -96,6 +96,7 @@ import { act, fireEvent, render, screen, within } from "./dom";
 import { RightPane } from "../src/components/RightPane";
 import type { OpenFile } from "../src/components/Editor";
 import { closePane, openFilePane, openPane, type PaneTab, type Panes } from "../src/lib/panes";
+import type { AgentNotes, Memory, TreeMemory } from "../src/lib/paneMemory";
 import { shCommand } from "../src/lib/platform";
 import { rpc } from "../src/lib/rpc";
 import type { SessionKind } from "../src/lib/store";
@@ -201,6 +202,7 @@ const body = () => document.querySelector<HTMLElement>(".right-body")!;
 const terminals = () => screen.queryAllByTestId("terminal");
 const browsers = () => screen.queryAllByTestId("browser");
 const hidden = (el: HTMLElement) => el.parentElement!.classList.contains("hidden");
+const last = <T,>(list: T[]): T | undefined => list[list.length - 1];
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -366,6 +368,20 @@ describe("RightPane: tab strip", () => {
     expect(scrollIntoView.mock.contexts).toEqual([tab("Files")]);
   });
 
+  it("does so when the file in front gets its unsaved dot, which makes its tab longer, not for one behind it", async () => {
+    const [front, behind] = ["/work/app/src/a.ts", "/work/app/src/b.ts"];
+    const file = (path: string, content: string) => ({ path, content, saved: "old" });
+    const { show } = setup(panesOf(`file:${front}`, FILES, fileTab(front), fileTab(behind)), { files: [file(front, "old"), file(behind, "old")] });
+    await settle();
+    scrollIntoView.mockClear();
+    show({ files: [file(front, "old"), file(behind, "edited")] });
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    show({ files: [file(front, "edited"), file(behind, "edited")] });
+    // One for the dot, none for each key after it: the strip may have been scrolled away by hand.
+    show({ files: [file(front, "edited more"), file(behind, "edited")] });
+    expect(scrollIntoView.mock.contexts).toEqual([tab("a.ts")]);
+  });
+
   it("scrolls nowhere when no tab is in front", async () => {
     setup(panesOf(null, CHANGES, FILES));
     await settle();
@@ -416,6 +432,23 @@ describe("RightPane: marks on the tabs", () => {
     expect(tab("clean.ts").querySelector(".dirty")).toBeNull();
     expect(tab("loading.ts").querySelector(".dirty")).toBeNull();
     expect(tab("Files").querySelector(".dirty")).toBeNull();
+  });
+
+  it("marks one whose file somebody else changed on disk meanwhile differently, and says so", async () => {
+    const path = "/work/app/src/a.ts";
+    setup(panesOf("files", FILES, fileTab(path)), { files: [{ path, content: "edited", saved: "old", stale: true }] });
+    await settle();
+    const mark = tab("a.ts").querySelector(".dirty")!;
+    expect(mark.classList.contains("stale")).toBe(true);
+    expect(mark.getAttribute("title")).toBe("Unsaved changes, and changed on disk");
+  });
+
+  it("finds the text of a tab however the two spell the path", async () => {
+    const path = "C:\\work\\app/src/a.ts";
+    setup(panesOf(`file:${path}`, fileTab(path)), { cwd: "C:\\work\\app", files: [{ path: "C:\\work\\app\\src\\a.ts", content: "edited", saved: "old" }] });
+    await settle();
+    expect(screen.getByTestId("editor").textContent).toBe("edited");
+    expect(tab("a.ts").querySelector(".dirty")).not.toBeNull();
   });
 
   it("drops the mark once the file is saved", async () => {
@@ -1043,6 +1076,47 @@ describe("RightPane: open files", () => {
   });
 });
 
+describe("RightPane: what a tab keeps while another one is in front", () => {
+  const AGENTS: PaneTab = { id: "agents", kind: "agents" };
+
+  it("has the folders and the search of Files as they were left", async () => {
+    setup(panesOf("files", FILES, TASKS));
+    await settle();
+    expect(seen.fileTree!.memory[0]).toEqual({ root: CWD, query: "", open: [CWD] });
+    act(() => seen.fileTree!.memory[1]((m) => ({ ...m, query: "ghi chú", open: [CWD, "/work/app/src"] })));
+    fireEvent.click(tab("Tasks"));
+    fireEvent.click(tab("Files"));
+    expect(seen.fileTree!.memory[0]).toEqual({ root: CWD, query: "ghi chú", open: [CWD, "/work/app/src"] });
+  });
+
+  it("starts another workspace with its own folders shut", async () => {
+    const { show } = setup(panesOf("files", FILES));
+    await settle();
+    act(() => seen.fileTree!.memory[1]((m) => ({ ...m, open: [CWD, "/work/app/src"] })));
+    show({ cwd: "/work/site" });
+    await settle();
+    expect(seen.fileTree!.memory[0].open).toEqual(["/work/site"]);
+  });
+
+  it("has what was typed to an agent and the mail sent to it", async () => {
+    setup(panesOf("agents", AGENTS, FILES));
+    await settle();
+    const notes: AgentNotes = { drafts: { a: "nửa câu" }, mail: { a: [{ text: "for a", at: 1, working: true }] } };
+    act(() => seen.agents!.notes[1](notes));
+    fireEvent.click(tab("Files"));
+    fireEvent.click(tab("Agents"));
+    expect(seen.agents!.notes[0]).toEqual(notes);
+  });
+
+  it("opens the files an agent names beside a code session, and has none to open beside a chat", async () => {
+    const { show } = setup(panesOf("agents", AGENTS));
+    await settle();
+    expect(seen.agents!.links).toBe(true);
+    show({ kind: "chat" });
+    expect(seen.agents!.links).toBe(false);
+  });
+});
+
 describe("RightPane: watching the workspace", () => {
   it("watches the workspace folder", async () => {
     setup(panesOf("files", FILES));
@@ -1091,6 +1165,83 @@ describe("RightPane: watching the workspace", () => {
     await wait(400);
     expect(seen.fileTree!.version).toBe(2);
     expect(calls("command/exec")).toHaveLength(3);
+  });
+
+  // The server's watch on a folder does not see below it.
+  describe("below its own folder", () => {
+    const emit = (method: string, params: unknown) => act(() => handlers.get(method)?.forEach((cb) => cb(params, method)));
+    const step = (item: Record<string, unknown>) => emit("item/completed", { threadId: "thread-root", turnId: "turn-1", item: { id: "i1", ...item } });
+    /** Folders the user opens in the tree. */
+    const openDirs = (...dirs: string[]) => act(() => seen.fileTree!.memory[1]((m) => ({ ...m, open: [CWD, ...dirs] })));
+
+    it.each([
+      ["a file change of the agent", () => step({ type: "fileChange", changes: [] })],
+      ["a command of the agent", () => step({ type: "commandExecution", commandActions: [{ type: "unknown", command: "npm run build" }] })],
+      ["the end of a turn", () => emit("turn/completed", { threadId: "thread-root", turn: { id: "turn-1", status: "completed" } })],
+      ["a change in a folder open in the tree", () => fsChanged({ watchId: "ide-dir:/work/app/src", changedPaths: ["/work/app/src/a.ts"] })],
+      ["a change of an open file", () => fsChanged({ watchId: "ide-file:/work/app/src/a.ts", changedPaths: ["/work/app/src/a.ts"] })],
+    ])("reads the tree and the diff again after %s", async (_, happen) => {
+      setup(panesOf("files", FILES));
+      await settle();
+      workspace = async () => exec(TURN_DIFF);
+      happen();
+      await wait(400);
+      expect(seen.fileTree!.version).toBe(1);
+      expect(calls("command/exec")).toHaveLength(2);
+      expect(seen.fileTree!.changes.files.get("/work/app/notes.txt")).toBe("modified");
+    });
+
+    it("takes the steps of a busy agent as one, once they pause", async () => {
+      setup(panesOf("files", FILES));
+      await settle();
+      for (let i = 0; i < 5; i++) {
+        step({ type: "fileChange", changes: [] });
+        await wait(100);
+      }
+      await wait(400);
+      expect(seen.fileTree!.version).toBe(1);
+    });
+
+    it("reads nothing again for a step that cannot have changed a file", async () => {
+      setup(panesOf("files", FILES));
+      await settle();
+      step({ type: "commandExecution", commandActions: [{ type: "read", command: "cat a.ts", name: "a.ts", path: "a.ts" }] });
+      step({ type: "agentMessage", text: "ok" });
+      await wait(1000);
+      expect(seen.fileTree!.version).toBe(0);
+    });
+
+    it("watches each folder open in the tree besides the workspace, and lets go of one that is shut", async () => {
+      setup(panesOf("files", FILES));
+      await settle();
+      openDirs("/work/app/src", "/work/app/dự án");
+      await settle();
+      expect(calls("fs/watch")).toEqual([
+        { watchId: "ide-root", path: CWD },
+        { watchId: "ide-dir:/work/app/src", path: "/work/app/src" },
+        { watchId: "ide-dir:/work/app/dự án", path: "/work/app/dự án" },
+      ]);
+      openDirs("/work/app/dự án");
+      await settle();
+      expect(calls("fs/unwatch")).toEqual([{ watchId: "ide-dir:/work/app/src" }]);
+      expect(calls("fs/watch")).toHaveLength(3);
+    });
+
+    it("lets go of all of them with the workspace and with the pane", async () => {
+      const { show, view } = setup(panesOf("files", FILES));
+      await settle();
+      openDirs("/work/app/src");
+      await settle();
+      show({ cwd: "/work/site" });
+      await settle();
+      expect(calls("fs/unwatch").map((p) => p.watchId)).toEqual(expect.arrayContaining(["ide-dir:/work/app/src", "ide-root"]));
+      expect(last(calls("fs/watch"))).toEqual({ watchId: "ide-root", path: "/work/site" });
+      act(() => seen.fileTree!.memory[1]((m) => ({ ...m, open: ["/work/site", "/work/site/src"] })));
+      await settle();
+      view.unmount();
+      expect(last(calls("fs/unwatch"))).toBeDefined();
+      expect(calls("fs/unwatch").map((p) => p.watchId)).toContain("ide-dir:/work/site/src");
+    });
   });
 
   it("ignores changes reported for another watch", async () => {

@@ -12,6 +12,7 @@ vi.mock("../src/components/Icon", () => ({
 
 import { act, fireEvent, flush, render, screen } from "./dom";
 import { FileTree, type TreeChanges } from "../src/components/FileTree";
+import { useTreeMemory } from "../src/lib/paneMemory";
 import type { FileStatus } from "../src/lib/diff";
 import { shCommand } from "../src/lib/platform";
 import { rpc } from "../src/lib/rpc";
@@ -154,6 +155,40 @@ describe("FileTree: the tree", () => {
     await settle();
     expect(names()).toEqual([name]);
     expect(reads()).toEqual([root]);
+  });
+
+  it("comes back with the folders and the search it had, when the pane around it keeps them", async () => {
+    let shown = true;
+    function Pane() {
+      const memory = useTreeMemory(ROOT);
+      return shown ? <FileTree root={ROOT} memory={memory} onOpen={() => {}} version={0} changes={NO_CHANGES} /> : null;
+    }
+    const view = render(<Pane />);
+    await settle();
+    fireEvent.click(row("src"));
+    await settle();
+    fireEvent.click(row("lib"));
+    await settle();
+    shown = false;
+    view.rerender(<Pane />);
+    expect(rows()).toHaveLength(0);
+    shown = true;
+    view.rerender(<Pane />);
+    await settle();
+    await settle();
+    await settle();
+    expect(names()).toEqual(["app", "docs", "src", "lib", "store.ts", "App.tsx", "main.ts", ".gitignore", "package.json", "README.md"]);
+  });
+
+  it("shuts the folders below a folder that is shut, so it opens again with a short list", async () => {
+    setup();
+    await settle();
+    for (const name of ["src", "lib", "src", "src"]) {
+      fireEvent.click(row(name));
+      await settle();
+    }
+    expect(row("src").querySelector(".caret")!.classList.contains("open")).toBe(true);
+    expect(names()).not.toContain("store.ts");
   });
 
   it("does not read a folder before it is opened", async () => {

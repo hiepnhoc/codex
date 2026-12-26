@@ -65,7 +65,7 @@ export function TasksPane({ rootId, onSelectAgent }: { rootId: string | null; on
             status: item.status === "inProgress" && !ui.done ? "running" : item.status === "failed" ? "failed" : "done",
             startedAt: ui.startedAt,
             completedAt: ui.completedAt,
-            body: JSON.stringify(item.arguments, null, 2),
+            body: `${item.error ? `${item.error.message}\n\n` : ""}${JSON.stringify(item.arguments, null, 2)}`,
           });
         } else if (item.type === "subAgentActivity" && item.kind === "started") {
           const agent = threads[item.agentThreadId];

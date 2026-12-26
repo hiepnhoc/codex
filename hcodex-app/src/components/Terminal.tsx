@@ -1,4 +1,4 @@
-import { terminalShell } from "../lib/platform";
+import { isWindows, terminalShell } from "../lib/platform";
 import { useEffect, useRef } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -59,6 +59,20 @@ export function Terminal({ cwd, scheme, active, focusOnStart }: Props) {
     term.loadAddon(fit);
     term.open(ref.current);
     termRef.current = term;
+    // Windows has one key for both: with text selected Ctrl+C copies it, without it is the
+    // shell's. A Mac copies with ⌘C, which never gets here.
+    if (isWindows) {
+      term.attachCustomKeyEventHandler((e) => {
+        const plain = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
+        if (e.type !== "keydown" || !plain || e.key.toLowerCase() !== "c" || !term.hasSelection()) return true;
+        // Else the browser copies as well, by its own idea of what is selected.
+        e.preventDefault();
+        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        // So the next Ctrl+C interrupts.
+        term.clearSelection();
+        return false;
+      });
+    }
     fit.fit();
     if (activeRef.current && focusOnStart) term.focus();
 

@@ -2,7 +2,10 @@ import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateActio
 import { rpc } from "../lib/rpc";
 import { failureDetail, workspaceDiff, type WorkspaceDiff } from "../lib/git";
 import { diffStats, parseDiff, type DiffStats } from "../lib/diff";
-import { dirname, resolveIn, watch, unwatch } from "../lib/fs";
+import { dirname, resolveIn, samePath, watch, unwatch } from "../lib/fs";
+import { isDirty, useWatches } from "../lib/openFiles";
+import { onWorkDone } from "../lib/workDone";
+import { useAgentNotes, useTreeMemory } from "../lib/paneMemory";
 import { PANE_KINDS, paneKeys, paneLabel, setBrowserUrl, type PaneKind, type PaneTab, type Panes } from "../lib/panes";
 import { isWindows } from "../lib/platform";
 import type { SessionKind } from "../lib/store";
@@ -31,7 +34,7 @@ type Props = {
   refreshKey: number;
   files: OpenFile[];
   setFiles: Dispatch<SetStateAction<OpenFile[]>>;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
   rootId: string | null;
   /** The sub-agent the Agents tab shows; null leaves the choice to the tab. */
   agentId: string | null;
@@ -39,10 +42,15 @@ type Props = {
 };
 
 const WATCH_ID = "ide-root";
+const DIR_WATCH = "ide-dir:";
+/** Every watch the app sets on something in the workspace: its folder, a folder open in the tree, an open file. */
+const WATCHES = /^ide-(root$|dir:|file:)/;
 
 /**
  * Watch the workspace folder. The number goes up, debounced, whenever something in it
- * changes, so the explorer and the diff follow edits made through the shell too.
+ * changes, so the explorer and the diff follow edits made through the shell too. A watch sees
+ * the files right in its folder only: below that there are the watches on the folders open in
+ * the explorer and on the open files, and every step of an agent that may have changed a file.
  */
 function useWorkspaceVersion(cwd: string, enabled: boolean): number {
   const [version, setVersion] = useState(0);
@@ -50,14 +58,18 @@ function useWorkspaceVersion(cwd: string, enabled: boolean): number {
     if (!enabled || !cwd) return;
     watch(WATCH_ID, cwd).catch((e) => console.warn("fs/watch failed", e));
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const off = rpc.onNotification("fs/changed", (p) => {
-      if ((p as FsChangedNotification).watchId !== WATCH_ID) return;
+    const soon = () => {
       clearTimeout(timer);
       timer = setTimeout(() => setVersion((n) => n + 1), 400);
+    };
+    const offChanged = rpc.onNotification("fs/changed", (p) => {
+      if (WATCHES.test((p as FsChangedNotification).watchId)) soon();
     });
+    const offWork = onWorkDone(soon);
     return () => {
       clearTimeout(timer);
-      off();
+      offChanged();
+      offWork();
       unwatch(WATCH_ID);
     };
   }, [cwd, enabled]);
@@ -117,6 +129,11 @@ export function RightPane(props: Props) {
   const version = useWorkspaceVersion(cwd, code);
   const workspace = useWorkspaceDiff(cwd, code, props.refreshKey, version);
   useReloadOnChange(files, setFiles);
+  // Kept here, where they outlive their tabs.
+  const tree = useTreeMemory(cwd);
+  const notes = useAgentNotes();
+  const openDirs = tree[0].open;
+  useWatches(DIR_WATCH, code && cwd ? openDirs.filter((dir) => dir !== cwd) : []);
 
   const fromGit = workspace?.kind === "diff";
   const diffText = fromGit ? workspace.text : turnDiff;
@@ -136,7 +153,7 @@ export function RightPane(props: Props) {
   }, [diffFiles, cwd]);
 
   const active = panes.tabs.find((t) => t.id === panes.active) ?? null;
-  const activeFile = active?.kind === "file" ? files.find((f) => f.path === active.path) : undefined;
+  const activeFile = active?.kind === "file" ? files.find((f) => samePath(f.path, active.path)) : undefined;
 
   // A shell starts the first time its tab is shown, then stays alive while other tabs are in front.
   const [started, setStarted] = useState<string[]>([]);
@@ -162,18 +179,21 @@ export function RightPane(props: Props) {
     };
   }, [menu]);
 
-  // Keep the tab in front visible when the strip scrolls.
+  // Keep the tab in front visible when the strip scrolls. The dot of an unsaved file makes its
+  // tab longer, and what the strip then cuts off is the close button.
   const stripRef = useRef<HTMLDivElement>(null);
+  const front = panes.tabs.find((t) => t.id === panes.active);
+  const frontUnsaved = front?.kind === "file" && files.some((f) => samePath(f.path, front.path) && isDirty(f));
   useEffect(() => {
     stripRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [panes.active, panes.tabs.length]);
+  }, [panes.active, panes.tabs.length, frontUnsaved]);
 
   const pick = (k: PaneKind) => {
     setMenu(null);
     props.onOpenPane(k);
   };
 
-  const agents = <AgentsPane rootId={props.rootId} agentId={props.agentId} onSelect={props.onSelectAgent} onOpenFile={props.onOpenFile} />;
+  const agents = <AgentsPane rootId={props.rootId} agentId={props.agentId} onSelect={props.onSelectAgent} onOpenFile={props.onOpenFile} links={code} notes={notes} />;
 
   return (
     <aside className="right">
@@ -190,7 +210,7 @@ export function RightPane(props: Props) {
           >
             {panes.tabs.map((t) => {
               const on = t.id === panes.active;
-              const file = t.kind === "file" ? files.find((f) => f.path === t.path) : undefined;
+              const file = t.kind === "file" ? files.find((f) => samePath(f.path, t.path)) : undefined;
               const label = paneLabel(t);
               return (
                 <div
@@ -207,7 +227,7 @@ export function RightPane(props: Props) {
                   {tabIcon(t)}
                   <span className="pane-tab-label">{label}</span>
                   {t.kind === "changes" && stats && stats.files > 0 && <span className="count">{stats.files}</span>}
-                  {file && file.content !== file.saved && <span className="dirty" title="Unsaved changes" />}
+                  {file && isDirty(file) && <span className={`dirty ${file.stale ? "stale" : ""}`} title={file.stale ? "Unsaved changes, and changed on disk" : "Unsaved changes"} />}
                   <button
                     className="pane-tab-close"
                     title="Close"
@@ -265,7 +285,7 @@ export function RightPane(props: Props) {
                 {workspace?.kind === "failed" && <span className="muted mono git-failure">{failureDetail(workspace.reason)}</span>}
               </div>
             ))}
-          {code && active?.kind === "files" && <FileTree root={cwd} onOpen={props.onOpenFile} version={version} changes={changes} />}
+          {code && active?.kind === "files" && <FileTree root={cwd} memory={tree} onOpen={props.onOpenFile} version={version} changes={changes} />}
           {code && active?.kind === "tasks" && <TasksPane rootId={props.rootId} onSelectAgent={props.onSelectAgent} />}
           {code && active?.kind === "agents" && agents}
           {panes.tabs.map((t) =>

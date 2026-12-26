@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({
@@ -7,11 +7,27 @@ vi.mock("../src/lib/rpc", () => ({
 }));
 
 // Monaco needs a real browser. The stand-in is a text box that gets the same props.
-type MonacoProps = { theme: string; path: string; language: string; value: string; onChange: (value: string | undefined) => void; options: Record<string, unknown> };
-const monaco = vi.hoisted(() => ({ props: null as MonacoProps | null }));
+type MonacoProps = {
+  theme: string;
+  path: string;
+  language: string;
+  value: string;
+  onChange: (value: string | undefined) => void;
+  onMount: (editor: unknown) => void;
+  options: Record<string, unknown>;
+};
+const monaco = vi.hoisted(() => ({ props: null as MonacoProps | null, went: [] as Array<{ path: string; line: number }> }));
 vi.mock("@monaco-editor/react", () => ({
   default: (props: MonacoProps) => {
     monaco.props = props;
+    useEffect(() => {
+      // Monaco hands over its editor once, and shows one file after the other in it.
+      props.onMount({
+        revealLineInCenter: (line: number) => monaco.went.push({ path: monaco.props!.path, line }),
+        setPosition: vi.fn(),
+        focus: vi.fn(),
+      });
+    }, []);
     return <textarea data-testid="monaco" value={props.value} onChange={(e) => props.onChange(e.target.value)} />;
   },
 }));
@@ -37,8 +53,10 @@ const scheme = vi.hoisted(() => {
 });
 
 import { act, fireEvent, flush, render, screen } from "./dom";
+import { DialogHost } from "../src/components/Dialog";
 import { Editor, useReloadOnChange, type OpenFile } from "../src/components/Editor";
 import { b64ToText, textToB64 } from "../src/lib/fs";
+import { readOpenFile } from "../src/lib/openFiles";
 import { rpc } from "../src/lib/rpc";
 import type { FsChangedNotification } from "../src/protocol/v2/FsChangedNotification";
 
@@ -64,16 +82,28 @@ function deferred<T>() {
 let disk: Map<string, string>;
 let writes: Array<{ path: string; text: string }>;
 let writeFails: string | null;
+/** Files that are no plain text, by path: their bytes. */
+let bytes: Map<string, number[]>;
 
 /** The open files as the app would hold them. */
 let files: OpenFile[];
 let setFiles: Dispatch<SetStateAction<OpenFile[]>>;
 
+/** Brings another of the open files to the front. */
+let show: (path: string) => void;
+
 function Host({ root, path, initial }: { root: string; path: string; initial: OpenFile[] }) {
   const [state, setState] = useState(initial);
+  const [front, setFront] = useState(path);
   files = state;
   setFiles = setState;
-  return <Editor root={root} file={state.find((f) => f.path === path)!} setFiles={setState} />;
+  show = (next) => act(() => setFront(next));
+  return (
+    <>
+      <Editor root={root} file={state.find((f) => f.path === front)!} setFiles={setState} />
+      <DialogHost />
+    </>
+  );
 }
 
 function setup(initial: OpenFile[] = [open(PATH, "let a = 1;\n")], path = initial[0].path, root = ROOT) {
@@ -86,6 +116,15 @@ const type = (text: string) => fireEvent.change(screen.getByTestId("monaco"), { 
 const copyButton = () => document.querySelector<HTMLButtonElement>(".crumbs button.icon-btn")!;
 const copyIcon = () => copyButton().querySelector("[data-icon]")!.getAttribute("data-icon");
 
+const requests = (method: string) => request.mock.calls.filter(([m]) => m === method).map(([, params]) => params);
+const dialog = () => screen.queryByRole("alertdialog");
+/** Answers the question on screen. */
+const answer = (label: string) =>
+  act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    await flush();
+  });
+
 /** Press a key on the window; false when the app kept the key for itself. */
 const press = (init: KeyboardEventInit) => fireEvent.keyDown(window, init);
 /** Press the save shortcut and let the write finish. */
@@ -97,10 +136,12 @@ const save = (init: KeyboardEventInit = { key: "s", ctrlKey: true }) =>
 
 beforeEach(() => {
   disk = new Map();
+  bytes = new Map();
   writes = [];
   writeFails = null;
   scheme.set(false);
   monaco.props = null;
+  monaco.went = [];
   request.mockImplementation(async (method: string, params?: unknown) => {
     const p = params as { path: string; dataBase64: string };
     if (method === "fs/writeFile") {
@@ -109,7 +150,10 @@ beforeEach(() => {
       disk.set(p.path, b64ToText(p.dataBase64));
       return {};
     }
+    if (method === "fs/watch" || method === "fs/unwatch") return {};
+    if (method === "fs/getMetadata") return { isFile: true, isDirectory: false, sizeBytes: null };
     if (method === "fs/readFile") {
+      if (bytes.has(p.path)) return { dataBase64: btoa(String.fromCharCode(...bytes.get(p.path)!)) };
       if (!disk.has(p.path)) throw new Error(`No such file: ${p.path}`);
       return { dataBase64: textToB64(disk.get(p.path)!) };
     }
@@ -261,7 +305,7 @@ describe("Editor: saving", () => {
   it("saves the file with Ctrl+S and clears the unsaved mark", async () => {
     setup([open(PATH, "let a = 2;\n", "let a = 1;\n")]);
     await save({ key: "s", ctrlKey: true });
-    expect(request).toHaveBeenCalledTimes(1);
+    expect(requests("fs/writeFile")).toHaveLength(1);
     expect(request).toHaveBeenCalledWith("fs/writeFile", { path: PATH, dataBase64: textToB64("let a = 2;\n") });
     expect(files).toEqual([{ path: PATH, content: "let a = 2;\n", saved: "let a = 2;\n" }]);
     expect(status()).toBe("Saved");
@@ -459,6 +503,170 @@ describe("Editor: saving", () => {
   });
 });
 
+describe("Editor: one status per file", () => {
+  const OTHER = "/work/app/src/other.ts";
+
+  it("does not show the outcome of one file's save on another", async () => {
+    writeFails = "disk full";
+    setup([open(PATH, "new", "old"), open(OTHER, "clean")]);
+    await save();
+    expect(status()).toBe("Save failed: Error: disk full");
+    show(OTHER);
+    expect(status()).toBe("");
+    show(PATH);
+    expect(status()).toBe("Save failed: Error: disk full");
+  });
+
+  it("puts the outcome of a save that ends late on the file it was for", async () => {
+    const write = deferred<unknown>();
+    request.mockImplementation(((method: string) => (method === "fs/writeFile" ? write.promise : Promise.reject(new Error("gone")))) as typeof rpc.request);
+    setup([open(PATH, "new", "old"), open(OTHER, "also new", "old")]);
+    await save();
+    show(OTHER);
+    await act(async () => {
+      write.resolve({});
+      await flush();
+    });
+    expect(status()).toBe("Unsaved · ⌘S");
+    expect(files.map((f) => f.saved)).toEqual(["new", "old"]);
+    show(PATH);
+    expect(status()).toBe("Saved");
+  });
+});
+
+describe("Editor: a file that changed on disk since it was read", () => {
+  beforeEach(() => {
+    disk.set(PATH, "written by the agent");
+    setup([{ ...open(PATH, "my edit", "old"), stale: true }]);
+  });
+
+  it("says so above the text", () => {
+    expect(document.querySelector(".editor-bar")!.textContent).toMatch(/changed on disk/);
+  });
+
+  it("is not written over without asking", async () => {
+    await save();
+    expect(dialog()!.textContent).toContain("store.ts changed on disk");
+    expect(writes).toEqual([]);
+    await answer("Cancel");
+    expect(dialog()).toBeNull();
+    expect(writes).toEqual([]);
+    expect(files).toEqual([{ path: PATH, content: "my edit", saved: "old", stale: true }]);
+    expect(status()).toBe("Not saved");
+  });
+
+  it("is written over when the user says so", async () => {
+    await save();
+    await answer("Overwrite");
+    expect(writes).toEqual([{ path: PATH, text: "my edit" }]);
+    expect(files).toEqual([{ path: PATH, content: "my edit", saved: "my edit" }]);
+    expect(document.querySelector(".editor-bar")).toBeNull();
+  });
+
+  it("is loaded in place of the edits when the user says so", async () => {
+    await save();
+    await answer("Load the file");
+    expect(writes).toEqual([]);
+    expect(files).toEqual([{ path: PATH, content: "written by the agent", saved: "written by the agent" }]);
+  });
+});
+
+describe("Editor: saving without a question", () => {
+  it("writes when the disk has what was read, what is typed, or nothing any more", async () => {
+    setup([open(PATH, "one", "old")]);
+    disk.set(PATH, "old");
+    await save();
+    type("two");
+    disk.set(PATH, "two");
+    await save();
+    type("three");
+    disk.delete(PATH);
+    await save();
+    expect(dialog()).toBeNull();
+    expect(writes.map((w) => w.text)).toEqual(["one", "two", "three"]);
+  });
+
+  it("does not take its own write for somebody else's, when it saves again before the first save is through", async () => {
+    disk.set(PATH, "old");
+    setup([open(PATH, "one", "old")]);
+    await act(async () => {
+      press({ key: "s", ctrlKey: true });
+      await Promise.resolve();
+      press({ key: "s", ctrlKey: true });
+      await flush();
+    });
+    expect(dialog()).toBeNull();
+    expect(files[0]).toMatchObject({ content: "one", saved: "one" });
+  });
+});
+
+describe("Editor: a file that is not plain UTF-8 text", () => {
+  const load = async (data: number[]) => {
+    bytes.set(PATH, data);
+    const file = await readOpenFile(PATH);
+    setup([file]);
+    return file;
+  };
+  const ascii = (text: string) => Array.from(text, (c) => c.charCodeAt(0));
+
+  it.each([
+    ["text in another encoding", [0x63, 0x61, 0x66, 0xe9], "caf\uFFFD", /not UTF-8/],
+    ["zero bytes", [0x4d, 0x5a, 0x00, 0x01], "MZ\0\x01", /binary/],
+    ["UTF-16 with its mark", [0xff, 0xfe, 0xc7, 0x1e, 0x0a, 0x00], "\u1ec7\n", /UTF-16/],
+  ])("opens read-only when it has %s, and says why", async (_what, data, text, reason) => {
+    const file = await load(data);
+    expect(file.readOnly).toMatch(reason);
+    expect(file.content).toBe(text);
+    expect(document.querySelector(".editor-bar")!.textContent).toMatch(reason);
+    expect(monaco.props!.options.readOnly).toBe(true);
+    expect(status()).toBe("Read-only");
+  });
+
+  it("is never written, not even when its text was changed some way", async () => {
+    await load([0x63, 0x61, 0x66, 0xe9]);
+    act(() => setFiles((now) => now.map((f) => ({ ...f, content: "changed" }))));
+    await save();
+    expect(writes).toEqual([]);
+    expect(requests("fs/writeFile")).toEqual([]);
+  });
+
+  it("keeps the byte order mark of a UTF-8 file through a save, without showing it", async () => {
+    const file = await load([0xef, 0xbb, 0xbf, ...ascii("a\n")]);
+    expect(file).toEqual({ path: PATH, content: "a\n", saved: "a\n", bom: true });
+    type("ab\n");
+    await save();
+    expect(dialog()).toBeNull();
+    const sent = requests("fs/writeFile")[0] as { dataBase64: string };
+    expect(Array.from(atob(sent.dataBase64), (c) => c.charCodeAt(0))).toEqual([0xef, 0xbb, 0xbf, ...ascii("ab\n")]);
+  });
+});
+
+describe("Editor: going to a line", () => {
+  // The numbers go on from one test to the next, as they do in the app.
+  const at = (line: number, seq: number) => ({ ...open(PATH, "a\nb\nc\n"), reveal: { line, seq } });
+  const OTHER = "/work/app/src/other.ts";
+
+  it("goes to the line a link named when the file opens", () => {
+    setup([at(3, 101)]);
+    expect(monaco.went).toEqual([{ path: PATH, line: 3 }]);
+  });
+
+  it("goes to the next line that is asked for, and to the same one again", () => {
+    setup([at(3, 111)]);
+    act(() => setFiles([at(1, 112)]));
+    act(() => setFiles([at(1, 113)]));
+    expect(monaco.went.map((w) => w.line)).toEqual([3, 1, 1]);
+  });
+
+  it("stays where the reader is while the file changes, or when its tab comes back", () => {
+    setup([at(3, 121), open(OTHER, "x")]);
+    type("typed");
+    show(OTHER);
+    show(PATH);
+    expect(monaco.went).toHaveLength(1);
+  });
+});
+
 describe("Editor: copying the path", () => {
   const withClipboard = (writeText: (text: string) => Promise<void>) => {
     const spy = vi.fn(writeText);
@@ -540,9 +748,9 @@ describe("Editor: copying the path", () => {
 });
 
 describe("useReloadOnChange", () => {
-  type Handler = (params: FsChangedNotification, method: string) => unknown;
-  let changed: Handler;
-  let off: ReturnType<typeof vi.fn>;
+  type Handler = (params: unknown, method: string) => unknown;
+  /** What is listened to, by method. */
+  let handlers: Map<string, Handler>;
 
   function Watcher({ initial }: { initial: OpenFile[] }) {
     const [state, setState] = useState(initial);
@@ -552,36 +760,36 @@ describe("useReloadOnChange", () => {
     return null;
   }
 
+  const changed = (changedPaths: string[]) => handlers.get("fs/changed")!({ watchId: "ide-root", changedPaths } satisfies FsChangedNotification, "fs/changed");
   /** The server says these paths changed on disk. */
   const notify = (...changedPaths: string[]) =>
     act(async () => {
-      await changed({ watchId: "ide-root", changedPaths }, "fs/changed");
+      await changed(changedPaths);
     });
+  const read = () => requests("fs/readFile").map((params) => (params as { path: string }).path);
 
   const A = "/work/app/a.ts";
   const B = "/work/app/b.ts";
 
   beforeEach(() => {
-    off = vi.fn();
-    onNotification.mockImplementation((_method, cb) => {
-      changed = cb as Handler;
-      return off as unknown as () => void;
+    handlers = new Map();
+    onNotification.mockImplementation((method, cb) => {
+      handlers.set(method, cb);
+      return () => handlers.delete(method);
     });
   });
 
   it("listens for file changes once, however often the files change", () => {
     render(<Watcher initial={[open(A, "a")]} />);
     act(() => setFiles([open(A, "a"), open(B, "b")]));
-    expect(onNotification).toHaveBeenCalledTimes(1);
-    expect(onNotification.mock.calls[0][0]).toBe("fs/changed");
+    expect(onNotification.mock.calls.map(([method]) => method).sort()).toEqual(["fs/changed", "item/completed", "turn/completed"]);
   });
 
   it("reads an open file again when it changes on disk", async () => {
     disk.set(A, "written by the agent");
     render(<Watcher initial={[open(A, "old")]} />);
     await notify(A);
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenCalledWith("fs/readFile", { path: A });
+    expect(read()).toEqual([A]);
     expect(files).toEqual([{ path: A, content: "written by the agent", saved: "written by the agent" }]);
   });
 
@@ -607,22 +815,41 @@ describe("useReloadOnChange", () => {
     disk.set(A, "a");
     render(<Watcher initial={[open(A, "a")]} />);
     await notify("/work/app/A.ts");
-    expect(request).not.toHaveBeenCalled();
+    expect(read()).toEqual([]);
   });
 
-  it("leaves a file with unsaved edits alone, without even reading it", async () => {
+  it("leaves the text of a file with unsaved edits alone, and marks it as changed on disk", async () => {
     disk.set(A, "written by the agent");
     render(<Watcher initial={[open(A, "my edit", "old")]} />);
     await notify(A);
-    expect(request).not.toHaveBeenCalled();
-    expect(files).toEqual([{ path: A, content: "my edit", saved: "old" }]);
+    expect(files).toEqual([{ path: A, content: "my edit", saved: "old", stale: true }]);
+  });
+
+  it("takes the mark away when the disk has again what was opened, or what was typed", async () => {
+    disk.set(A, "written by the agent").set(B, "written by the agent");
+    render(<Watcher initial={[open(A, "my edit", "old"), open(B, "my edit", "old")]} />);
+    await notify(A, B);
+    disk.set(A, "old").set(B, "my edit");
+    await notify(A, B);
+    expect(files).toEqual([
+      { path: A, content: "my edit", saved: "old" },
+      { path: B, content: "my edit", saved: "my edit" },
+    ]);
+  });
+
+  it("does not mark a file that changed in name only", async () => {
+    disk.set(A, "old");
+    const before = [open(A, "my edit", "old")];
+    render(<Watcher initial={before} />);
+    await notify(A);
+    expect(files).toBe(before);
   });
 
   it("ignores changes to files that are not open", async () => {
     const before = [open(A, "a")];
     render(<Watcher initial={before} />);
     await notify("/work/app/elsewhere.ts", "/work/app");
-    expect(request).not.toHaveBeenCalled();
+    expect(read()).toEqual([]);
     expect(files).toBe(before);
   });
 
@@ -631,7 +858,7 @@ describe("useReloadOnChange", () => {
     disk.set(A, "a2").set(B, "b2").set(C, "c2");
     render(<Watcher initial={[open(A, "a1"), open(B, "b1"), open(C, "c1")]} />);
     await notify(A, C);
-    expect(request.mock.calls.map(([, params]) => (params as { path: string }).path).sort()).toEqual([A, C]);
+    expect(read().sort()).toEqual([A, C]);
     expect(files).toEqual([open(A, "a2"), open(B, "b1"), open(C, "c2")]);
   });
 
@@ -651,32 +878,32 @@ describe("useReloadOnChange", () => {
   });
 
   it("does not overwrite what the user typed while the file was being read", async () => {
-    const read = deferred<{ dataBase64: string }>();
-    request.mockImplementation(() => read.promise);
+    const reading = deferred<{ dataBase64: string }>();
+    request.mockImplementation(() => reading.promise);
     render(<Watcher initial={[open(A, "old")]} />);
     let done!: Promise<unknown>;
     act(() => {
-      done = Promise.resolve(changed({ watchId: "ide-root", changedPaths: [A] }, "fs/changed"));
+      done = Promise.resolve(changed([A]));
     });
     act(() => setFiles([open(A, "typing…", "old")]));
     await act(async () => {
-      read.resolve({ dataBase64: textToB64("written by the agent") });
+      reading.resolve({ dataBase64: textToB64("written by the agent") });
       await done;
     });
-    expect(files).toEqual([{ path: A, content: "typing…", saved: "old" }]);
+    expect(files).toEqual([{ path: A, content: "typing…", saved: "old", stale: true }]);
   });
 
   it("does not bring back a file that was closed while it was being read", async () => {
-    const read = deferred<{ dataBase64: string }>();
-    request.mockImplementation(() => read.promise);
+    const reading = deferred<{ dataBase64: string }>();
+    request.mockImplementation(() => reading.promise);
     render(<Watcher initial={[open(A, "old"), open(B, "b")]} />);
     let done!: Promise<unknown>;
     act(() => {
-      done = Promise.resolve(changed({ watchId: "ide-root", changedPaths: [A] }, "fs/changed"));
+      done = Promise.resolve(changed([A]));
     });
     act(() => setFiles([open(B, "b")]));
     await act(async () => {
-      read.resolve({ dataBase64: textToB64("new") });
+      reading.resolve({ dataBase64: textToB64("new") });
       await done;
     });
     expect(files).toEqual([open(B, "b")]);
@@ -684,8 +911,74 @@ describe("useReloadOnChange", () => {
 
   it("stops listening when the pane goes away", () => {
     const view = render(<Watcher initial={[open(A, "a")]} />);
-    expect(off).not.toHaveBeenCalled();
     view.unmount();
-    expect(off).toHaveBeenCalledTimes(1);
+    expect([...handlers.keys()]).toEqual([]);
+    expect(requests("fs/unwatch")).toEqual([{ watchId: `ide-file:${A}` }]);
+  });
+
+  it("watches each open file by itself: the watch on the workspace does not see below its folder", () => {
+    const deep = "/work/app/src/lib/a.ts";
+    render(<Watcher initial={[open(deep, "a")]} />);
+    expect(requests("fs/watch")).toEqual([{ watchId: `ide-file:${deep}`, path: deep }]);
+    act(() => setFiles((now) => [...now, open(B, "b")]));
+    expect(requests("fs/watch")).toHaveLength(2);
+    expect(requests("fs/unwatch")).toEqual([]);
+    // Typing in one is no reason to set the watches again.
+    act(() => setFiles((now) => now.map((f) => ({ ...f, content: "typed" }))));
+    expect(requests("fs/watch")).toHaveLength(2);
+    act(() => setFiles([open(B, "b")]));
+    expect(requests("fs/unwatch")).toEqual([{ watchId: `ide-file:${deep}` }]);
+  });
+
+  describe("after a step of an agent", () => {
+    const DEEP = "/work/app/src/lib/a.ts";
+    /** The server says a step or a turn is over, and what follows it has happened. */
+    const over = (method: string, params: unknown) =>
+      act(async () => {
+        handlers.get(method)!(params, method);
+        await vi.advanceTimersByTimeAsync(250);
+      });
+    const step = (item: object) => over("item/completed", { threadId: "t1", turnId: "turn-1", item });
+    const ran = (...types: string[]) => step({ type: "commandExecution", id: "c1", commandActions: types.map((type) => ({ type })) });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      disk.set(DEEP, "written by the agent");
+      render(<Watcher initial={[open(DEEP, "old"), open(B, "my edit", "b")]} />);
+      disk.set(B, "b too");
+    });
+
+    const FOLLOWED = [
+      { path: DEEP, content: "written by the agent", saved: "written by the agent" },
+      { path: B, content: "my edit", saved: "b", stale: true },
+    ];
+
+    it("that changed files, reads every open file again", async () => {
+      await step({ type: "fileChange", id: "f1", changes: [], status: "completed" });
+      expect(files).toEqual(FOLLOWED);
+    });
+
+    it("that ran a command, does too", async () => {
+      await ran("unknown");
+      expect(files).toEqual(FOLLOWED);
+    });
+
+    it("that only read or searched, or said something, reads nothing", async () => {
+      await ran("read", "search", "listFiles");
+      await step({ type: "agentMessage", id: "m1", text: "xong" });
+      expect(read()).toEqual([]);
+    });
+
+    it("does so at the end of a turn whatever its steps were", async () => {
+      await over("turn/completed", { threadId: "t1", turn: { id: "turn-1" } });
+      expect(files).toEqual(FOLLOWED);
+    });
+
+    it("reads once for several steps in a row", async () => {
+      handlers.get("item/completed")!({ item: { type: "fileChange", id: "f1" } }, "item/completed");
+      handlers.get("item/completed")!({ item: { type: "fileChange", id: "f2" } }, "item/completed");
+      await ran("unknown");
+      expect(read().sort()).toEqual([B, DEEP]);
+    });
   });
 });

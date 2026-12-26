@@ -1,4 +1,5 @@
 /** The tabs of the workspace pane: which ones are open, in what order, and which one is in front. */
+import { samePath } from "./fs";
 import type { IconName } from "../components/Icon";
 
 /** What the "+" menu can open. Terminal and Browser open a new tab at every pick; the others exist once. */
@@ -82,9 +83,11 @@ export function addPane(panes: Panes, kind: SingleKind): Panes {
   return { tabs: [...panes.tabs, { id: kind, kind }], active: panes.active ?? kind };
 }
 
+/** One tab per file, however its path is spelled this time. */
 export function openFilePane(panes: Panes, path: string): Panes {
+  const there = panes.tabs.find((t) => t.kind === "file" && samePath(t.path, path));
+  if (there) return { ...panes, active: there.id };
   const id = fileId(path);
-  if (panes.tabs.some((t) => t.id === id)) return { ...panes, active: id };
   return { tabs: [...panes.tabs, { id, kind: "file", path }], active: id };
 }
 

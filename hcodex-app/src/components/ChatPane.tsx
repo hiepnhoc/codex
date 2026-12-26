@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   agentLabel,
+  dismissNotice,
   displayCommand,
   interrupt,
   itemKey,
@@ -11,11 +12,12 @@ import {
   useApprovals,
   useError,
   useItems,
+  useNotices,
   usePlan,
+  useRetry,
   useThread,
   useThreads,
   useUsage,
-  type Approval,
   type ModelChoice,
   type Plan,
   type SessionKind,
@@ -24,6 +26,7 @@ import {
 import { basename } from "../lib/fs";
 import { changeAsDiff, parseDiff, type FileDiff } from "../lib/diff";
 import { elapsed, useNow } from "../lib/time";
+import { ApprovalView } from "./Approvals";
 import { FileSection } from "./DiffView";
 import type { Catalog } from "../lib/models";
 import { FileIcon, Icon, Logo } from "./Icon";
@@ -40,14 +43,21 @@ type Props = {
   onChoice: (c: ModelChoice) => void;
   /** Main thread of the open session; null before the first message. */
   rootId: string | null;
-  onRootChange: (threadId: string | null) => void;
-  onOpenFile: (path: string) => void;
+  /**
+   * The message went to this thread, which was made for it. `false` when the user has gone
+   * somewhere else meanwhile, and the thread is not opened.
+   */
+  onRootChange: (threadId: string | null) => void | boolean;
+  /** Opens a file, at a line when one is given. */
+  onOpenFile: OpenFile;
   /** A sub-agent named in the transcript was clicked. */
   onOpenAgent: (threadId: string) => void;
   rightOpen: boolean;
   onToggleRight: () => void;
   onShowAgents: () => void;
 };
+
+type OpenFile = (path: string, line?: number) => void;
 
 /** How far from its end, in pixels, the list still counts as being read at the end. */
 const FOLLOW_WITHIN = 48;
@@ -60,6 +70,8 @@ export function ChatPane(props: Props) {
   const rootError = useError(rootId);
   const approvals = useApprovals(rootId);
   const usage = useUsage(rootId);
+  const retry = useRetry(rootId);
+  const notices = useNotices();
   const planRaw = usePlan(rootId);
   // A plan belongs to one turn: show it for the running or last turn only.
   const plan = planRaw && root?.turnId && planRaw.turnId === root.turnId ? planRaw : null;
@@ -72,10 +84,13 @@ export function ChatPane(props: Props) {
   const input = drafts[sessionKey] ?? "";
   const localError = sendErrors[sessionKey] ?? "";
   const setInput = (text: string) => setDrafts((d) => ({ ...d, [sessionKey]: text }));
-  const [busy, setBusy] = useState(false);
+  // Being sent, by session as well: a new one opened meanwhile is free to send.
+  const [sending, setSending] = useState<Record<string, boolean>>({});
   const listRef = useRef<HTMLDivElement>(null);
 
-  const running = root?.state === "running" || root?.state === "waiting" || busy;
+  // Without a thread, the folder tells one session of a mode from the next.
+  const seat = rootId ? sessionKey : `${sessionKey}${cwd}`;
+  const running = root?.state === "running" || root?.state === "waiting" || !!sending[seat];
   const switching = !!(root && choice.provider && root.provider && choice.provider !== root.provider);
 
   // The list follows its end while the reader is there, and stops once they scroll up to
@@ -102,7 +117,7 @@ export function ChatPane(props: Props) {
     // The session the message ends up in: the thread it creates or forks gets a key of its own.
     // (State updaters run later, so each one is given the key as it is now.)
     let key = sessionKey;
-    const without = (all: Record<string, string>, k: string) => {
+    const without = <T,>(all: Record<string, T>, k: string) => {
       const { [k]: _gone, ...rest } = all;
       return rest;
     };
@@ -114,7 +129,9 @@ export function ChatPane(props: Props) {
     };
     setDrafts((d) => without(d, started));
     setSendErrors((e) => without(e, started));
-    setBusy(true);
+    // Every key the message is under way in; it is under way in none once this is over.
+    const seats = [seat];
+    setSending((b) => ({ ...b, [seat]: true }));
     try {
       const opts = { kind, defaultProvider: props.catalog.providers[0]?.id ?? "" };
       let id = rootId;
@@ -122,9 +139,11 @@ export function ChatPane(props: Props) {
         const from = key;
         const to = `${kind}:${next}`;
         key = to;
-        // Whatever was typed while the thread was being made goes with the conversation.
-        setDrafts((d) => (d[from] ? { ...without(d, from), [to]: d[from] } : d));
-        onRootChange(next);
+        seats.push(to);
+        setSending((b) => ({ ...b, [to]: true }));
+        // Whatever was typed while the thread was being made goes with the conversation, unless
+        // the user has left it: then it was typed for the session they went to.
+        if (onRootChange(next) !== false) setDrafts((d) => (d[from] ? { ...without(d, from), [to]: d[from] } : d));
       };
       if (!id) {
         id = await startThread(cwd, choice, opts);
@@ -141,9 +160,9 @@ export function ChatPane(props: Props) {
       setSendErrors((all) => ({ ...all, [at]: String(e) }));
       giveBack();
     } finally {
-      setBusy(false);
+      setSending((b) => seats.reduce(without, b));
     }
-  }, [input, sessionKey, running, rootId, switching, cwd, choice, kind, props.catalog, onRootChange]);
+  }, [input, sessionKey, seat, running, rootId, switching, cwd, choice, kind, props.catalog, onRootChange]);
 
   const error = localError || rootError;
   // A thread gets its server-side title after the first turn; until then use the first message.
@@ -189,7 +208,15 @@ export function ChatPane(props: Props) {
               </div>
             </div>
           )}
-          <Transcript items={items} running={running} plan={plan} onOpenFile={onOpenFile} onOpenAgent={props.onOpenAgent} />
+          {notices.map((n) => (
+            <div key={n.id} className="notice small" role="status">
+              <span>{n.text}</span>
+              <button className="icon-btn" onClick={() => dismissNotice(n.id)} title="Dismiss" aria-label="Dismiss the warning">
+                <Icon name="x" size={13} />
+              </button>
+            </div>
+          ))}
+          <Transcript items={items} running={running} plan={plan} retry={retry} links={kind === "code"} onOpenFile={onOpenFile} onOpenAgent={props.onOpenAgent} />
           {error && <div className="error small">{error}</div>}
         </div>
       </div>
@@ -271,25 +298,33 @@ const Caret = () => (
   </span>
 );
 
-type ItemProps = { ui: UiItem; time?: string; onOpenAgent: (threadId: string) => void };
+type ItemProps = { ui: UiItem; time?: string; onOpenFile?: OpenFile; onOpenAgent: (threadId: string) => void };
 
-const Working = () => (
-  <div className="working" aria-live="polite">
-    <i />
-    <i />
-    <i />
-    Working
-  </div>
+/** `retry`: why the last request is being sent again, while it is. */
+const Working = ({ retry }: { retry: string }) => (
+  <>
+    <div className="working" aria-live="polite">
+      <i />
+      <i />
+      <i />
+      Working
+    </div>
+    {retry && (
+      <div className="retry muted small" role="status">
+        {retry}
+      </div>
+    )}
+  </>
 );
 
 export type Block = { kind: "msg"; ui: UiItem } | { kind: "act"; items: UiItem[] };
 
-/** Messages stay on their own; everything the agent did between two messages is one activity block. */
+/** Messages and notices stay on their own; everything the agent did between two is one activity block. */
 export function toBlocks(items: UiItem[]): Block[] {
   const blocks: Block[] = [];
   for (const ui of items) {
     const t = ui.item.type;
-    if (t === "userMessage" || t === "agentMessage") {
+    if (t === "userMessage" || t === "agentMessage" || t === "notice") {
       blocks.push({ kind: "msg", ui });
     } else {
       const last = blocks[blocks.length - 1];
@@ -300,10 +335,20 @@ export function toBlocks(items: UiItem[]): Block[] {
   return blocks;
 }
 
-type TranscriptProps = { items: UiItem[]; running: boolean; plan: Plan | null; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+type TranscriptProps = {
+  items: UiItem[];
+  running: boolean;
+  plan: Plan | null;
+  /** Why the last request is being sent again, while it is. */
+  retry?: string;
+  /** Whether a file an answer names opens. A chat has no workspace, and nowhere to show a file. */
+  links?: boolean;
+  onOpenFile: OpenFile;
+  onOpenAgent: (threadId: string) => void;
+};
 
 /** A thread as it is read: messages, and between them the work done, folded into blocks. */
-export function Transcript({ items, running, plan, onOpenFile, onOpenAgent }: TranscriptProps) {
+export function Transcript({ items, running, plan, retry = "", links = true, onOpenFile, onOpenAgent }: TranscriptProps) {
   const blocks = useMemo(() => toBlocks(items), [items]);
   let lastUser = -1;
   blocks.forEach((b, i) => {
@@ -316,18 +361,26 @@ export function Transcript({ items, running, plan, onOpenFile, onOpenAgent }: Tr
     <>
       {blocks.map((b, i) =>
         b.kind === "msg" ? (
-          <ItemView key={itemKey(b.ui)} ui={b.ui} onOpenAgent={onOpenAgent} />
+          <ItemView key={itemKey(b.ui)} ui={b.ui} onOpenFile={links ? onOpenFile : undefined} onOpenAgent={onOpenAgent} />
         ) : (
-          <ActivityBlock key={itemKey(b.items[0])} items={b.items} live={running && i === last} plan={i === planAt ? plan : null} onOpenFile={onOpenFile} onOpenAgent={onOpenAgent} />
+          <ActivityBlock
+            key={itemKey(b.items[0])}
+            items={b.items}
+            live={running && i === last}
+            plan={i === planAt ? plan : null}
+            retry={retry}
+            onOpenFile={onOpenFile}
+            onOpenAgent={onOpenAgent}
+          />
         ),
       )}
       {plan && planAt < 0 && <PlanCard plan={plan} />}
-      {running && (blocks.length === 0 || blocks[last].kind !== "act") && <Working />}
+      {running && (blocks.length === 0 || blocks[last].kind !== "act") && <Working retry={retry} />}
     </>
   );
 }
 
-type ActivityProps = { items: UiItem[]; live: boolean; plan: Plan | null; onOpenFile: (p: string) => void; onOpenAgent: (threadId: string) => void };
+type ActivityProps = { items: UiItem[]; live: boolean; plan: Plan | null; retry: string; onOpenFile: OpenFile; onOpenAgent: (threadId: string) => void };
 
 type Row = { kind: "files"; items: UiItem[] } | { kind: "item"; ui: UiItem };
 
@@ -339,7 +392,7 @@ export function rowTime(ui: UiItem, now: number): string | undefined {
 }
 
 /** "Thinking · 2m 14s": the steps of one stretch of work, each a line that opens on click. */
-function ActivityBlock({ items, live, plan, onOpenFile, onOpenAgent }: ActivityProps) {
+function ActivityBlock({ items, live, plan, retry, onOpenFile, onOpenAgent }: ActivityProps) {
   const settled = items.every((x) => x.done);
   const now = useNow(live || !settled);
   const started = items.reduce((m, x) => (x.startedAt && (!m || x.startedAt < m) ? x.startedAt : m), 0);
@@ -374,7 +427,7 @@ function ActivityBlock({ items, live, plan, onOpenFile, onOpenAgent }: ActivityP
             <ItemView key={itemKey(r.ui)} ui={r.ui} time={rowTime(r.ui, now)} onOpenAgent={onOpenAgent} />
           ),
         )}
-        {live && settled && <Working />}
+        {live && (settled || retry) && <Working retry={retry} />}
       </div>
     </details>
   );
@@ -405,16 +458,18 @@ function PlanCard({ plan }: { plan: Plan }) {
   );
 }
 
-type Change = { path: string; kind: "add" | "delete" | "update"; diff: string };
+/** `path` is where the file is now; `from` is where it was, when the change moved it. */
+type Change = { path: string; from: string | null; kind: "add" | "delete" | "update"; diff: string };
 
 /** Files changed in one go: one group with the total; each file opens its diff in place. */
-function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: string) => void }) {
+function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: OpenFile }) {
   const files = useMemo(() => {
     const out: Array<{ key: string; c: Change; file: FileDiff | null }> = [];
     for (const ui of items) {
       if (ui.item.type !== "fileChange") continue;
       ui.item.changes.forEach((ch, n) => {
-        const c: Change = { path: ch.path, kind: ch.kind.type, diff: ch.diff };
+        const moved = ch.kind.type === "update" ? ch.kind.move_path : null;
+        const c: Change = { path: moved || ch.path, from: moved ? ch.path : null, kind: ch.kind.type, diff: ch.diff };
         // Not the path: one file is often changed twice in a row.
         out.push({ key: `${itemKey(ui)}:${n}`, c, file: parseDiff(changeAsDiff(c.path, c.kind, c.diff))[0] ?? null });
       });
@@ -428,8 +483,8 @@ function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: str
       : "";
   if (files.length === 0) return null;
   if (files.length === 1) return <FileRow c={files[0].c} file={files[0].file} status={status} onOpenFile={onOpenFile} />;
-  const kinds = new Set(files.map((f) => f.c.kind));
-  const word = kinds.size === 1 ? CHANGE_WORD[files[0].c.kind] : "Changed";
+  const words = new Set(files.map((f) => changeWord(f.c, f.file)));
+  const word = words.size === 1 ? changeWord(files[0].c, files[0].file) : "Changed";
   // Two changes to one file are one file: the count is of files, and says so when it differs.
   const paths = new Set(files.map((f) => f.c.path)).size;
   const count = paths === files.length ? `${paths} files` : `${paths} ${paths === 1 ? "file" : "files"} in ${files.length} changes`;
@@ -454,7 +509,7 @@ function FileGroup({ items, onOpenFile }: { items: UiItem[]; onOpenFile: (p: str
   );
 }
 
-function FileRow({ c, file, status, onOpenFile }: { c: Change; file: FileDiff | null; status: string; onOpenFile: (p: string) => void }) {
+function FileRow({ c, file, status, onOpenFile }: { c: Change; file: FileDiff | null; status: string; onOpenFile: OpenFile }) {
   const { added, removed } = file ? { added: file.added, removed: file.removed } : diffStat(c.diff);
   return (
     <details className="act file-row">
@@ -462,8 +517,10 @@ function FileRow({ c, file, status, onOpenFile }: { c: Change; file: FileDiff | 
         <span className="tile">
           <FileIcon name={c.path} />
         </span>
-        <span className="muted">{CHANGE_WORD[c.kind]}</span>
-        <span className="name ellipsis">{basename(c.path)}</span>
+        <span className="muted">{changeWord(c, file)}</span>
+        <span className="name ellipsis" title={c.from ? `${c.from} → ${c.path}` : undefined}>
+          {c.from ? `${basename(c.from)} → ${basename(c.path)}` : basename(c.path)}
+        </span>
         {added > 0 && <span className="plus">+{added}</span>}
         {removed > 0 && <span className="minus">-{removed}</span>}
         {status && <span className="muted">{status}</span>}
@@ -502,12 +559,24 @@ export function diffStat(diff: string): { added: number; removed: number } {
 
 const CHANGE_WORD = { add: "Created", delete: "Deleted", update: "Edited" } as const;
 
-function ItemView({ ui, time, onOpenAgent }: ItemProps) {
+/** What happened to a file. One that was moved and also edited reads as edited. */
+function changeWord(c: Change, file: FileDiff | null): string {
+  const { added, removed } = file ?? diffStat(c.diff);
+  return c.from && added + removed === 0 ? "Moved" : CHANGE_WORD[c.kind];
+}
+
+function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
   const { item, stream, done } = ui;
   const threads = useThreads();
   const agentName = (id: string) => (threads[id] ? agentLabel(threads[id]) : `agent ${id.slice(-6)}`);
   const T = time ? <span className="row-time">{time}</span> : null;
   switch (item.type) {
+    case "notice":
+      return (
+        <div className="notice small" role="status">
+          {item.text}
+        </div>
+      );
     case "userMessage":
       return <div className="msg user">{item.content.map((c) => ("text" in c ? c.text : `[${c.type}]`)).join("")}</div>;
     case "agentMessage": {
@@ -516,7 +585,7 @@ function ItemView({ ui, time, onOpenAgent }: ItemProps) {
       const text = done ? item.text || stream : stream;
       return (
         <div className="msg assistant">
-          <Markdown text={text} />
+          <Markdown text={text} onOpenFile={onOpenFile} />
           {done && text && (
             <div className="msg-actions">
               <CopyButton text={text} />
@@ -598,15 +667,34 @@ function ItemView({ ui, time, onOpenAgent }: ItemProps) {
           )}
         </>
       );
-    case "mcpToolCall":
-      return (
-        <div className="act">
+    case "mcpToolCall": {
+      const head = (
+        <>
           <Icon name="tool" size={14} />
           Tool <span className="mono">{item.server}.{item.tool}</span>
-          {item.status !== "completed" && <span className="muted"> {item.status}</span>}
-          {T}
-        </div>
+          {item.status !== "completed" && <span className="muted"> {item.status === "inProgress" ? (done ? "stopped" : "running…") : item.status}</span>}
+        </>
       );
+      if (!item.error) {
+        return (
+          <div className="act">
+            {head}
+            {T}
+          </div>
+        );
+      }
+      // Open: the reason is what the reader wants of a call that failed.
+      return (
+        <details className="act" open>
+          <summary>
+            {head}
+            <Caret />
+            {T}
+          </summary>
+          <pre className="act-body mono">{item.error.message}</pre>
+        </details>
+      );
+    }
     default:
       return (
         <details className="act">
@@ -618,85 +706,4 @@ function ItemView({ ui, time, onOpenAgent }: ItemProps) {
         </details>
       );
   }
-}
-
-/** How many paths a question about a change lists before it only counts the rest. */
-const APPROVAL_FILES = 6;
-
-/** What a question is about: the command as typed, the host to reach, or the files of the change. */
-function ApprovalSubject({ approval, who }: { approval: Approval; who: string }) {
-  const items = useItems(approval.threadId);
-  if (approval.kind === "command") {
-    const net = approval.params.networkApprovalContext;
-    if (net) {
-      return (
-        <>
-          <div className="small">{who} wants to reach:</div>
-          <pre className="mono small">
-            {net.host} ({net.protocol})
-          </pre>
-        </>
-      );
-    }
-    const raw = approval.params.command ?? null;
-    // Without the shell wrapper, as the transcript shows it; the whole line is the tooltip.
-    const shown = raw == null ? "(command)" : displayCommand(raw);
-    return (
-      <>
-        <div className="small">{who} wants to run:</div>
-        <pre className="mono small" title={raw != null && shown !== raw ? raw : undefined}>
-          {shown}
-        </pre>
-      </>
-    );
-  }
-  // The change itself arrived as an item before the question about it.
-  const { itemId, turnId, grantRoot } = approval.params;
-  let paths: string[] = [];
-  for (let i = items.length - 1; i >= 0; i--) {
-    const { item } = items[i];
-    if (item.id !== itemId || item.type !== "fileChange" || (items[i].turnId ?? turnId) !== turnId) continue;
-    paths = item.changes.map((c) => c.path);
-    break;
-  }
-  const what = paths.length === 0 ? "files" : paths.length === 1 ? "a file:" : `${paths.length} files:`;
-  return (
-    <>
-      <div className="small">
-        {who} wants to change {what}
-      </div>
-      {paths.length > 0 && (
-        <pre className="mono small">
-          {paths.slice(0, APPROVAL_FILES).join("\n")}
-          {paths.length > APPROVAL_FILES && `\n… and ${paths.length - APPROVAL_FILES} more`}
-        </pre>
-      )}
-      {grantRoot && (
-        <div className="muted small">
-          Allow for session lets it write under <span className="mono">{grantRoot}</span> without asking again.
-        </div>
-      )}
-    </>
-  );
-}
-
-function ApprovalView({ approval }: { approval: Approval }) {
-  const { resolve } = approval;
-  const thread = useThread(approval.threadId);
-  const who = thread && thread.parentId ? agentLabel(thread) : "hcodex";
-  return (
-    <div className="approval">
-      <ApprovalSubject approval={approval} who={who} />
-      {approval.params.reason && <div className="muted small">{approval.params.reason}</div>}
-      <div className="row">
-        <button className="primary" onClick={() => resolve("accept")}>
-          Allow
-        </button>
-        <button onClick={() => resolve("acceptForSession")}>Allow for session</button>
-        <button className="danger" onClick={() => resolve("decline")}>
-          Deny
-        </button>
-      </div>
-    </div>
-  );
 }

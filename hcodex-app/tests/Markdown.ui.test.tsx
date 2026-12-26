@@ -15,8 +15,8 @@ import { openExternal } from "../src/lib/open";
 const open = vi.mocked(openExternal);
 
 /** The rendered `.md` container of a text. */
-function md(text: string): HTMLElement {
-  const { container } = render(<Markdown text={text} />);
+function md(text: string, onOpenFile?: (path: string, line?: number) => void): HTMLElement {
+  const { container } = render(<Markdown text={text} onOpenFile={onOpenFile} />);
   return container.querySelector(".md") as HTMLElement;
 }
 
@@ -269,11 +269,68 @@ describe("links", () => {
     expect(open.mock.calls).toEqual([["https://example.com/x"]]);
   });
 
-  it("never lets a click on a link navigate, whatever its scheme", () => {
-    md("[local](file:///etc/hosts)");
-    expect(fireEvent.click(screen.getByText("local"))).toBe(false);
-    // `openExternal` is the one that refuses what is not http(s).
-    expect(open.mock.calls).toEqual([["file:///etc/hosts"]]);
+  it.each(["file:///etc/hosts", "mailto:someone@example.com", "javascript:alert(1)", "#install", "../outside.md", "?a=1", "~/notes.md"])(
+    "shows a link the app can do nothing with as its text only: %s",
+    (url) => {
+      const openFile = vi.fn();
+      const el = md(`see [**this** one](${url}) first`, openFile);
+      expect(el.querySelector("a, [role=link]")).toBeNull();
+      expect(el.querySelector("strong")!.textContent).toBe("this");
+      expect(el.textContent).toBe("see this one first");
+      fireEvent.click(screen.getByText("this"));
+      expect(open).not.toHaveBeenCalled();
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("links to files", () => {
+  const openFile = vi.fn<(path: string, line?: number) => void>();
+
+  it.each([
+    ["[a](src/lib/a.ts)", ["src/lib/a.ts", undefined], "src/lib/a.ts"],
+    ["[a](src/lib/a.ts:12)", ["src/lib/a.ts", 12], "src/lib/a.ts:12"],
+    ["[a](src/lib/a.ts#L12-L20)", ["src/lib/a.ts", 12], "src/lib/a.ts:12"],
+    ["[a](C:\\work\\a.ts:3)", ["C:\\work\\a.ts", 3], "C:\\work\\a.ts:3"],
+    ["[a](<C:/dự án/ghi chú.md:7>)", ["C:/dự án/ghi chú.md", 7], "C:/dự án/ghi chú.md:7"],
+    ["[a](<docs/read me.md>)", ["docs/read me.md", undefined], "docs/read me.md"],
+    ["[a](docs/read%20me.md)", ["docs/read me.md", undefined], "docs/read me.md"],
+    ["[a](src/app/(auth)/page.tsx:5)", ["src/app/(auth)/page.tsx", 5], "src/app/(auth)/page.tsx:5"],
+  ])("open in the app, at the line they name: %s", (text, call, title) => {
+    const link = md(text, openFile).querySelector("a")!;
+    expect(link.getAttribute("title")).toBe(title);
+    fireEvent.click(link);
+    expect(openFile.mock.calls).toEqual([call]);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("have no address of their own, so that no click can load them as a page, and answer Enter", () => {
+    const link = md("[a](a.ts:3)", openFile).querySelector("a")!;
+    expect(link.hasAttribute("href")).toBe(false);
+    expect(link.tabIndex).toBe(0);
+    expect(link.getAttribute("role")).toBe("link");
+    fireEvent.keyDown(link, { key: "a" });
+    fireEvent.keyDown(link, { key: "Enter" });
+    expect(openFile.mock.calls).toEqual([["a.ts", 3]]);
+  });
+
+  it("are links in lists, tables and quotes too", () => {
+    const el = md("- [a](a.ts)\n\n> [b](b.ts)\n\n| x |\n| --- |\n| [c](c.ts) |", openFile);
+    el.querySelectorAll("a").forEach((a) => fireEvent.click(a));
+    expect(openFile.mock.calls.map(([path]) => path)).toEqual(["a.ts", "b.ts", "c.ts"]);
+  });
+
+  it("are plain text where nothing can show a file", () => {
+    const el = md("see [a.ts](src/a.ts:3)");
+    expect(el.querySelector("a")).toBeNull();
+    expect(el.textContent).toBe("see a.ts");
+  });
+
+  it("keep a web address with a line number a web address", () => {
+    const el = md("[a](https://example.com/a.ts:12) [b](<https://example.com/b c>)", openFile);
+    el.querySelectorAll("a").forEach((a) => fireEvent.click(a));
+    expect(open.mock.calls).toEqual([["https://example.com/a.ts:12"], ["https://example.com/b c"]]);
+    expect(openFile).not.toHaveBeenCalled();
   });
 });
 

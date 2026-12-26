@@ -175,6 +175,20 @@ describe("requests from the server", () => {
     expect(sent()).toEqual([{ id: 4, error: { code: -32601, message: "unhandled server request item/tool/requestUserInput" } }]);
   });
 
+  it('go to the handler of "*" with their name when they have none of their own', async () => {
+    const rpc = await connected();
+    const any = vi.fn((_params: unknown, _id: number | string, method: string) => `any ${method}`);
+    rpc.onServerRequest("*", any);
+    rpc.onServerRequest("known", () => "own");
+    await fromServer({ id: 7, method: "known", params: {} });
+    await fromServer({ id: 8, method: "item/hologram", params: { threadId: "t1" } });
+    expect(any).toHaveBeenCalledExactlyOnceWith({ threadId: "t1" }, 8, "item/hologram");
+    expect(sent()).toEqual([
+      { id: 7, result: "own" },
+      { id: 8, result: "any item/hologram" },
+    ]);
+  });
+
   it("are answered with -32000 when the handler throws", async () => {
     const rpc = await connected();
     rpc.onServerRequest("item/fileChange/requestApproval", () => {

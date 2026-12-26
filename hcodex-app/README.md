@@ -16,16 +16,20 @@ hcodex-app/
 ├── scripts/gen-protocol.mjs generates src/protocol from the installed hcodex (not committed)
 ├── src/lib/rpc.ts           JSON-RPC 2.0 client (requests, notifications, server->client requests)
 ├── src/lib/transport.ts     Tauri bridge in the app, WebSocket in a plain browser (UI dev)
-├── src/lib/store.ts         per-thread state: main thread + sub-agents, items, status, approvals, token usage
+├── src/lib/store.ts         per-thread state: main thread + sub-agents, items, status, questions, notices, token usage
+├── src/lib/questions.ts     reads what the server asks: forms, MCP tool approvals, permissions
 ├── src/lib/models.ts        model catalog across every configured provider
 ├── src/lib/providers.ts     add, edit and remove a provider, set the default (config writes)
-├── src/lib/fs.ts            files through app-server; two paths compared the way the host compares them
+├── src/lib/fs.ts            files through app-server, their encoding and size; two paths compared the way the host compares them
+├── src/lib/openFiles.ts     the files in the editor: read, kept in step with the disk, saved without losing anybody's edit
+├── src/lib/links.ts         which file, and which line, a link in an answer names
+├── src/lib/dialog.ts        questions of the app itself ("Save a.ts?"), drawn by components/Dialog
 ├── src/lib/platform.ts      what differs between Windows and macOS: the shell, the null device
 ├── src/lib/git.ts           workspace diff and file list (`command/exec` running git)
 ├── src/lib/panes.ts         the tabs of the workspace pane and their shortcuts
 └── src/components/
     ├── Sidebar, Sessions    Chat/Code switch, new session, extensions, workspaces or chat history
-    ├── ChatPane             the conversation: messages, one-line activity rows, approvals, composer
+    ├── ChatPane, Approvals  the conversation: messages, one-line activity rows, the server's questions, composer
     ├── ModelPicker, ContextMeter   the model of the next turn; how full the context window is
     ├── RightPane            tabs: Changes, Browser, Files, Tasks, Agents, Terminal, and each open file
     ├── AgentsPane, TasksPane       the session's agents with their transcripts; everything it ran
@@ -39,7 +43,10 @@ Three columns: sidebar, conversation, workspace pane.
 - **Chat / Code** (top of the sidebar). A Code session runs in a workspace folder with
   `workspace-write` and `on-request` approvals. A Chat session runs in `<hcodex home>/chat`
   with a read-only sandbox and approvals off, so it can answer but not change anything; its
-  history is listed by day, and it has no workspace pane. Each mode keeps its own open session.
+  history is listed by day, and it has no workspace pane. Each mode keeps its own open session,
+  and goes back to the model and provider of that session; a mode without one starts on the
+  model chosen last. A session that waits for an answer has a ringed
+  dot in the list, one that works a plain one.
 - **Conversation**. Everything the agent does between two messages sits in one "Thinking ·
   2m 14s" block (the clock runs while it works): one line per step (the thought's first line,
   the command, a tool, a sub-agent) with its own duration, opening to show the detail. Files
@@ -48,18 +55,34 @@ Three columns: sidebar, conversation, workspace pane.
   top of the turn's block with pending / running / done marks (the model only gets the tool
   when `config.toml` has `[tools.update_plan] enabled = true`). The composer holds the model
   picker and the context meter; a click on the meter opens what fills the window. Enter sends,
-  Shift+Enter adds a line.
+  Shift+Enter adds a line. While a request is tried again the reason shows under "Working";
+  warnings of the server stand in the transcript where they came. A link to a file
+  (`src/a.ts:12`, `<path with spaces:12>`) opens it in the editor at that line; a link that is
+  neither a web address nor a file, or that leads out of the workspace, is plain text.
+- **Questions** wait above the composer: a command or file change, an MCP tool that asks to run
+  (with only the lasting grants its request lists), a form or an address of an MCP server (the
+  address opens in the browser on a click, never by itself), questions of the agent, more
+  permissions. What the app cannot show, such as a form with a list in it, is refused, and the
+  transcript says so and why: a request left unanswered would hold the turn up for good.
 - **Workspace pane** (Code only). One strip of tabs, each with a shortcut (Ctrl in place of ⌘
-  on Windows): **Changes** ⇧⌘D is the workspace's uncommitted git diff, re-read when a turn ends
-  and when watched files change; outside a git repository it falls back to the turn's own
-  patch, and when git cannot be asked it says why. **Browser** ⇧⌘B opens a page (a bare port
+  on Windows): **Changes** ⇧⌘D is the workspace's uncommitted git diff, re-read when a turn ends,
+  after each file change or command of an agent, and when watched files change; outside a git
+  repository it falls back to the turn's own patch, and when git cannot be asked it says why. **Browser** ⇧⌘B opens a page (a bare port
   number is a local dev server). **Files** ⇧⌘F is the explorer with search; a file opens as a
   tab of its own with the editor. **Tasks** ⇧⌘T lists every command, tool call and sub-agent
   of the session, running first, with durations and failures. **Agents** ⇧⌘A lists the main
   agent and its sub-agents with their live state; choosing one shows its transcript beside the
   list, with a box to write to it (the message is mail: the agent reads it at its next turn,
-  it is not woken). **Terminal** ⌘J starts a shell on first use and keeps it while hidden.
+  it is not woken). **Terminal** ⌘J starts a shell on first use and keeps it while hidden;
+  on Windows Ctrl+C copies when text is selected and interrupts when none is.
   A chat session shows the Agents view alone.
+- **Editor**. An open file follows the disk (the server is asked to watch it, and it is read
+  again after each step of an agent) until it has edits; then the edits stay, and the tab says
+  that the file changed on disk. Saving compares with what was read and asks before it
+  overwrites somebody else's change. Unsaved edits are never dropped without a question: closing
+  the tab or the window, another folder, a session of another folder, Restart. Files that are
+  not plain UTF-8 (UTF-16, other encodings, zero bytes) open read-only with the reason; a UTF-8
+  byte order mark survives a save; files over 5 MB are not opened.
 - **Extensions** (sidebar). Plugins, Skills and MCP servers are read-only lists of what the
   harness has installed. **Providers** is where a provider is added, edited, removed or made
   the default: a pasted key is stored by the harness in `<hcodex home>/provider-credentials`,
@@ -132,7 +155,13 @@ Windows so far, so treat the first macOS build as a test.
 | `HCODEX_APP_CWD` | the folder the app was started in, see "Which folder it opens"              |
 
 On Windows `~` is `%USERPROFILE%`. When the binary cannot be started the boot screen says
-where it looked and offers Restart.
+where it looked and offers Restart; when it starts but does not answer the handshake within
+30 seconds, the screen shows its log and offers Restart as well.
+
+The page tells the shell whether anything is unsaved. If so the shell keeps the window open and
+the page asks. A page that is broken cannot ask, so a second close within a few seconds closes
+the window whatever the page does. ⌘Q on macOS most likely ends the app without asking the window
+(not tried yet): save first.
 
 ## Protocol types
 
@@ -170,6 +199,9 @@ Without `?cwd=` the page opens the workspace of last time, as a Dock start does.
 ## Notes from the hcodex side
 
 - `thread/list` hides sessions recorded on other providers unless `modelProviders: []` is sent.
+- `thread/list` leaves a new session out until its first message is recorded, so the app asks
+  again then. A session's `updatedAt` stays at its start; `recencyAt` is when it was last used,
+  and the list is ordered and dated by that.
 - `modelProvider/list` omits hcodex's built-in `local-proxy` and reports `openai` as the
   default; the picker therefore asks `model/list` without a provider for the default group.
 - `[agents] default_subagent_model` names a model of the default provider. A session on
@@ -198,7 +230,7 @@ cd src-tauri && cargo test       # the Rust side: which binary and home, the app
 | `tests/store-wiring.test.tsx` | The real store, driven by the notifications an app-server sends |
 | `tests/<Component>.ui.test.tsx` | One file per component, rendered in jsdom: what is shown in each state, what a click or a key sends |
 | `tests/gen-protocol.test.ts` | The type generator's decisions: fresh, regenerate, keep the old types when the binary fails |
-| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the start folder, what a Dock start lacks, stopping the server |
+| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the start folder, what a Dock start lacks, stopping the server, when a close of the window is held back |
 
 A component test starts with `// @vitest-environment jsdom` and imports `render`, `screen`,
 `fireEvent` from `./dom`, which unmounts after each test. Requests are checked on a mocked

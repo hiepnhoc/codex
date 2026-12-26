@@ -286,6 +286,11 @@ describe("what opens under a command or a tool", () => {
     expect(el.classList.contains("muted")).toBe(true);
   });
 
+  it("shows why a tool call failed before what it was given", () => {
+    items = { [ROOT]: [ui(tool("t1", { status: "failed", error: { message: "HTTP 401: hết hạn đăng nhập" }, arguments: { limit: 5 } }))] };
+    expect(body(show().container).textContent).toBe('HTTP 401: hết hạn đăng nhập\n\n{\n  "limit": 5\n}');
+  });
+
   it("shows the arguments of a tool call, indented", () => {
     items = { [ROOT]: [ui(tool("t1", { arguments: { query: "lỗi đăng nhập", limit: 5 } }))] };
     expect(body(show().container).textContent).toBe('{\n  "query": "lỗi đăng nhập",\n  "limit": 5\n}');

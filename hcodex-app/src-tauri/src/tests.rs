@@ -978,3 +978,72 @@ fn server_info_reaches_the_webview_with_the_field_names_it_reads() {
         serde_json::json!({ "codex_bin": "C:/Users/me/.hcodex/bin/hcodex.exe", "codex_home": null, "pid": 4242 })
     );
 }
+
+// ------------------------------------------------------------------ closing the window
+
+fn guard(unsaved: bool) -> CloseGuard {
+    CloseGuard {
+        unsaved,
+        stopped: None,
+    }
+}
+
+#[test]
+fn a_window_with_nothing_unsaved_closes_at_once() {
+    // Also the window of a page that never loaded: it never said it had anything.
+    assert!(!CloseGuard::default().stops(Instant::now()));
+    assert!(!guard(false).stops(Instant::now()));
+}
+
+#[test]
+fn a_window_with_unsaved_edits_stays_for_the_page_to_ask() {
+    assert!(guard(true).stops(Instant::now()));
+}
+
+#[test]
+fn a_second_request_closes_the_window_of_a_page_that_did_not_answer() {
+    let mut close = guard(true);
+    let first = Instant::now();
+    assert!(close.stops(first));
+    assert!(!close.stops(first + Duration::from_secs(2)));
+}
+
+#[test]
+fn a_double_click_on_the_close_button_is_one_request() {
+    let mut close = guard(true);
+    let first = Instant::now();
+    assert!(close.stops(first));
+    assert!(close.stops(first + Duration::from_millis(200)));
+    // The time runs from the first click, so clicking on closes a dead page all the same.
+    assert!(!close.stops(first + Duration::from_millis(600)));
+}
+
+#[test]
+fn a_request_long_after_the_last_one_is_a_first_one_again() {
+    let mut close = guard(true);
+    let first = Instant::now();
+    assert!(close.stops(first));
+    assert!(close.stops(first + Duration::from_secs(60)));
+    assert!(!close.stops(first + Duration::from_secs(62)));
+}
+
+#[test]
+fn a_page_that_heard_the_request_keeps_its_window_until_it_closes_it() {
+    let mut close = guard(true);
+    let first = Instant::now();
+    assert!(close.stops(first));
+    close.heard();
+    // The question is on screen; another click on the close button does not answer it.
+    assert!(close.stops(first + Duration::from_secs(2)));
+    // The page died with the question on screen: it does not hear this one.
+    assert!(!close.stops(first + Duration::from_secs(4)));
+}
+
+#[test]
+fn edits_that_were_saved_meanwhile_stop_nothing() {
+    let mut close = guard(true);
+    let first = Instant::now();
+    assert!(close.stops(first));
+    close.unsaved = false;
+    assert!(!close.stops(first + Duration::from_millis(100)));
+}

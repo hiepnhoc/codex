@@ -13,6 +13,7 @@ vi.mock("../src/lib/store", async () => ({
   useItems: vi.fn(),
   useError: vi.fn(),
   usePlan: vi.fn(),
+  useRetry: vi.fn(),
   messageAgent: vi.fn(),
   interrupt: vi.fn(),
   loadHistory: vi.fn(),
@@ -21,7 +22,8 @@ vi.mock("../src/lib/store", async () => ({
 import { useState } from "react";
 import { act, fireEvent, flush, render, screen } from "./dom";
 import { AgentsPane } from "../src/components/AgentsPane";
-import { agentRows, interrupt, loadHistory, messageAgent, useAgentRows, useError, useItems, usePlan, type Plan, type ThreadMeta, type UiItem } from "../src/lib/store";
+import { useAgentNotes } from "../src/lib/paneMemory";
+import { agentRows, interrupt, loadHistory, messageAgent, useAgentRows, useError, useItems, usePlan, useRetry, type Plan, type ThreadMeta, type UiItem } from "../src/lib/store";
 import type { ThreadItem } from "../src/protocol/v2/ThreadItem";
 
 const NOW = Date.UTC(2026, 11, 25, 3, 0, 0);
@@ -68,7 +70,7 @@ const said = (id: string, text: string): UiItem => ({
   completedAt: null,
 });
 
-const spies = { onSelect: vi.fn<(threadId: string) => void>(), onOpenFile: vi.fn<(path: string) => void>() };
+const spies = { onSelect: vi.fn<(threadId: string) => void>(), onOpenFile: vi.fn<(path: string, line?: number) => void>() };
 
 /** The pane as App holds it: a click on an agent makes it the one shown. */
 function Host({ rootId, first }: { rootId: string | null; first: string | null }) {
@@ -110,6 +112,7 @@ beforeEach(() => {
   vi.mocked(useItems).mockImplementation((id) => (id && items[id]) || []);
   vi.mocked(useError).mockImplementation((id) => (id && errors[id]) || "");
   vi.mocked(usePlan).mockImplementation((id) => (id && plans[id]) || null);
+  vi.mocked(useRetry).mockReturnValue("");
   vi.mocked(messageAgent).mockResolvedValue("mail");
   vi.mocked(loadHistory).mockResolvedValue();
   Element.prototype.scrollTo = vi.fn() as unknown as typeof Element.prototype.scrollTo;
@@ -165,6 +168,26 @@ describe("the list", () => {
     expect(rowOf("/root/a").querySelector(".agent-detail")!.textContent).toBe("running · 5s");
     act(() => void vi.advanceTimersByTime(2_000));
     expect(rowOf("/root/a").querySelector(".agent-detail")!.textContent).toBe("running · 7s");
+  });
+});
+
+describe("the agent's transcript", () => {
+  it("says why its last request is tried again, as the conversation does", () => {
+    sub("a", { state: "running" });
+    vi.mocked(useRetry).mockImplementation((id) => (id === "a" ? "Reconnecting... 1/5\nhết giờ chờ" : ""));
+    show({ agentId: "a" });
+    expect(document.querySelector(".working")).not.toBeNull();
+    expect(document.querySelector(".retry")!.textContent).toBe("Reconnecting... 1/5\nhết giờ chờ");
+  });
+
+  it("opens a file it names at its line, unless there is no place to show one", () => {
+    sub("a", { state: "done" });
+    items.a = [said("m1", "Xem [a.ts](src/a.ts:7).")];
+    const view = render(<AgentsPane rootId={ROOT} agentId="a" onSelect={() => {}} onOpenFile={spies.onOpenFile} />);
+    fireEvent.click(document.querySelector(".msg.assistant a")!);
+    expect(spies.onOpenFile.mock.calls).toEqual([["src/a.ts", 7]]);
+    view.rerender(<AgentsPane rootId={ROOT} agentId="a" onSelect={() => {}} onOpenFile={spies.onOpenFile} links={false} />);
+    expect(document.querySelector(".msg.assistant a")).toBeNull();
   });
 });
 
@@ -371,6 +394,27 @@ describe("messaging an agent", () => {
     fireEvent.click(rowOf("/root/a"));
     expect(box().value).toBe("half a thought");
     expect(document.querySelector(".agent-mail-text")!.textContent).toBe("for a");
+  });
+
+  it("keeps drafts and mail when the pane itself is left, where the one around it holds them", async () => {
+    sub("a", { state: "done" });
+    let shown = true;
+    function Around() {
+      const notes = useAgentNotes();
+      return shown ? <AgentsPane rootId={ROOT} agentId="a" onSelect={() => {}} onOpenFile={() => {}} notes={notes} /> : null;
+    }
+    const view = render(<Around />);
+    type("chạy cả test");
+    fireEvent.click(sendButton());
+    await settle();
+    type("half a thought");
+    shown = false;
+    view.rerender(<Around />);
+    expect(document.querySelector(".agent-composer")).toBeNull();
+    shown = true;
+    view.rerender(<Around />);
+    expect(box().value).toBe("half a thought");
+    expect(document.querySelector(".agent-mail-text")!.textContent).toBe("chạy cả test");
   });
 
   it.each(["closed", "notLoaded"] as const)("cannot message an agent that is %s, and says why", (state) => {

@@ -53,18 +53,23 @@ const SCRIPT = [
   "true",
 ].join("; ");
 
+const TIMEOUT_MS = 15000;
+/** What the server answers for a command it stopped at its time limit; it says nothing else about it. */
+const TIMED_OUT = 124;
+
 export async function workspaceDiff(cwd: string): Promise<WorkspaceDiff> {
   try {
     const r = await rpc.request<CommandExecResponse>("command/exec", {
       command: shCommand(SCRIPT),
       cwd,
-      timeoutMs: 15000,
+      timeoutMs: TIMEOUT_MS,
       outputBytesCap: 2_000_000,
       // Reading the diff must not take the index lock away from the agent's own git commands.
       // What git says is read below, so it is asked to say it in English whatever the
       // machine's language is.
       env: { GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
     });
+    if (r.exitCode === TIMED_OUT) return { kind: "failed", reason: `git was stopped after ${TIMEOUT_MS / 1000} seconds; the repository may be too large to read in one go` };
     if (r.exitCode !== 0) {
       const said = r.stderr.trim();
       // Anything else git or the shell says is a failure worth reading: git is not installed,
@@ -89,9 +94,12 @@ export async function listFiles(cwd: string): Promise<string[]> {
   const r = await rpc.request<CommandExecResponse>("command/exec", {
     command: shCommand(LIST_SCRIPT),
     cwd,
-    timeoutMs: 15000,
+    timeoutMs: TIMEOUT_MS,
     outputBytesCap: 4_000_000,
     env: { GIT_OPTIONAL_LOCKS: "0" },
   });
-  return r.stdout.split("\n").filter(Boolean);
+  const files = r.stdout.split("\n").filter(Boolean);
+  // What was listed by then is worth searching; nothing at all is not an empty workspace.
+  if (r.exitCode === TIMED_OUT && !files.length) throw new Error(`the file list was not ready after ${TIMEOUT_MS / 1000} seconds`);
+  return files;
 }

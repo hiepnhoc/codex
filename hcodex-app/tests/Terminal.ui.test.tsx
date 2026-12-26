@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({
   rpc: { request: vi.fn(), notify: vi.fn(), onNotification: vi.fn(), onServerRequest: vi.fn(), onLog: vi.fn(), onExit: vi.fn() },
 }));
 
 // The shell is chosen when `lib/platform` is imported; here a test picks it.
-const platform = vi.hoisted(() => ({ shell: ["/bin/zsh", "-l"] }));
+const platform = vi.hoisted(() => ({ shell: ["/bin/zsh", "-l"], windows: false }));
 vi.mock("../src/lib/platform", () => ({
+  get isWindows() {
+    return platform.windows;
+  },
   get terminalShell() {
     return platform.shell;
   },
@@ -38,6 +41,9 @@ const xterm = vi.hoisted(() => {
     lines: string[] = [];
     focused = 0;
     disposed = false;
+    /** What is selected in the terminal, and the handler that sees a key before the terminal does. */
+    selected = "";
+    keyHandler: ((e: KeyboardEvent) => boolean) | null = null;
     private listeners = new Set<(data: string) => void>();
     constructor(options: Record<string, unknown>) {
       this.options = { ...options };
@@ -62,6 +68,18 @@ const xterm = vi.hoisted(() => {
     onData(cb: (data: string) => void) {
       this.listeners.add(cb);
       return { dispose: () => this.listeners.delete(cb) };
+    }
+    attachCustomKeyEventHandler(handler: (e: KeyboardEvent) => boolean) {
+      this.keyHandler = handler;
+    }
+    hasSelection() {
+      return this.selected !== "";
+    }
+    getSelection() {
+      return this.selected;
+    }
+    clearSelection() {
+      this.selected = "";
     }
     dispose() {
       this.disposed = true;
@@ -151,6 +169,7 @@ const xtermTheme = (scheme: ColorScheme) => ({
 
 beforeEach(() => {
   platform.shell = ["/bin/zsh", "-l"];
+  platform.windows = false;
   xterm.FakeTerminal.made = [];
   xterm.FakeFit.made = [];
   FakeResizeObserver.made = [];
@@ -360,6 +379,78 @@ describe("Terminal: typing", () => {
     // An unhandled rejection would fail the run.
     await settle();
     expect(calls("process/writeStdin")).toHaveLength(2);
+  });
+});
+
+describe("Terminal: Ctrl+C on Windows", () => {
+  let writeText: ReturnType<typeof vi.fn<(text: string) => Promise<void>>>;
+
+  beforeEach(() => {
+    platform.windows = true;
+    writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  /** A key as xterm hands it over. `sent` is whether the terminal goes on to send it to the shell. */
+  function key(init: KeyboardEventInit, type = "keydown") {
+    const e = new KeyboardEvent(type, { cancelable: true, ...init });
+    return { sent: term().keyHandler!(e), prevented: e.defaultPrevented };
+  }
+
+  it("copies what is selected and does not interrupt", async () => {
+    setup();
+    await settle();
+    term().selected = "lỗi ở dòng 3";
+    expect(key({ key: "c", ctrlKey: true })).toEqual({ sent: false, prevented: true });
+    expect(writeText.mock.calls).toEqual([["lỗi ở dòng 3"]]);
+  });
+
+  it("interrupts when nothing is selected, as the next Ctrl+C after a copy does", async () => {
+    setup();
+    await settle();
+    expect(key({ key: "c", ctrlKey: true })).toEqual({ sent: true, prevented: false });
+    term().selected = "x";
+    key({ key: "c", ctrlKey: true });
+    expect(key({ key: "c", ctrlKey: true }).sent).toBe(true);
+    expect(writeText).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves every other key to the shell, whatever is selected", async () => {
+    setup();
+    await settle();
+    term().selected = "x";
+    for (const init of [
+      { key: "c" },
+      { key: "d", ctrlKey: true },
+      { key: "C", ctrlKey: true, shiftKey: true },
+      { key: "c", ctrlKey: true, altKey: true },
+    ]) {
+      expect(key(init)).toEqual({ sent: true, prevented: false });
+    }
+    // The key coming up again is not a second press.
+    expect(key({ key: "c", ctrlKey: true }, "keyup").sent).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(term().selected).toBe("x");
+  });
+
+  it("does not interrupt either when the clipboard refuses", async () => {
+    writeText.mockRejectedValue(new Error("denied"));
+    setup();
+    await settle();
+    term().selected = "x";
+    expect(key({ key: "c", ctrlKey: true }).sent).toBe(false);
+    await settle();
+  });
+
+  it("is only the shell's on macOS, which copies with another key", async () => {
+    platform.windows = false;
+    setup();
+    await settle();
+    expect(term().keyHandler).toBeNull();
   });
 });
 

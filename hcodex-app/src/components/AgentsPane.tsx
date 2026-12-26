@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useAgentNotes, type AgentNotes, type Mail, type Memory } from "../lib/paneMemory";
 import {
   agentLabel,
   interrupt,
@@ -9,6 +10,7 @@ import {
   useError,
   useItems,
   usePlan,
+  useRetry,
   type AgentRow,
   type AgentState,
 } from "../lib/store";
@@ -21,7 +23,11 @@ type Props = {
   /** The sub-agent to show; null, or one that is gone, shows the first that is working. */
   agentId: string | null;
   onSelect: (threadId: string) => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
+  /** Whether a file an answer names opens; see `Transcript`. */
+  links?: boolean;
+  /** Kept by the pane around this one; without it the notes last as long as the pane is shown. */
+  notes?: Memory<AgentNotes>;
 };
 
 const STATE_WORD: Record<AgentState, string> = {
@@ -44,16 +50,13 @@ export function detail(row: AgentRow, now: number): string {
 
 const isActive = (r: AgentRow) => r.state === "running" || r.state === "waiting";
 
-/** Mail the user sent to an agent. The server does not echo it, so the pane keeps it itself. */
-type Mail = { text: string; at: number; working: boolean };
-
 /** The sub-agents of the session: who they are and how they are doing, and one of them in full. */
-export function AgentsPane({ rootId, agentId, onSelect, onOpenFile }: Props) {
+export function AgentsPane({ rootId, agentId, onSelect, onOpenFile, links, notes }: Props) {
   const rows = useAgentRows(rootId).filter((r) => r.depth > 0);
   const now = useNow(rows.some(isActive));
-  // Kept here, by agent: looking at another agent and coming back loses neither.
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [mail, setMail] = useState<Record<string, Mail[]>>({});
+  // By agent: looking at another agent and coming back loses neither.
+  const own = useAgentNotes();
+  const [{ drafts, mail }, setNotes] = notes ?? own;
   // Without a choice the pane picks an agent once and stays on it; following whichever agent
   // is working would swap the transcript under the reader.
   const picked = useRef<string | null>(null);
@@ -120,11 +123,12 @@ export function AgentsPane({ rootId, agentId, onSelect, onOpenFile }: Props) {
         agent={shown}
         now={now}
         draft={drafts[shown.id] ?? ""}
-        setDraft={(text) => setDrafts((d) => ({ ...d, [shown.id]: text }))}
+        setDraft={(text) => setNotes((n) => ({ ...n, drafts: { ...n.drafts, [shown.id]: text } }))}
         mail={mail[shown.id] ?? NO_MAIL}
-        addMail={(m) => setMail((all) => ({ ...all, [shown.id]: [...(all[shown.id] ?? []), m] }))}
+        addMail={(m) => setNotes((n) => ({ ...n, mail: { ...n.mail, [shown.id]: [...(n.mail[shown.id] ?? []), m] } }))}
         onSelect={onSelect}
         onOpenFile={onOpenFile}
+        links={links}
       />
       </div>
     </div>
@@ -141,12 +145,14 @@ type ViewProps = {
   mail: Mail[];
   addMail: (m: Mail) => void;
   onSelect: (threadId: string) => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
+  links?: boolean;
 };
 
-function AgentView({ agent, now, draft, setDraft, mail, addMail, onSelect, onOpenFile }: ViewProps) {
+function AgentView({ agent, now, draft, setDraft, mail, addMail, onSelect, onOpenFile, links }: ViewProps) {
   const items = useItems(agent.id);
   const error = useError(agent.id);
+  const retry = useRetry(agent.id);
   const planRaw = usePlan(agent.id);
   const plan = planRaw && agent.turnId && planRaw.turnId === agent.turnId ? planRaw : null;
   const [busy, setBusy] = useState(false);
@@ -205,7 +211,7 @@ function AgentView({ agent, now, draft, setDraft, mail, addMail, onSelect, onOpe
       <div className="items" ref={listRef}>
         <div className="items-inner">
           {items.length === 0 && mail.length === 0 && <div className="muted small">Nothing from this agent yet.</div>}
-          <Transcript items={items} running={agent.state === "running"} plan={plan} onOpenFile={onOpenFile} onOpenAgent={onSelect} />
+          <Transcript items={items} running={agent.state === "running"} plan={plan} retry={retry} links={links} onOpenFile={onOpenFile} onOpenAgent={onSelect} />
           {mail.map((m) => (
             <div key={m.at} className="agent-mail">
               <div className="agent-mail-text">{m.text}</div>

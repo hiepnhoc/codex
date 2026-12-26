@@ -42,6 +42,49 @@ export async function readFile(path: string): Promise<string> {
   return b64ToText(res.dataBase64);
 }
 
+/** A larger file is not opened: the editor and the line it would travel in both choke on it. */
+export const MAX_FILE_BYTES = 5 * 1024 * 1024;
+
+/** `readOnly` says why the app must not write the file back; null when it may. */
+export type TextFile = { text: string; bom: boolean; readOnly: string | null };
+
+const startsWith = (bytes: Uint8Array, ...head: number[]) => head.every((b, i) => bytes[i] === b);
+
+/**
+ * The text of a file, and whether saving that text gives the same file back. Anything that is
+ * not plain UTF-8 can be looked at only: written back, every byte the text does not stand for
+ * would be lost.
+ */
+export function decodeFile(bytes: Uint8Array): TextFile {
+  const utf16 = startsWith(bytes, 0xff, 0xfe) ? "utf-16le" : startsWith(bytes, 0xfe, 0xff) ? "utf-16be" : null;
+  if (utf16) return { text: new TextDecoder(utf16).decode(bytes), bom: false, readOnly: "It is UTF-16 text, which the app shows but cannot save." };
+  const bom = startsWith(bytes, 0xef, 0xbb, 0xbf);
+  // Takes the mark away, as an editor should not show it.
+  if (bytes.includes(0)) return { text: new TextDecoder().decode(bytes), bom, readOnly: "It is a binary file: it has zero bytes in it." };
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bom, readOnly: null };
+  } catch {
+    return { text: new TextDecoder().decode(bytes), bom, readOnly: "It is not UTF-8 text: what cannot be read is shown as \uFFFD." };
+  }
+}
+
+const megabytes = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+/** Reads a file for the editor. Rejects with a reason a person can read. */
+export async function readTextFile(path: string, limit = MAX_FILE_BYTES): Promise<TextFile> {
+  const tooLarge = (size: number) => new Error(`it is ${megabytes(size)} large, and the app opens files of up to ${megabytes(limit)}`);
+  if (limit !== Infinity) {
+    // Asked first, so that a huge file does not travel here only to be turned away.
+    const meta = await rpc.request<FsGetMetadataResponse>("fs/getMetadata", { path }).catch(() => null);
+    if (meta?.isDirectory) throw new Error("it is a folder");
+    if (meta?.sizeBytes != null && meta.sizeBytes > limit) throw tooLarge(meta.sizeBytes);
+  }
+  const bytes = b64ToBytes((await rpc.request<FsReadFileResponse>("fs/readFile", { path })).dataBase64);
+  // An older server does not say how large a file is.
+  if (bytes.length > limit) throw tooLarge(bytes.length);
+  return decodeFile(bytes);
+}
+
 export async function writeFile(path: string, text: string): Promise<void> {
   await rpc.request("fs/writeFile", { path, dataBase64: textToB64(text) });
 }

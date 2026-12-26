@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/lib/rpc", () => ({ rpc: { request: vi.fn() } }));
 
-import { b64ToBytes, b64ToText, basename, dirname, isAbsolute, join, languageFor, pathKey, readDir, readFile, rememberWorkspace, resolveIn, samePath, startFolder, textToB64, writeFile } from "../src/lib/fs";
+import { MAX_FILE_BYTES, b64ToBytes, b64ToText, basename, decodeFile, dirname, isAbsolute, join, languageFor, pathKey, readDir, readFile, readTextFile, rememberWorkspace, resolveIn, samePath, startFolder, textToB64, writeFile } from "../src/lib/fs";
 import { rpc } from "../src/lib/rpc";
 
 const request = vi.mocked(rpc.request);
@@ -188,6 +188,97 @@ describe("readFile", () => {
     request.mockResolvedValue({ dataBase64: "eGluIGNow6Bv" });
     await expect(readFile("/work/hello.txt")).resolves.toBe("xin chào");
     expect(request).toHaveBeenCalledWith("fs/readFile", { path: "/work/hello.txt" });
+  });
+});
+
+const bytes = (...b: number[]) => new Uint8Array(b);
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
+describe("decodeFile", () => {
+  it.each(["", "xin chào\r\nthế giới\n", "日本語 🚀", "\ta\u0001b"])("takes plain UTF-8 as it is, to be saved again: %j", (text) => {
+    expect(decodeFile(utf8(text))).toEqual({ text, bom: false, readOnly: null });
+  });
+
+  it("keeps the UTF-8 mark out of the text, and says that there was one", () => {
+    expect(decodeFile(bytes(0xef, 0xbb, 0xbf, ...utf8("chào")))).toEqual({ text: "chào", bom: true, readOnly: null });
+  });
+
+  it.each([
+    ["little-endian", bytes(0xff, 0xfe, 0x41, 0x00, 0xbf, 0x1e)],
+    ["big-endian", bytes(0xfe, 0xff, 0x00, 0x41, 0x1e, 0xbf)],
+  ])("shows UTF-16 with its mark (%s), and does not let it be saved", (_, file) => {
+    expect(decodeFile(file)).toEqual({ text: "Aế", bom: false, readOnly: expect.stringContaining("UTF-16") });
+  });
+
+  it("does not let a file in another encoding be saved: what cannot be read would be lost", () => {
+    // "chào" in Windows-1258.
+    const file = decodeFile(bytes(0x63, 0x68, 0xe0, 0x6f));
+    expect(file.readOnly).toContain("not UTF-8");
+    expect(file.text).toBe("ch\uFFFDo");
+  });
+
+  it("does not let a file with zero bytes be saved, even where it is valid UTF-8", () => {
+    expect(decodeFile(bytes(0x61, 0x00, 0x62)).readOnly).toContain("binary");
+  });
+});
+
+describe("readTextFile", () => {
+  /** A server with one file; `meta` is what it says about it. */
+  const serve = (content: Uint8Array, meta: () => unknown = () => ({ isDirectory: false, sizeBytes: content.length })) => {
+    let binary = "";
+    content.forEach((b) => (binary += String.fromCharCode(b)));
+    request.mockImplementation((async (method: string) => (method === "fs/getMetadata" ? meta() : { dataBase64: btoa(binary) })) as typeof rpc.request);
+  };
+  const methods = () => request.mock.calls.map(([m]) => m);
+
+  it("reads a file, after asking how large it is", async () => {
+    serve(utf8("xin chào"));
+    expect(await readTextFile("C:\\work\\a.txt")).toEqual({ text: "xin chào", bom: false, readOnly: null });
+    expect(request.mock.calls).toEqual([
+      ["fs/getMetadata", { path: "C:\\work\\a.txt" }],
+      ["fs/readFile", { path: "C:\\work\\a.txt" }],
+    ]);
+  });
+
+  it("opens files of up to 5 MB", () => {
+    expect(MAX_FILE_BYTES).toBe(5 * 1024 * 1024);
+  });
+
+  it("turns a larger file away by its size, without reading it", async () => {
+    serve(utf8("x"), () => ({ isDirectory: false, sizeBytes: 7 * 1024 * 1024 }));
+    await expect(readTextFile("/work/big.log")).rejects.toThrow("it is 7.0 MB large, and the app opens files of up to 5.0 MB");
+    expect(methods()).toEqual(["fs/getMetadata"]);
+  });
+
+  it.each([
+    ["does not say how large it is", () => ({ isDirectory: false })],
+    ["says it does not know", () => ({ isDirectory: false, sizeBytes: null })],
+    [
+      "does not answer that question",
+      () => {
+        throw new Error("unknown method");
+      },
+    ],
+  ])("turns it away once it is read when the server %s", async (_, meta) => {
+    serve(utf8("0123456789"), meta);
+    await expect(readTextFile("/work/a.log", 9)).rejects.toThrow("large, and the app opens files of up to");
+    await expect(readTextFile("/work/a.log", 10)).resolves.toMatchObject({ text: "0123456789" });
+  });
+
+  it("says that a folder is one", async () => {
+    serve(utf8(""), () => ({ isDirectory: true, sizeBytes: 0 }));
+    await expect(readTextFile("/work/src")).rejects.toThrow("it is a folder");
+  });
+
+  it("lets the server's own reason reach the caller", async () => {
+    request.mockRejectedValue(new Error("fs/readFile: file not found"));
+    await expect(readTextFile("/work/gone.ts")).rejects.toThrow("file not found");
+  });
+
+  it("reads a file of any size when no limit is wanted, and asks nothing first", async () => {
+    serve(utf8("x"), () => ({ isDirectory: false, sizeBytes: 9e9 }));
+    await expect(readTextFile("/work/a.log", Infinity)).resolves.toMatchObject({ text: "x" });
+    expect(methods()).toEqual(["fs/readFile"]);
   });
 });
 

@@ -448,6 +448,14 @@ describe("FuseboxAccounts: an account's row", () => {
     expect(gauges.map((g) => g.querySelector("[role='img']")!.getAttribute("aria-label"))).toEqual(["42 percent used", "5 percent used"]);
   });
 
+  it("leaves the other limits to the details when there is a single time window", async () => {
+    await setup([account({ quota: quota([{ name: "Weekly", used: 4.5, resets_at: null }], [limit({ id: "credits", name: "Credits", used: 3, limit: 10 })]) })]);
+    const gauges = () => Array.from(row().querySelectorAll(".account-gauges .gauge")).map((g) => g.getAttribute("title"));
+    expect(gauges()).toEqual(["Weekly: 4.5%"]);
+    expand();
+    expect(Array.from(detail()!.querySelectorAll(".usage-line .mono")).map((n) => n.textContent)).toEqual(["4.5%", "3 of 10"]);
+  });
+
   it("shows the other limits that have a share when there are no time windows", async () => {
     await setup([
       account({

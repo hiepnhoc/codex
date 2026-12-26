@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { rpc } from "./lib/rpc";
 import { transport } from "./lib/transport";
-import { dirname, join, readFile, rememberWorkspace, samePath, startFolder } from "./lib/fs";
+import { askUser } from "./lib/dialog";
+import { basename, dirname, join, rememberWorkspace, resolveIn, samePath, startFolder } from "./lib/fs";
 import { locateGitBash } from "./lib/git";
 import { loadCatalog, type Catalog } from "./lib/models";
 import { addPane, closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, savePanes, type PaneKind } from "./lib/panes";
+import { fileNames, isDirty, patchFile, readOpenFile, saveFile, type OpenFile } from "./lib/openFiles";
 import { isWindows } from "./lib/platform";
-import { resumeThread, useAgentRows, useDiff, useThread, wireStore, type ModelChoice, type SessionKind } from "./lib/store";
+import { resumeThread, useAgentRows, useDiff, useHasItems, useThread, wireStore, type ModelChoice, type SessionKind } from "./lib/store";
 import type { Thread } from "./protocol/v2/Thread";
-import type { OpenFile } from "./components/Editor";
 import { ChatPane } from "./components/ChatPane";
+import { DialogHost } from "./components/Dialog";
 import { Logo } from "./components/Icon";
 import { Pages } from "./components/Pages";
 import { Resizer, clamp, useStoredWidth } from "./components/Resizer";
@@ -20,7 +22,14 @@ import "./app.css";
 type Boot = "booting" | "ready" | "error";
 
 const EMPTY_CATALOG: Catalog = { defaultChoice: { provider: "", model: "" }, providers: [] };
-const NO_ROOTS: Record<SessionKind, string | null> = { chat: null, code: null };
+/** The open thread of a mode. `seat` goes up whenever the user puts another session there. */
+type Root = { id: string | null; seat: number };
+const NO_ROOTS: Record<SessionKind, Root> = { chat: { id: null, seat: 0 }, code: { id: null, seat: 0 } };
+
+/** The server answers `initialize` at once; after this long it is not going to. */
+const START_PATIENCE_MS = 30_000;
+/** Numbers the lines asked for by links, so the same line can be gone to twice. */
+let reveals = 0;
 
 const SIDE_DEFAULT = 252;
 const SIDE_MIN = 200;
@@ -32,7 +41,9 @@ const rightDefault = () => Math.round(window.innerWidth * 0.42);
 export default function App() {
   const [boot, setBoot] = useState<Boot>("booting");
   const [bootMsg, setBootMsg] = useState("starting app-server…");
-  /** Why the last thing asked of the sidebar failed. Shown at its foot until the next thing is asked. */
+  /** The server has started and says nothing. */
+  const [silent, setSilent] = useState(false);
+  /** Why the last thing asked for (a session, a file) failed. Shown at the foot of the sidebar until the next thing is asked. */
   const [notice, setNotice] = useState("");
   const [kind, setKind] = useState<SessionKind>("code");
   /** Workspace of Code sessions. */
@@ -57,20 +68,24 @@ export default function App() {
   const [sideWidth, setSideWidth] = useStoredWidth("hcodex.sideWidth", SIDE_DEFAULT);
   const [rightWidth, setRightWidth] = useStoredWidth("hcodex.rightWidth", rightDefault());
 
-  const rootId = roots[kind];
+  const { id: rootId, seat } = roots[kind];
   const root = useThread(rootId);
-  const turnDiff = useDiff(roots.code);
+  const turnDiff = useDiff(roots.code.id);
   /** A chat session has no workspace; its side pane only exists to list sub-agents. */
   const hasAgents = useAgentRows(rootId).length > 1;
   const sessionCwd = kind === "chat" ? chatDir : cwd;
 
   useEffect(() => {
     let cancelled = false;
+    let patience: ReturnType<typeof setTimeout> | undefined;
     (async () => {
       try {
         const info = await rpc.start();
         setBootMsg(`pid ${info.pid} · ${info.codex_bin}`);
+        if (!cancelled) patience = setTimeout(() => setSilent(true), START_PATIENCE_MS);
         const init = await rpc.initialize({ name: "hcodex-app", title: "hcodex", version: "0.1.0" });
+        clearTimeout(patience);
+        setSilent(false);
         wireStore();
         // Windows: the Changes tab and the file search run git through Git for Windows' bash.
         await locateGitBash(dirname(String(init.codexHome)));
@@ -86,6 +101,7 @@ export default function App() {
         setChoice(cat.defaultChoice);
         setBoot("ready");
       } catch (e) {
+        clearTimeout(patience);
         console.error("boot failed:", e);
         setBoot("error");
         setBootMsg(String(e));
@@ -98,27 +114,132 @@ export default function App() {
     });
     return () => {
       cancelled = true;
+      clearTimeout(patience);
       offLog();
       offExit();
     };
   }, []);
 
+  // For answers that come late: what is open by then, not what was when they were asked for.
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+
   const openFile = useCallback(
-    async (path: string) => {
-      if (!files.some((t) => t.path === path)) {
+    async (asked: string, line?: number) => {
+      // As the tree writes it: a patch and a link name the same file in other ways, and one
+      // file open twice would be saved twice, the second time over the first.
+      const path = resolveIn(cwd, asked);
+      if (!filesRef.current.some((f) => samePath(f.path, path))) {
         try {
-          const content = await readFile(path);
-          setFiles((prev) => (prev.some((t) => t.path === path) ? prev : [...prev, { path, content, saved: content }]));
+          const file = await readOpenFile(path);
+          // It was a file of the workspace that is not open any more.
+          if (!samePath(cwdRef.current, cwd)) return;
+          setFiles((prev) => (prev.some((f) => samePath(f.path, path)) ? prev : [...prev, file]));
         } catch (e) {
           console.warn("open failed:", e);
+          setNotice(`could not open ${basename(path)}: ${e instanceof Error ? e.message : e}`);
           return;
         }
       }
+      setNotice("");
+      if (line != null) setFiles((prev) => patchFile(prev, path, (f) => ({ ...f, reveal: { line, seq: ++reveals } })));
       setPanes((p) => openFilePane(p, path));
       setRightOpen(true);
     },
-    [files],
+    [cwd],
   );
+
+  /**
+   * Asks what to do with unsaved files before `losing` closes them. True when nothing is left
+   * to lose: there was nothing, it was saved, or the user gave it up.
+   */
+  const letGo = useCallback(async (list: OpenFile[], losing: string): Promise<boolean> => {
+    const unsaved = list.filter(isDirty);
+    if (!unsaved.length) return true;
+    const one = unsaved.length === 1;
+    const answer = await askUser({
+      title: one ? `Save ${basename(unsaved[0].path)}?` : `Save ${unsaved.length} files?`,
+      text: `${one ? "It has" : `${fileNames(unsaved)} have`} edits that are not saved. ${losing} drops them.`,
+      choices: [
+        { id: "drop", label: "Don't save", tone: "danger" },
+        { id: "save", label: one ? "Save" : "Save all", tone: "primary" },
+      ],
+    });
+    if (answer === "drop") return true;
+    if (answer !== "save") return false;
+    for (const file of unsaved) {
+      try {
+        const patch = await saveFile(file);
+        // Called off at a conflict.
+        if (!patch) return false;
+        setFiles((now) => patchFile(now, file.path, patch));
+      } catch (e) {
+        setNotice(`could not save ${basename(file.path)}: ${e instanceof Error ? e.message : e}`);
+        return false;
+      }
+    }
+    return true;
+  }, []);
+
+  /** The user has agreed to lose what is unsaved: the page must not ask again while it is left. */
+  const leaving = useRef(false);
+  const unsaved = files.some(isDirty);
+  useEffect(() => {
+    transport.setUnsaved(unsaved);
+    if (!unsaved) return;
+    // The page being loaded again or, in a browser, its tab being closed.
+    const onLeave = (e: BeforeUnloadEvent) => {
+      if (!leaving.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onLeave);
+    return () => window.removeEventListener("beforeunload", onLeave);
+  }, [unsaved]);
+
+  // The window was closed and stayed open, because something is unsaved.
+  const closing = useRef(false);
+  useEffect(
+    () =>
+      transport.onCloseRequest(async () => {
+        if (closing.current) return;
+        closing.current = true;
+        try {
+          if (!(await letGo(filesRef.current, "Closing the window"))) return;
+          leaving.current = true;
+          transport.closeWindow();
+        } finally {
+          closing.current = false;
+        }
+      }),
+    [letGo],
+  );
+
+  /** Loads the page again, which starts the server again; in the app that also stops the old one. */
+  const restart = useCallback(async () => {
+    const lost = filesRef.current.filter(isDirty);
+    // Without a server nothing can be saved, but the text can still be taken elsewhere.
+    let copied = false;
+    while (lost.length) {
+      const answer = await askUser({
+        title: "Restart with unsaved edits?",
+        text: `${fileNames(lost)} ${lost.length === 1 ? "has" : "have"} edits that are not saved, and hcodex is not there to save them. Restarting drops them.`,
+        choices: [
+          { id: "copy", label: copied ? "Copied" : "Copy the text" },
+          { id: "restart", label: "Restart", tone: "danger" },
+        ],
+      });
+      if (answer == null) return;
+      if (answer === "restart") break;
+      const text = lost.length === 1 ? lost[0].content : lost.map((f) => `===== ${f.path} =====\n${f.content}`).join("\n");
+      copied = await navigator.clipboard.writeText(text).then(
+        () => true,
+        () => false,
+      );
+    }
+    leaving.current = true;
+    window.location.reload();
+  }, []);
 
   useEffect(() => savePanes(panes), [panes]);
 
@@ -154,11 +275,19 @@ export default function App() {
 
   const panesRef = useRef(panes);
   panesRef.current = panes;
-  const closeTab = useCallback((id: string) => {
-    const tab = panesRef.current.tabs.find((t) => t.id === id);
-    if (tab?.kind === "file") setFiles((f) => f.filter((x) => x.path !== tab.path));
-    setPanes((p) => closePane(p, id));
-  }, []);
+  const closeTab = useCallback(
+    (id: string) => {
+      const tab = panesRef.current.tabs.find((t) => t.id === id);
+      const close = () => {
+        if (tab?.kind === "file") setFiles((f) => f.filter((x) => !samePath(x.path, tab.path)));
+        setPanes((p) => closePane(p, id));
+      };
+      const losing = tab?.kind === "file" ? filesRef.current.filter((f) => samePath(f.path, tab.path) && isDirty(f)) : [];
+      if (!losing.length) close();
+      else void letGo(losing, "Closing the tab").then((ok) => ok && close());
+    },
+    [letGo],
+  );
 
   // The shortcut of a pane (`PANE_KINDS`: ⇧⌘D, ⇧⌘B, ⇧⌘F, ⇧⌘T, ⇧⌘A, ⌘J; Ctrl in place of ⌘ on
   // Windows) brings it forward; a shortcut reuses the terminal or page already open.
@@ -196,62 +325,122 @@ export default function App() {
     wasRunning.current = running;
   }, [rootState]);
 
+  // And when a new session gets its first message. The server lists a session only from then on,
+  // so the list `setRoot` asked for at the start did not have it yet.
+  const begun = useHasItems(rootId);
+  const blank = useRef<string | null>(null);
+  useEffect(() => {
+    if (begun && blank.current === rootId) setSessionsKey((k) => k + 1);
+    blank.current = begun ? null : rootId;
+  }, [rootId, begun]);
+
+  // The seats as of now, for a thread whose start is answered late.
+  const seats = useRef<Record<SessionKind, number>>({ chat: 0, code: 0 });
   const setRoot = useCallback((k: SessionKind, id: string | null) => {
-    setRoots((r) => ({ ...r, [k]: id }));
+    const taken = ++seats.current[k];
+    setRoots((r) => ({ ...r, [k]: { id, seat: taken } }));
     setAgentId(null);
     if (id) setSessionsKey((n) => n + 1);
   }, []);
 
-  const switchKind = useCallback((k: SessionKind) => {
-    setNotice("");
-    setKind(k);
+  /**
+   * The thread a message made for the session it was sent in. The user may have gone to another
+   * session or workspace before the server answered: then the thread is only in the list, and
+   * the answer is false.
+   */
+  const adoptRoot = useCallback((k: SessionKind, from: number, id: string | null): boolean => {
+    setSessionsKey((n) => (id ? n + 1 : n));
+    if (seats.current[k] !== from) return false;
+    setRoots((r) => ({ ...r, [k]: { id, seat: from } }));
     setAgentId(null);
-    setPage(null);
+    return true;
+  }, []);
+
+  /** Goes up with everything that decides which session is in view: a session that is still being opened is then late. */
+  const going = useRef(0);
+
+  /** The model each mode was left on. */
+  const left = useRef<Partial<Record<SessionKind, ModelChoice>>>({});
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
+  const kindRef = useRef(kind);
+  kindRef.current = kind;
+  const goTo = useCallback((k: SessionKind) => {
+    if (k !== kindRef.current) left.current[kindRef.current] = choiceRef.current;
+    setKind(k);
+  }, []);
+
+  const switchKind = useCallback(
+    (k: SessionKind) => {
+      going.current++;
+      setNotice("");
+      // An open session goes on where it was; a mode without one takes the choice made last.
+      const back = left.current[k];
+      if (k !== kindRef.current && roots[k].id && back) setChoice(back);
+      goTo(k);
+      setAgentId(null);
+      setPage(null);
+    },
+    [roots, goTo],
+  );
+
+  /** Make `dir` the workspace of the pane: the files of the one before are closed. */
+  const moveTo = useCallback((dir: string) => {
+    setCwd(dir);
+    setFiles([]);
+    setPanes(closeFilePanes);
   }, []);
 
   /** Make `dir` the workspace; a different folder starts with no open session or files. */
   const switchWorkspace = useCallback(
     (dir: string) => {
+      going.current++;
       setNotice("");
       setPage(null);
       if (!dir || samePath(dir, cwd)) return;
-      setCwd(dir);
-      setFiles([]);
-      setPanes(closeFilePanes);
-      setRoot("code", null);
+      const move = () => {
+        moveTo(dir);
+        setRoot("code", null);
+      };
+      if (!filesRef.current.some(isDirty)) move();
+      else void letGo(filesRef.current, "Opening another folder").then((ok) => ok && move());
     },
-    [cwd, setRoot],
+    [cwd, letGo, moveTo, setRoot],
   );
 
   const openSession = useCallback(
     async (t: Thread) => {
+      const mine = ++going.current;
+      const late = () => mine !== going.current;
       // The server writes a folder its own way (`C:\Users\me\.hcodex\chat`), not the app's.
       const k: SessionKind = samePath(t.cwd, chatDir) ? "chat" : "code";
+      const moves = k === "code" && !samePath(t.cwd, cwd);
       setNotice("");
+      if (moves && !(await letGo(filesRef.current, "Opening a session of another folder"))) return;
+      if (late()) return;
       try {
         const id = await resumeThread(t.id, k);
+        // Another one was clicked while this one was read: that is the one to show.
+        if (late()) return;
         // Only now: a session that did not open leaves the workspace and its open files alone.
-        if (k === "code" && !samePath(t.cwd, cwd)) {
-          setCwd(t.cwd);
-          setFiles([]);
-          setPanes(closeFilePanes);
-        }
-        setKind(k);
+        if (moves) moveTo(t.cwd);
+        goTo(k);
         setPage(null);
         setRoot(k, id);
         // Keep the thread on the provider and model it was recorded with.
         if (t.modelProvider) setChoice({ provider: t.modelProvider, model: t.model ?? "" });
       } catch (e) {
-        setNotice(`open session failed: ${e}`);
+        if (!late()) setNotice(`open session failed: ${e}`);
       }
     },
-    [chatDir, cwd, setRoot],
+    [chatDir, cwd, goTo, letGo, moveTo, setRoot],
   );
 
   /** The default provider moved while a session was open: the next new session starts on it. */
   const defaultMoved = useRef(false);
 
   const newSession = useCallback(() => {
+    going.current++;
     setNotice("");
     setPage(null);
     setRoot(kind, null);
@@ -277,7 +466,12 @@ export default function App() {
         const follow = moved && !open.current;
         if (moved && open.current) defaultMoved.current = true;
         // A provider that was removed can run nothing, open session or not.
-        setChoice((c) => (follow || !cat.providers.some((p) => p.id === c.provider) ? cat.defaultChoice : c));
+        const gone = (c: ModelChoice) => !cat.providers.some((p) => p.id === c.provider);
+        setChoice((c) => (follow || gone(c) ? cat.defaultChoice : c));
+        for (const k of ["chat", "code"] as const) {
+          const c = left.current[k];
+          if (c && gone(c)) left.current[k] = cat.defaultChoice;
+        }
       },
       (e) => console.warn("catalog reload:", e),
     );
@@ -290,13 +484,22 @@ export default function App() {
           <Logo size={24} /> hcodex
         </div>
         <div className="mono small muted">{bootMsg}</div>
-        {boot === "error" && <pre className="mono tiny logs-pre">{logs.slice(-30).join("\n")}</pre>}
-        {boot === "error" && (
-          // Loading the page again starts the server again; in the app that also stops the old one.
-          <button className="primary" onClick={() => window.location.reload()}>
-            Restart
-          </button>
+        {/* A file that could not be saved before the window closes, as the server is gone. */}
+        {notice && (
+          <div className="error small" role="alert">
+            {notice}
+          </div>
         )}
+        {boot === "booting" && silent && <div className="small">hcodex started but has not answered for {START_PATIENCE_MS / 1000} seconds.</div>}
+        {(boot === "error" || silent) && (
+          <>
+            <pre className="mono tiny logs-pre">{logs.slice(-30).join("\n")}</pre>
+            <button className="primary" onClick={restart}>
+              Restart
+            </button>
+          </>
+        )}
+        <DialogHost />
       </div>
     );
   }
@@ -338,7 +541,7 @@ export default function App() {
             choice={choice}
             onChoice={setChoice}
             rootId={rootId}
-            onRootChange={(id) => setRoot(kind, id)}
+            onRootChange={(id) => adoptRoot(kind, seat, id)}
             onOpenFile={openFile}
             onOpenAgent={openAgent}
             rightOpen={rightOpen}
@@ -372,6 +575,7 @@ export default function App() {
           onSelectAgent={openAgent}
         />
       </div>
+      <DialogHost />
     </div>
   );
 }

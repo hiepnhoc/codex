@@ -144,6 +144,16 @@ describe("in a browser (no Tauri shell)", () => {
     expect(await transport.defaultCwd()).toBe("");
   });
 
+  it("has no window to hold open or close: the browser asks by itself", async () => {
+    browser();
+    const { transport } = await load();
+    const asked = vi.fn();
+    transport.setUnsaved(true);
+    transport.onCloseRequest(asked)();
+    transport.closeWindow();
+    expect(asked).not.toHaveBeenCalled();
+  });
+
   it("has nowhere to write the frontend log, and does not mind", async () => {
     browser();
     const { transport } = await load();
@@ -230,6 +240,39 @@ describe("in the desktop app (Tauri shell)", () => {
     invoke.mockResolvedValue("C:/Users/me/projects");
     expect(await transport.defaultCwd()).toBe("C:/Users/me/projects");
     expect(invoke).toHaveBeenCalledExactlyOnceWith("default_cwd");
+  });
+
+  it("tells the window whether anything is unsaved, and closes it on request", async () => {
+    const { transport } = await desktop();
+    transport.setUnsaved(true);
+    transport.setUnsaved(false);
+    transport.closeWindow();
+    expect(invoke.mock.calls).toEqual([["set_unsaved", { unsaved: true }], ["set_unsaved", { unsaved: false }], ["close_window"]]);
+  });
+
+  // The window closes at the second try when nobody answers the first.
+  it("tells the window that a close was heard before the page asks the user", async () => {
+    const { transport } = await desktop();
+    const asked = vi.fn();
+    const off = transport.onCloseRequest(asked);
+    listeners["close-requested"]({ payload: "" });
+    expect(invoke.mock.calls).toEqual([["close_heard"]]);
+    expect(asked).toHaveBeenCalledOnce();
+    off();
+    await new Promise((done) => setTimeout(done));
+    expect(unlistened).toEqual(["close-requested"]);
+  });
+
+  it("does not mind an older shell that knows nothing of this", async () => {
+    const { transport } = await desktop();
+    invoke.mockRejectedValue("unknown command");
+    transport.onCloseRequest(() => {});
+    expect(() => {
+      transport.setUnsaved(true);
+      transport.closeWindow();
+      listeners["close-requested"]({ payload: "" });
+    }).not.toThrow();
+    await new Promise((done) => setTimeout(done));
   });
 
   it("writes the frontend log through the backend, and swallows a failure to do so", async () => {

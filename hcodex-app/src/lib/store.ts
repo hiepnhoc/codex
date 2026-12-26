@@ -12,6 +12,8 @@
  */
 import { useMemo, useSyncExternalStore } from "react";
 import { rpc } from "./rpc";
+import { cannotAsk, errorText } from "./questions";
+import type { ServerRequest } from "../protocol/ServerRequest";
 import type { Thread } from "../protocol/v2/Thread";
 import type { ThreadItem } from "../protocol/v2/ThreadItem";
 import type { ThreadStatus } from "../protocol/v2/ThreadStatus";
@@ -41,9 +43,23 @@ import type { TurnInterruptParams } from "../protocol/v2/TurnInterruptParams";
 import type { ThreadInjectItemsParams } from "../protocol/v2/ThreadInjectItemsParams";
 import type { CommandExecutionRequestApprovalParams } from "../protocol/v2/CommandExecutionRequestApprovalParams";
 import type { FileChangeRequestApprovalParams } from "../protocol/v2/FileChangeRequestApprovalParams";
+import type { McpServerElicitationRequestParams } from "../protocol/v2/McpServerElicitationRequestParams";
+import type { McpServerElicitationRequestResponse } from "../protocol/v2/McpServerElicitationRequestResponse";
+import type { PermissionsRequestApprovalParams } from "../protocol/v2/PermissionsRequestApprovalParams";
+import type { PermissionsRequestApprovalResponse } from "../protocol/v2/PermissionsRequestApprovalResponse";
+import type { ToolRequestUserInputParams } from "../protocol/v2/ToolRequestUserInputParams";
+import type { ToolRequestUserInputResponse } from "../protocol/v2/ToolRequestUserInputResponse";
+import type { DynamicToolCallParams } from "../protocol/v2/DynamicToolCallParams";
+import type { DynamicToolCallResponse } from "../protocol/v2/DynamicToolCallResponse";
+import type { ErrorNotification } from "../protocol/v2/ErrorNotification";
+import type { WarningNotification } from "../protocol/v2/WarningNotification";
+import type { ConfigWarningNotification } from "../protocol/v2/ConfigWarningNotification";
+
+/** A line of the app's own in a transcript: a warning of the server, a request the app refused. */
+export type NoticeItem = { type: "notice"; id: string; text: string };
 
 export type UiItem = {
-  item: ThreadItem;
+  item: ThreadItem | NoticeItem;
   /**
    * One per entry of a thread's list, for React. The item's own id is not enough: a provider
    * may give the first call of every answer the same id (`exec_command:0`, `msg-1`), and the
@@ -98,14 +114,24 @@ export type ThreadMeta = {
   historyLoaded: boolean;
 };
 
+/** A decision by its name (a command, a file change), or the whole answer (anything else). */
+export type Answer = string | McpServerElicitationRequestResponse | ToolRequestUserInputResponse | PermissionsRequestApprovalResponse;
+
+/** A question of the server that waits for the user. */
 export type Approval = {
   key: string;
   threadId: string;
-  resolve: (decision: string) => void;
+  resolve: (answer: Answer) => void;
 } & (
   | { kind: "command"; params: CommandExecutionRequestApprovalParams }
   | { kind: "file"; params: FileChangeRequestApprovalParams }
+  | { kind: "elicitation"; params: McpServerElicitationRequestParams }
+  | { kind: "input"; params: ToolRequestUserInputParams }
+  | { kind: "permissions"; params: PermissionsRequestApprovalParams }
 );
+
+/** A warning that belongs to no thread, such as one about the config file. */
+export type Notice = { id: string; text: string };
 
 /**
  * Context in use after the last model request, and the model's window when known. `last` is that
@@ -118,6 +144,9 @@ type State = {
   items: Record<string, UiItem[]>;
   diffs: Record<string, string | null>;
   errors: Record<string, string>;
+  /** Why the running turn's last request is being tried again; only while it is. */
+  retries: Record<string, string>;
+  notices: Notice[];
   usage: Record<string, Usage>;
   approvals: Approval[];
   plans: Record<string, Plan>;
@@ -125,7 +154,7 @@ type State = {
 
 const EMPTY_ITEMS: UiItem[] = [];
 
-let state: State = { threads: {}, items: {}, diffs: {}, errors: {}, usage: {}, approvals: [], plans: {} };
+let state: State = { threads: {}, items: {}, diffs: {}, errors: {}, retries: {}, notices: [], usage: {}, approvals: [], plans: {} };
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<State>) {
@@ -350,6 +379,40 @@ function upsertItem(threadId: string, turnId: string, item: ThreadItem, done: bo
   if (activity) patchThread(threadId, { activity });
 }
 
+let notices = 0;
+
+/**
+ * Puts a line of the app's own into a thread's transcript, where the turn has got to; without a
+ * thread it goes to the list every session shows. The same line twice in a row is one.
+ */
+function notice(threadId: string | null | undefined, text: string) {
+  const id = `notice-${++notices}`;
+  if (!threadId) {
+    if (!state.notices.some((n) => n.text === text)) set({ notices: [...state.notices, { id, text }] });
+    return;
+  }
+  ensureThread(threadId);
+  const list = state.items[threadId] ?? EMPTY_ITEMS;
+  const last = list[list.length - 1]?.item;
+  if (last?.type === "notice" && last.text === text) return;
+  const now = Date.now();
+  const turnId = state.threads[threadId]?.turnId ?? "";
+  const ui: UiItem = { item: { type: "notice", id, text }, key: id, turnId, stream: "", done: true, closed: true, startedAt: now, completedAt: now };
+  set({ items: { ...state.items, [threadId]: [...list, ui] } });
+}
+
+/** The user has read a warning of the list that every session shows. */
+export function dismissNotice(id: string) {
+  set({ notices: state.notices.filter((n) => n.id !== id) });
+}
+
+/** The turn goes on, or is over: it is not trying again any more. */
+function clearRetry(threadId: string) {
+  if (!(threadId in state.retries)) return;
+  const { [threadId]: _over, ...retries } = state.retries;
+  set({ retries });
+}
+
 /**
  * A thread that has come to rest has nothing in progress. An interrupted command gets no
  * `item/completed`, so without this it would read "running…" and keep counting for good.
@@ -430,7 +493,7 @@ function setHistory(threadId: string, turns: Turn[]) {
   const saved = new Set(turns.map((t) => t.id));
   next.push(...current.filter((x) => !saved.has(x.turnId ?? "")));
   set({ items: { ...state.items, [threadId]: next } });
-  for (const x of fresh) registerChildren(threadId, x.item);
+  for (const x of fresh) if (x.item.type !== "notice") registerChildren(threadId, x.item);
   patchThread(threadId, { historyLoaded: true });
 }
 
@@ -467,6 +530,30 @@ export function wireStore() {
     patchThread(threadId, { state: "running", turnStartedAt: Date.now(), turnId: turn.id });
     const { [threadId]: _dropped, ...errors } = state.errors;
     set({ errors });
+    clearRetry(threadId);
+  });
+  rpc.onNotification("error", (p) => {
+    const { threadId, error, willRetry } = p as ErrorNotification;
+    ensureThread(threadId);
+    const text = errorText(error, "the request failed");
+    // Of a request that is sent again the turn itself says nothing: without this the agent
+    // would seem to think for as long as the provider is out of reach.
+    if (willRetry) set({ retries: { ...state.retries, [threadId]: text } });
+    else {
+      clearRetry(threadId);
+      set({ errors: { ...state.errors, [threadId]: text } });
+    }
+  });
+  const warned = (p: unknown) => {
+    const { threadId, message } = p as WarningNotification;
+    notice(threadId, message);
+  };
+  rpc.onNotification("warning", warned);
+  rpc.onNotification("guardianWarning", warned);
+  rpc.onNotification("configWarning", (p) => {
+    const { summary, details, path, range } = p as ConfigWarningNotification;
+    const where = path ? `${path}${range ? `:${range.start.line}` : ""}` : null;
+    notice(null, [summary, details, where].filter(Boolean).join("\n"));
   });
   rpc.onNotification("turn/completed", (p) => {
     const { threadId, turn } = p as TurnCompletedNotification;
@@ -478,7 +565,8 @@ export function wireStore() {
       lastTurnMs: turn.durationMs ?? (prev?.turnStartedAt ? Date.now() - prev.turnStartedAt : null),
       turnStartedAt: null,
     });
-    if (failed) set({ errors: { ...state.errors, [threadId]: turn.error?.message ?? "turn failed" } });
+    if (failed) set({ errors: { ...state.errors, [threadId]: errorText(turn.error, "turn failed") } });
+    clearRetry(threadId);
     settleItems(threadId);
     // A turn that is over asks nothing any more, whether or not the server said so one by one.
     if (state.approvals.some((a) => a.threadId === threadId && a.params.turnId === turn.id)) {
@@ -510,15 +598,18 @@ export function wireStore() {
   rpc.onNotification("item/started", (p) => {
     const { threadId, turnId, item } = p as ItemStartedNotification;
     ensureThread(threadId);
+    clearRetry(threadId);
     upsertItem(threadId, turnId ?? "", item, false);
   });
   rpc.onNotification("item/completed", (p) => {
     const { threadId, turnId, item } = p as ItemCompletedNotification;
     ensureThread(threadId);
+    clearRetry(threadId);
     upsertItem(threadId, turnId ?? "", item, true);
   });
   rpc.onNotification("item/agentMessage/delta", (p) => {
     const { threadId, turnId, itemId, delta } = p as AgentMessageDeltaNotification;
+    clearRetry(threadId);
     appendStream(threadId, turnId ?? "", itemId, delta);
   });
   rpc.onNotification("item/commandExecution/outputDelta", (p) => {
@@ -534,7 +625,7 @@ export function wireStore() {
     if (state.approvals.some((a) => a.key === key)) set({ approvals: state.approvals.filter((a) => a.key !== key) });
   });
 
-  const ask = (kind: Approval["kind"]) => (params: unknown, id: number | string) =>
+  const ask = (kind: Approval["kind"]) => (params: unknown, id: number | string): Promise<unknown> =>
     new Promise((resolve) => {
       const key = String(id);
       const approval = {
@@ -542,15 +633,56 @@ export function wireStore() {
         kind,
         params,
         threadId: (params as { threadId: string }).threadId,
-        resolve: (decision: string) => {
+        resolve: (answer: Answer) => {
           set({ approvals: state.approvals.filter((a) => a.key !== key) });
-          resolve({ decision });
+          resolve(typeof answer === "string" ? { decision: answer } : answer);
         },
       } as Approval;
       set({ approvals: [...state.approvals, approval] });
     });
-  rpc.onServerRequest("item/commandExecution/requestApproval", ask("command"));
-  rpc.onServerRequest("item/fileChange/requestApproval", ask("file"));
+  // The server hears an error with this reason, and the user reads the same one.
+  const refuse = (threadId: string | null | undefined, reason: string) => {
+    notice(threadId, reason);
+    throw new Error(reason);
+  };
+
+  // Every request the protocol has is a question for the user or is refused here, with a reason
+  // the transcript shows; the type checker names one that is missing. The server waits for an
+  // answer without a time limit, so a request nobody handles would hold its turn up for good.
+  const requests: Record<ServerRequest["method"], (params: unknown, id: number | string) => unknown> = {
+    "item/commandExecution/requestApproval": ask("command"),
+    "item/fileChange/requestApproval": ask("file"),
+    "item/tool/requestUserInput": ask("input"),
+    "item/permissions/requestApproval": ask("permissions"),
+    "mcpServer/elicitation/request": (params, id) => {
+      const p = params as McpServerElicitationRequestParams;
+      const reason = cannotAsk(p);
+      if (!reason) return ask("elicitation")(params, id);
+      notice(p.threadId, `The MCP server ${p.serverName} asked a question that was declined, because ${reason}: ${p.message}`);
+      return { action: "decline", content: null, _meta: null } satisfies McpServerElicitationRequestResponse;
+    },
+    // The app registers no tools of its own; a session another program started may name one. The
+    // agent reads the answer as the tool's output and goes on.
+    "item/tool/call": (params) => {
+      const p = params as DynamicToolCallParams;
+      const text = `The tool ${p.namespace ? `${p.namespace}.` : ""}${p.tool} was not run: it belongs to another program, and this app has no tools of its own.`;
+      notice(p.threadId, text);
+      return { contentItems: [{ type: "inputText", text }], success: false } satisfies DynamicToolCallResponse;
+    },
+    "account/chatgptAuthTokens/refresh": () =>
+      refuse(null, "hcodex asked this app for new ChatGPT tokens, which it does not keep. Sign in again with `hcodex login`."),
+    "attestation/generate": () => refuse(null, "hcodex asked for proof of the device, which this app cannot give."),
+    // The questions of the old protocol, which a thread started by this app never raises.
+    applyPatchApproval: (params) =>
+      refuse((params as { conversationId: string }).conversationId, "A file change was refused: it was asked for in the old protocol, which this app does not show."),
+    execCommandApproval: (params) =>
+      refuse((params as { conversationId: string }).conversationId, "A command was refused: it was asked for in the old protocol, which this app does not show."),
+  };
+  for (const [method, handler] of Object.entries(requests)) rpc.onServerRequest(method, handler);
+  // The server may be newer than the app.
+  rpc.onServerRequest("*", (params, _id, method) =>
+    refuse((params as { threadId?: string } | null)?.threadId, `hcodex asked something this app does not know (${method}). It was refused; a newer app may be needed.`),
+  );
 }
 
 // ---------------------------------------------------------------- actions
@@ -656,7 +788,9 @@ export async function sendTurn(threadId: string, text: string, model: string | n
     model: model || null,
   };
   patchThread(threadId, { state: "running", turnStartedAt: Date.now() });
-  set({ diffs: { ...state.diffs, [threadId]: null } });
+  // Why the last turn failed says nothing about this one.
+  const { [threadId]: _dropped, ...errors } = state.errors;
+  set({ errors, diffs: { ...state.diffs, [threadId]: null } });
   starting.add(threadId);
   try {
     await rpc.request("turn/start", params);
@@ -782,6 +916,11 @@ export function useItems(id: string | null): UiItem[] {
   return useSyncExternalStore(subscribe, () => (id ? (state.items[id] ?? EMPTY_ITEMS) : EMPTY_ITEMS));
 }
 
+/** True once a thread has anything in it. Unlike `useItems`, no new render for each word that arrives. */
+export function useHasItems(id: string | null): boolean {
+  return useSyncExternalStore(subscribe, () => !!id && !!state.items[id]?.length);
+}
+
 /** Every thread's items, for views that span the session (the Tasks pane). */
 export function useAllItems(): Record<string, UiItem[]> {
   return useSyncExternalStore(subscribe, () => state.items);
@@ -801,6 +940,15 @@ export function useUsage(id: string | null): Usage | null {
 
 export function useError(id: string | null): string {
   return useSyncExternalStore(subscribe, () => (id ? (state.errors[id] ?? "") : ""));
+}
+
+/** Why the running turn is trying its last request again; empty when it is not. */
+export function useRetry(id: string | null): string {
+  return useSyncExternalStore(subscribe, () => (id ? (state.retries[id] ?? "") : ""));
+}
+
+export function useNotices(): Notice[] {
+  return useSyncExternalStore(subscribe, () => state.notices);
 }
 
 export function useAgentRows(rootId: string | null): AgentRow[] {

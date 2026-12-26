@@ -145,12 +145,12 @@ afterEach(() => {
 describe("Sessions: what is asked of the server", () => {
   it("asks for the newest sessions of every folder and every provider in a code session", async () => {
     await loaded({ kind: "code" });
-    expect(listCalls()).toEqual([{ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: null, modelProviders: [], cwd: null }]);
+    expect(listCalls()).toEqual([{ limit: 60, sortKey: "recency_at", cursor: null, searchTerm: null, modelProviders: [], cwd: null }]);
   });
 
   it("asks only for the sessions of the chat folder in a chat session", async () => {
     await loaded({ kind: "chat" });
-    expect(listCalls()).toEqual([{ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: null, modelProviders: [], cwd: CHAT_DIR }]);
+    expect(listCalls()).toEqual([{ limit: 60, sortKey: "recency_at", cursor: null, searchTerm: null, modelProviders: [], cwd: CHAT_DIR }]);
   });
 
   it("asks once on mount, not once per render", async () => {
@@ -408,6 +408,13 @@ describe("Sessions: chat history, by day", () => {
     ]);
   });
 
+  it("puts a chat under the day it was last used, however old it is", async () => {
+    const start = seconds("2026-11-01T10:00:00Z");
+    request.mockResolvedValueOnce(page([thread("e", { cwd: CHAT_DIR, createdAt: start, updatedAt: start, recencyAt: seconds("2026-12-10T02:00:00Z") })]));
+    await loaded({ kind: "chat" });
+    expect(Array.from(document.querySelectorAll(".session-day")).map((d) => d.textContent)).toEqual(["Today"]);
+  });
+
   it("shows only the days that have chats", async () => {
     request.mockResolvedValueOnce(page([thread("e", { cwd: CHAT_DIR, updatedAt: seconds("2026-11-01T10:00:00Z") })]));
     await loaded({ kind: "chat" });
@@ -497,14 +504,31 @@ describe("Sessions: a session's row", () => {
     expect(row("T").querySelector(".dot")).toBeNull();
   });
 
-  it.each(["running", "waiting"] as const)("shows a live dot instead of the age while its turn is %s", async (state) => {
-    live({ a: state });
+  it("counts from the last turn, not from the start, which is all `updatedAt` says", async () => {
+    request.mockResolvedValueOnce(page([thread("a", { name: "T", updatedAt: minutesAgo(600), recencyAt: minutesAgo(2) })]));
+    await loaded();
+    expect(row("T").querySelector(".session-age")?.textContent).toBe("2m");
+  });
+
+  it("shows a live dot instead of the age while its turn runs", async () => {
+    live({ a: "running" });
     request.mockResolvedValueOnce(page([thread("a", { name: "Busy" }), thread("b", { name: "Quiet" })]));
     await loaded();
     expect(row("Busy").querySelector(".dot.status-running")).not.toBeNull();
     expect(row("Busy").querySelector(".session-age")).toBeNull();
     expect(row("Quiet").querySelector(".dot")).toBeNull();
     expect(row("Quiet").querySelector(".session-age")?.textContent).toBe("5m");
+  });
+
+  it("sets a session that waits for the user apart from one that runs, by its dot and its tooltip", async () => {
+    live({ a: "waiting", b: "running" });
+    request.mockResolvedValueOnce(page([thread("a", { name: "Asks" }), thread("b", { name: "Busy" })]));
+    await loaded();
+    expect(row("Asks").querySelector(".dot.status-waiting")).not.toBeNull();
+    expect(row("Asks").querySelector(".status-running, .session-age")).toBeNull();
+    expect(row("Asks").getAttribute("title")!.split("\n")[1]).toBe("Waiting for your answer");
+    expect(row("Busy").querySelector(".status-waiting")).toBeNull();
+    expect(row("Busy").getAttribute("title")).not.toContain("Waiting");
   });
 
   it.each(["idle", "done", "error", "closed", "notLoaded"] as const)("shows the age of a session the store holds as %s", async (state) => {
@@ -582,7 +606,7 @@ describe("Sessions: search", () => {
     expect(listCalls()).toHaveLength(1);
     await tick(1);
     expect(listCalls()).toHaveLength(2);
-    expect(lastList()).toEqual({ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: "login", modelProviders: [], cwd: null });
+    expect(lastList()).toEqual({ limit: 60, sortKey: "recency_at", cursor: null, searchTerm: "login", modelProviders: [], cwd: null });
   });
 
   it("asks once for the final text when keys follow each other quickly", async () => {
@@ -629,7 +653,7 @@ describe("Sessions: search", () => {
     fireEvent.click(searchButton());
     type("recipe", "Search chats");
     await tick(250);
-    expect(lastList()).toEqual({ limit: 60, sortKey: "updated_at", cursor: null, searchTerm: "recipe", modelProviders: [], cwd: CHAT_DIR });
+    expect(lastList()).toEqual({ limit: 60, sortKey: "recency_at", cursor: null, searchTerm: "recipe", modelProviders: [], cwd: CHAT_DIR });
   });
 
   it("closes on Escape and asks for the full list again, at once", async () => {
@@ -806,7 +830,7 @@ describe("Sessions: more than one page", () => {
     request.mockResolvedValueOnce(page([thread("b", { name: "Second" })], "cursor-2"));
     fireEvent.click(more()!);
     await tick();
-    expect(lastList()).toEqual({ limit: 60, sortKey: "updated_at", cursor: "cursor-1", searchTerm: null, modelProviders: [], cwd: null });
+    expect(lastList()).toEqual({ limit: 60, sortKey: "recency_at", cursor: "cursor-1", searchTerm: null, modelProviders: [], cwd: null });
     expect(rowTitles()).toEqual(["First", "Second"]);
     expect(workspace("app").querySelector(".workspace-count")?.textContent).toBe("2");
 

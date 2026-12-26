@@ -685,6 +685,7 @@ describe("MCP servers page", () => {
       { cursor: "page-3", limit: 100 },
     ]);
     expect(rowsOf().map(([name]) => name)).toEqual(["alpha", "bravo", "charlie", "delta"]);
+    expect(body().textContent).not.toContain("No MCP servers configured.");
   });
 
   it("keeps saying Loading until the last page is in", async () => {
