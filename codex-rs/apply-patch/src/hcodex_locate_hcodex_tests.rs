@@ -404,31 +404,84 @@ fn the_hint_for_a_header_names_one_cause() {
     );
 }
 
+/// The bench of 27/12/2026 (minimax-m2.5, task `rename-config-key`): the line to replace is in
+/// the header, the hunk has only the new one. It was put under `raise`, with "Success".
+const CLIENT_PY: &str =
+    "def call(settings):\n    if attempts > settings.max_retries:\n        raise\n";
+
 #[tokio::test]
-async fn new_lines_alone_under_a_partial_header_are_refused_with_the_reason() {
+async fn new_lines_alone_under_a_header_are_refused_with_the_ways_to_write_it() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("f.py");
-    let original = "def f(a):\n    pass\n\nz = 1\n";
-    fs::write(&path, original).unwrap();
-    let patch = "*** Begin Patch\n*** Update File: f.py\n@@ def f(\n+    x = 1\n*** End Patch";
+    let path = dir.path().join("client.py");
+    // The whole line, the start of it, and a line with nothing below it.
+    for (header, number) in [
+        ("    if attempts > settings.max_retries:", 2),
+        ("if attempts > settings.max_retries:", 2),
+        ("if attempts >", 2),
+        ("raise", 3),
+    ] {
+        fs::write(&path, CLIENT_PY).unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: client.py\n@@ {header}\n+    if attempts > settings.retry_limit:\n*** End Patch"
+        );
+        let error = apply(dir.path(), &patch).await.unwrap_err();
+        assert!(
+            error.starts_with(&format!("Failed to place the new lines under '@@ {header}' in "))
+                && error.contains(&format!(
+                    "\nhint: a `@@` header only names line {number}, it does not change it, and this hunk has only `+` lines. To replace line {number}, write it as a `-` line above them. To keep it and add them below it, write it as a line that starts with a space. To add them at the end of the file, write `*** End of File` after them."
+                )),
+            "{header}: {error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), CLIENT_PY, "{header}");
+    }
+}
 
-    // Accepted, the header would not have been heeded: the line would end up under `z = 1`.
+#[tokio::test]
+async fn each_way_named_in_the_hint_applies() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client.py");
+    let old = "    if attempts > settings.max_retries:\n";
+    let new = "    if attempts > settings.retry_limit:\n";
+    for (hunk, expected) in [
+        // To replace the line.
+        (
+            format!("@@ if attempts > settings.max_retries:\n-{old}+{new}"),
+            CLIENT_PY.replace(old, new),
+        ),
+        // To add below it.
+        (
+            format!("@@ if attempts > settings.max_retries:\n {old}+{new}"),
+            CLIENT_PY.replace(old, &format!("{old}{new}")),
+        ),
+        // To add at the end of the file, under a header that is a line or a part of one.
+        (
+            format!("@@ def call(settings):\n+{new}*** End of File\n"),
+            format!("{CLIENT_PY}{new}"),
+        ),
+        (
+            format!("@@ def call(\n+{new}*** End of File\n"),
+            format!("{CLIENT_PY}{new}"),
+        ),
+        // No header names a line here: the grammar's own way to append.
+        (format!("@@\n+{new}"), format!("{CLIENT_PY}{new}")),
+    ] {
+        fs::write(&path, CLIENT_PY).unwrap();
+        let patch = format!("*** Begin Patch\n*** Update File: client.py\n{hunk}*** End Patch");
+        assert_eq!(apply(dir.path(), &patch).await, Ok(()), "{hunk}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{hunk}");
+    }
+}
+
+#[tokio::test]
+async fn a_hunk_that_could_not_be_placed_keeps_the_others_from_applying() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client.py");
+    fs::write(&path, CLIENT_PY).unwrap();
+    let patch = "*** Begin Patch\n*** Update File: client.py\n@@\n-def call(settings):\n+def call(settings, attempts):\n@@ raise\n+        raise TransientError\n*** End Patch";
+
     let error = apply(dir.path(), patch).await.unwrap_err();
-    assert!(
-        error.starts_with("Failed to find context 'def f(' in ")
-            && error.contains("\nhint: this header is a part of line 1, but a hunk with only `+` lines does not say where they go"),
-        "{error}"
-    );
-    assert_eq!(fs::read_to_string(&path).unwrap(), original);
-
-    // With the line below as context it goes where the model meant it to.
-    let patch =
-        "*** Begin Patch\n*** Update File: f.py\n@@ def f(\n+    x = 1\n     pass\n*** End Patch";
-    assert_eq!(apply(dir.path(), patch).await, Ok(()));
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "def f(a):\n    x = 1\n    pass\n\nz = 1\n"
-    );
+    assert!(error.contains("only names line 3"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), CLIENT_PY);
 }
 
 #[tokio::test]

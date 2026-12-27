@@ -17,6 +17,7 @@ and recover from their own tool-call mistakes.
   repaired and applied; the lines around the change keep the file's own text.
 - The same line in a unified diff stays part of its hunk, so a hunk that fits two places changes
   the one it names; a hunk that only adds lines and gives nothing but a line number is refused.
+- A hunk that has only new lines under a `@@` header is refused too, with the ways to write it.
 - A model that used tools and then ends its turn mid-work ("Now let me check the file:") or with
   an empty message is asked to continue; a turn without tools, or a real answer, is left alone.
   `features.hcodex_unfinished_turn_nudge = false` turns that off.
@@ -152,6 +153,25 @@ class RequestTools(HarnessTest):
         self.assertIn("Success", output_for(turns[2], "patch-9") or "", output_for(turns[2], "patch-9"))
         with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "import math\n" + PRICING, result.output[-800:])
+
+    def test_RQ30_new_lines_alone_under_a_header_that_names_a_line_are_refused(self):
+        """A hunk with the line to replace in its `@@` header and only the new line below it is answered with how to write it; the new line does not land at the end of the file."""
+        head = "*** Begin Patch\n*** Update File: pricing.py\n@@ def bill(units):\n"
+        alone = head + "+def bill(units, free=1):\n*** End Patch\n"
+        written = head + "-def bill(units):\n+def bill(units, free=1):\n*** End Patch\n"
+        replies = [call("apply_patch", {"input": alone}, "patch-10"), call("apply_patch", {"input": written}, "patch-11"), say("done")]
+        provider, sandbox = self.single(replies=replies)
+        with open(os.path.join(sandbox.cwd, "pricing.py"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(PRICING)
+        result = sandbox.exec("give bill a free parameter", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, result.output[-800:])
+        feedback = output_for(turns[1], "patch-10") or ""
+        self.assertIn("To replace line 1, write it as a `-` line", feedback, feedback)
+        self.assertNotIn("Success", feedback)
+        self.assertIn("Success", output_for(turns[2], "patch-11") or "", output_for(turns[2], "patch-11"))
+        with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), PRICING.replace("(units)", "(units, free=1)"), result.output[-800:])
 
     def test_RQ14_an_invented_mcp_server_gets_the_real_server_names_back(self):
         """`read_mcp_resource` with a server that does not exist answers with the configured servers and a pointer to the shell."""

@@ -82,12 +82,17 @@ pub(crate) fn compute_replacements(
                 line_index,
                 /*eof*/ false,
             )
-            // hcodex: a header that is only a part of its line (see the helper). Not for a chunk
-            // of `+` lines alone: those go to the end of the file, whatever the header says.
-            .or_else(|| {
-                crate::hcodex_locate::context_by_part(original_lines, ctx_line, line_index)
-                    .filter(|_| !chunk.old_lines.is_empty())
-            }) {
+            // hcodex: a header that is only a part of its line (see the helper).
+            .or_else(|| crate::hcodex_locate::context_by_part(original_lines, ctx_line, line_index))
+            {
+                // hcodex: with `+` lines alone the header would not be heeded: below, they are
+                // put at the end of the file.
+                if chunk.old_lines.is_empty() && !chunk.is_end_of_file {
+                    return Err(ApplyPatchError::ComputeReplacements(format!(
+                        "Failed to place the new lines under '@@ {ctx_line}' in {path}{}",
+                        crate::hcodex_locate::explain_unplaced(idx),
+                    )));
+                }
                 line_index = idx + 1;
             } else {
                 // hcodex: the last argument names the cause for the model (see the helper).

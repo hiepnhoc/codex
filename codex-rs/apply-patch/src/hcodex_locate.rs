@@ -28,7 +28,8 @@
 //! ```
 //!
 //! The helpers only run after the search the grammar describes has failed, so a patch that
-//! applied before applies the same way now.
+//! applied before applies the same way now. One form is refused although the grammar has a
+//! place for it, see `explain_unplaced`.
 
 use crate::seek_sequence::seek_sequence;
 
@@ -108,13 +109,6 @@ pub(crate) fn explain_context_miss(lines: &[String], header: &str, search_from: 
             search_from + 1,
         );
     }
-    if let Some(line) = below.first() {
-        // One line has it, so the header was understood; what is missing is a line of the hunk
-        // to put the new ones next to (`compute_replacements` would append them to the file).
-        return format!(
-            "\nhint: this header is a part of line {line}, but a hunk with only `+` lines does not say where they go: they would be put at the end of the file. Give the line above or below them as context (a line that starts with a space).",
-        );
-    }
     match closest_line(lines, header) {
         Some((number, closest)) => format!(
             "\nhint: no line of the file has this text; the closest is line {number}: `{}`. A `@@` header is optional: copy a line of the file into it, or drop it.",
@@ -122,6 +116,20 @@ pub(crate) fn explain_context_miss(lines: &[String], header: &str, search_from: 
         ),
         None => "\nhint: no line of the file has this text. A `@@` header is optional: copy a line of the file into it, or drop it.".to_string(),
     }
+}
+
+/// What to tell the model when a hunk names a line (at `index`) in its header and has only `+`
+/// lines.
+///
+/// minimax-m2.5 writes the line it wants replaced in the header, others the line to add below;
+/// the two look the same, so neither is guessed. In the 753 recorded patches of the bench of
+/// 27/12/2026 there were 35 such hunks and none was meant for the end of the file, where the
+/// grammar puts them.
+pub(crate) fn explain_unplaced(index: usize) -> String {
+    let line = index + 1;
+    format!(
+        "\nhint: a `@@` header only names line {line}, it does not change it, and this hunk has only `+` lines. To replace line {line}, write it as a `-` line above them. To keep it and add them below it, write it as a line that starts with a space. To add them at the end of the file, write `*** End of File` after them.",
+    )
 }
 
 /// The place of `pattern` at or above the `@@` line, for a hunk whose lines were not found

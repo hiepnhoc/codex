@@ -1138,6 +1138,7 @@ danh sách đầy đủ.
 |---|---|
 | Hunk kiểu unified mà dòng ngữ cảnh mất dấu cách (`def second():` ở cột 0) có thể sửa nhầm hàm giống nó nằm trước | dòng đó được giữ làm ngữ cảnh, sửa đúng hàm nó gọi tên |
 | Hunk chỉ thêm dòng, không có ngữ cảnh, chỉ có số dòng: dòng mới rơi xuống **cuối file** mà báo thành công | bị từ chối, kèm cách chỉ chỗ |
+| Hunk ghi dòng cũ vào tiêu đề `@@` rồi chỉ có dòng `+` (minimax hay viết): dòng mới cũng rơi xuống cuối file, dòng cũ còn nguyên, vẫn báo thành công. Thấy ở bench 27/12/2026, sửa sau bản 0.1.8 | bị từ chối, nêu số dòng và ba cách viết: thay, chèn dưới, thêm cuối file (`*** End of File`) |
 | Một hunk gộp hai chỗ sửa cách xa nhau thì cả patch hỏng | được cắt thành từng chỗ nếu mỗi chỗ chỉ khớp **một** nơi; khớp hai nơi thì không đoán |
 | Nudge được đếm như lời của người dùng khi nén lịch sử | nudge là loại item riêng, đi cùng lượt của nó; người dùng tự viết chữ "[hcodex]" thì vẫn là người dùng |
 | Lượt bị provider chặn được cất đi, nhưng câu nudge **trích lại** chính lượt đó thì ở lại; stream đứt trước đó ăn mất lần thử lại kèm hướng dẫn | nudge đi cùng lượt của nó; lần thử lại kèm hướng dẫn đếm riêng |
