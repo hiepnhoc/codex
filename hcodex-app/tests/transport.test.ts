@@ -154,6 +154,19 @@ describe("in a browser (no Tauri shell)", () => {
     expect(asked).not.toHaveBeenCalled();
   });
 
+  it("is in front while the page has the focus, and leaves notifications to the desktop app", async () => {
+    browser();
+    vi.stubGlobal("document", { hasFocus: () => false });
+    const { transport } = await load();
+    expect(await transport.inFront()).toBe(false);
+    vi.stubGlobal("document", { hasFocus: () => true });
+    expect(await transport.inFront()).toBe(true);
+    const clicked = vi.fn();
+    transport.onNotificationClick(clicked)();
+    transport.notify({ threadId: "t1", title: "Finished: A", body: "" });
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
   it("has nowhere to write the frontend log, and does not mind", async () => {
     browser();
     const { transport } = await load();
@@ -248,6 +261,39 @@ describe("in the desktop app (Tauri shell)", () => {
     transport.setUnsaved(false);
     transport.closeWindow();
     expect(invoke.mock.calls).toEqual([["set_unsaved", { unsaved: true }], ["set_unsaved", { unsaved: false }], ["close_window"]]);
+  });
+
+  it("asks the window whether it is in front, and takes no answer for a no", async () => {
+    const { transport } = await desktop();
+    invoke.mockResolvedValue(true);
+    expect(await transport.inFront()).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("in_front");
+    invoke.mockRejectedValue("no window");
+    expect(await transport.inFront()).toBe(false);
+  });
+
+  it("hands a notification to the system, and hears which one was clicked", async () => {
+    const { transport } = await desktop();
+    transport.notify({ threadId: "t1", title: "Finished: A", body: "Done." });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("notify", { threadId: "t1", title: "Finished: A", body: "Done." });
+    const clicked = vi.fn();
+    const off = transport.onNotificationClick(clicked);
+    listeners["notification-clicked"]({ payload: "t1" });
+    expect(clicked).toHaveBeenCalledExactlyOnceWith("t1");
+    off();
+    await Promise.resolve();
+    expect(unlistened).toEqual(["notification-clicked"]);
+  });
+
+  it("does not mind a notification the system refuses", async () => {
+    const { transport } = await desktop();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    invoke.mockRejectedValue("notifications are off");
+    transport.notify({ threadId: null, title: "T", body: "" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
   });
 
   // The window closes at the second try when nobody answers the first.

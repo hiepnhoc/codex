@@ -24,7 +24,7 @@ vi.mock("../src/lib/rpc", () => ({
 }));
 vi.mock("../src/lib/transport", () => ({
   inTauri: false,
-  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn(), setUnsaved: vi.fn(), onCloseRequest: vi.fn(), closeWindow: vi.fn() },
+  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn(), setUnsaved: vi.fn(), onCloseRequest: vi.fn(), closeWindow: vi.fn(), inFront: vi.fn(), notify: vi.fn(), onNotificationClick: vi.fn(() => () => {}) },
 }));
 // jsdom reports no platform; say so outright rather than depend on its user agent.
 vi.mock("../src/lib/platform", async (original) => ({ ...(await original<typeof import("../src/lib/platform")>()), isWindows: false }));
@@ -33,6 +33,9 @@ vi.mock("../src/lib/store", async (original) => ({
   ...(await original<typeof import("../src/lib/store")>()),
   wireStore: vi.fn(),
   resumeThread: vi.fn(),
+  onSessionEvent: vi.fn(),
+  markUnread: vi.fn(),
+  markRead: vi.fn(),
   useThread: vi.fn(),
   useThreads: vi.fn(),
   useDiff: vi.fn(),
@@ -65,7 +68,7 @@ vi.mock("../src/components/ProxiesPage", () => ({
 
 import App from "../src/App";
 import { rpc } from "../src/lib/rpc";
-import { resumeThread, useAgentRows, useDiff, useHasItems, useThread, useThreads, wireStore, type AgentRow, type AgentState, type ThreadMeta } from "../src/lib/store";
+import { markRead, markUnread, onSessionEvent, resumeThread, useAgentRows, useDiff, useHasItems, useThread, useThreads, wireStore, type AgentRow, type AgentState, type SessionEvent, type ThreadMeta } from "../src/lib/store";
 import { transport } from "../src/lib/transport";
 import type { InitializeResponse } from "../src/protocol/InitializeResponse";
 import type { Thread } from "../src/protocol/v2/Thread";
@@ -83,7 +86,7 @@ let routes: Record<string, Handler>;
 /** The sessions `thread/list` answers with. */
 let sessions: Thread[];
 /** What the app subscribed with, so a test can play a log line or the server's exit. */
-let server: { log: (line: string) => void; exit: () => void; closeWindow: () => void; offLog: Mock<() => void>; offExit: Mock<() => void> };
+let server: { log: (line: string) => void; exit: () => void; closeWindow: () => void; tell: (e: SessionEvent) => void; clickNotification: (threadId: string | null) => void; offLog: Mock<() => void>; offExit: Mock<() => void> };
 /** Live state of threads, as the store would report it. */
 let threadStates: Record<string, AgentState>;
 /** Threads that have a message by now. */
@@ -198,7 +201,7 @@ beforeEach(() => {
   Element.prototype.setPointerCapture = vi.fn();
   Element.prototype.releasePointerCapture = vi.fn();
 
-  server = { log: () => {}, exit: () => {}, closeWindow: () => {}, offLog: vi.fn<() => void>(), offExit: vi.fn<() => void>() };
+  server = { log: () => {}, exit: () => {}, closeWindow: () => {}, tell: () => {}, clickNotification: () => {}, offLog: vi.fn<() => void>(), offExit: vi.fn<() => void>() };
   vi.mocked(rpc.onLog).mockImplementation((handler) => {
     server.log = handler;
     return server.offLog;
@@ -213,6 +216,15 @@ beforeEach(() => {
   vi.mocked(transport.onCloseRequest).mockImplementation((cb) => {
     server.closeWindow = cb;
     return () => {};
+  });
+  vi.mocked(transport.inFront).mockResolvedValue(true);
+  vi.mocked(transport.onNotificationClick).mockImplementation((cb) => {
+    server.clickNotification = cb;
+    return () => {};
+  });
+  vi.mocked(onSessionEvent).mockImplementation((cb) => {
+    server.tell = cb;
+    return () => true;
   });
 
   routes = {
@@ -2316,5 +2328,104 @@ describe("App: what it never does on its own", () => {
     expect(request.mock.calls.map(([method]) => method).sort()).toEqual(
       ["config/read", "fs/createDirectory", "model/list", "model/list", "modelProvider/list", "thread/list"].sort(),
     );
+  });
+});
+
+describe("App: telling the user of a session that finishes or asks", () => {
+  const event = (over: Partial<SessionEvent> = {}): SessionEvent => ({ kind: "finished", threadId: "s1", title: "Write the README", detail: "Done.", ...over });
+  const tell = async (e: SessionEvent) => {
+    act(() => void server.tell(e));
+    await settle();
+  };
+
+  beforeEach(async () => {
+    sessions = [thread("s1"), thread("s2")];
+    await ready();
+    await openSession("s1");
+    vi.mocked(transport.notify).mockClear();
+    vi.mocked(markUnread).mockClear();
+    vi.mocked(markRead).mockClear();
+  });
+
+  it("says nothing of the session in view while the window is in front", async () => {
+    await tell(event());
+    await tell(event({ kind: "question" }));
+    expect(transport.notify).not.toHaveBeenCalled();
+    expect(markUnread).not.toHaveBeenCalled();
+  });
+
+  it("shows a notification while the window is behind, and no mark on the session in view", async () => {
+    vi.mocked(transport.inFront).mockResolvedValue(false);
+    await tell(event());
+    expect(vi.mocked(transport.notify).mock.calls).toEqual([[{ threadId: "s1", title: "Finished: Write the README", body: "Done." }]]);
+    expect(markUnread).not.toHaveBeenCalled();
+  });
+
+  it("shows one for another session with the window in front, and marks that session", async () => {
+    await tell(event({ threadId: "s2", kind: "failed" }));
+    expect(vi.mocked(transport.notify).mock.calls).toMatchObject([[{ threadId: "s2", title: "Failed: Write the README" }]]);
+    expect(vi.mocked(markUnread).mock.calls).toEqual([["s2", "failed"]]);
+  });
+
+  it("leaves the mark of a session that asks to its state", async () => {
+    await tell(event({ threadId: "s2", kind: "question" }));
+    expect(transport.notify).toHaveBeenCalledOnce();
+    expect(markUnread).not.toHaveBeenCalled();
+  });
+
+  it("takes a session behind a page for one that is not in view", async () => {
+    fireEvent.click(navRow("Skills"));
+    await settle();
+    await tell(event());
+    expect(transport.notify).toHaveBeenCalledOnce();
+    expect(vi.mocked(markUnread).mock.calls).toEqual([["s1", "finished"]]);
+  });
+
+  it("does not show a question of a thread it does not know when it is in view already", async () => {
+    await tell(event({ kind: "question", threadId: null }));
+    expect(transport.notify).not.toHaveBeenCalled();
+    vi.mocked(transport.inFront).mockResolvedValue(false);
+    await tell(event({ kind: "question", threadId: null }));
+    expect(transport.notify).toHaveBeenCalledOnce();
+  });
+
+  it("takes the mark off a session when it is opened", async () => {
+    await openSession("s2");
+    expect(markRead).toHaveBeenCalledWith("s2");
+  });
+
+  it("opens the session of a notification that is clicked", async () => {
+    routes["thread/read"] = ({ threadId }) => ({ thread: thread(String(threadId), { model: "gpt-5" }) });
+    act(() => void server.clickNotification("s2"));
+    await settle();
+    await settle();
+    expect(resumeThread).toHaveBeenLastCalledWith("s2", "code");
+    expect(chatProps().rootId).toBe("s2");
+    expect(chatProps().choice).toEqual({ provider: "hibox", model: "gpt-5" });
+  });
+
+  it("only closes the page over the session when that one is open already", async () => {
+    fireEvent.click(navRow("Skills"));
+    await settle();
+    expect(pageTitle()).not.toBeNull();
+    const before = vi.mocked(resumeThread).mock.calls.length;
+    act(() => void server.clickNotification("s1"));
+    await settle();
+    expect(pageTitle()).toBeNull();
+    expect(resumeThread).toHaveBeenCalledTimes(before);
+  });
+
+  it("stays where it is for a notification of no session", async () => {
+    act(() => void server.clickNotification(null));
+    await settle();
+    expect(chatProps().rootId).toBe("s1");
+  });
+
+  it("says why, when the session of a notification cannot be opened", async () => {
+    routes["thread/read"] = () => Promise.reject(new Error("thread not found"));
+    act(() => void server.clickNotification("s2"));
+    await settle();
+    expect(footer()).toBe("open session failed: Error: thread not found");
+    expect(chatProps().rootId).toBe("s1");
   });
 });

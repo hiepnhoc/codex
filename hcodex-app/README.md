@@ -18,6 +18,7 @@ hcodex-app/
 ├── src/lib/transport.ts     Tauri bridge in the app, WebSocket in a plain browser (UI dev)
 ├── src/lib/store.ts         per-thread state: main thread + sub-agents, items, status, questions, notices, token usage
 ├── src/lib/questions.ts     reads what the server asks: forms, MCP tool approvals, permissions
+├── src/lib/notify.ts        the words of the system's notifications
 ├── src/lib/models.ts        model catalog across every configured provider
 ├── src/lib/providers.ts     add, edit and remove a provider, set the default (config writes)
 ├── src/lib/fs.ts            files through app-server, their encoding and size; two paths compared the way the host compares them
@@ -46,7 +47,8 @@ Three columns: sidebar, conversation, workspace pane.
   history is listed by day, and it has no workspace pane. Each mode keeps its own open session,
   and goes back to the model and provider of that session; a mode without one starts on the
   model chosen last. A session that waits for an answer has a ringed
-  dot in the list, one that works a plain one.
+  dot in the list, one that works a plain one; one that finished or failed while another was
+  open has a green or a red one until it is opened.
 - **Conversation**. Everything the agent does between two messages sits in one "Thinking ·
   2m 14s" block (the clock runs while it works): one line per step (the thought's first line,
   the command, a tool, a sub-agent) with its own duration, opening to show the detail. Files
@@ -59,6 +61,19 @@ Three columns: sidebar, conversation, workspace pane.
   warnings of the server stand in the transcript where they came. A link to a file
   (`src/a.ts:12`, `<path with spaces:12>`) opens it in the editor at that line; a link that is
   neither a web address nor a file, or that leads out of the workspace, is plain text.
+- **A message while a turn runs** goes into that turn (`turn/steer`): Enter sends, Stop stays
+  beside the send button. The agent reads it at its next step, or after a question it waits on
+  is answered; until then the message stands in a dashed bubble at the end of the transcript.
+  When the turn is over before the message arrives, the message starts the next one. When the
+  turn is stopped or fails before the agent has read it, it is put back in the composer of its
+  session, in front of what is being typed: the server forgets such a message. A compaction or
+  a review takes no messages, so the message waits for its end. A model picked meanwhile counts
+  from the next turn on.
+- **Notifications** of the system say that a session finished, failed or needs an answer, while
+  the window is not in front, or another session or a page is. A click opens that session. A turn
+  the user stopped and a sub-agent that is done are not told of; a sub-agent's question is, under
+  its session's name. The body is the first line of the answer, so it can show on a lock screen.
+  They can be turned off in the system's own settings.
 - **Questions** wait above the composer: a command or file change, an MCP tool that asks to run
   (with only the lasting grants its request lists), a form or an address of an MCP server (the
   address opens in the browser on a click, never by itself), questions of the agent, more
@@ -130,6 +145,8 @@ target folder (`src-tauri/target`, or `CARGO_TARGET_DIR`).
   `<target>\release\bundle\msi\hcodex_<version>_x64_en-US.msi`; the program alone is
   `<target>\release\hcodex-app.exe`.
 - The Terminal tab opens PowerShell. The app-server runs without a console window.
+- Notifications carry the name hcodex once the app is installed: Windows knows a program by its
+  Start menu shortcut. The bare `hcodex-app.exe` borrows PowerShell's name for them.
 
 ### macOS
 
@@ -145,6 +162,8 @@ Windows so far, so treat the first macOS build as a test.
   seconds at most) and gives `PATH` and the locale to the app-server, so the agent finds the
   same tools as in a terminal.
 - The Terminal tab opens a login `zsh`.
+- Notifications go through `mac-notification-sys`. Neither they nor a click on one have been
+  tried on a Mac yet; macOS asks once whether hcodex may show them.
 
 ## What the shell reads from the environment
 
@@ -228,9 +247,10 @@ cd src-tauri && cargo test       # the Rust side: which binary and home, the app
 | `tests/*.test.ts` | Pure functions of `src/lib` and of components, on both platforms by replacing `navigator` |
 | `tests/rpc.test.ts`, `transport.test.ts`, `git.test.ts` | The JSON-RPC client, the WebSocket and Tauri transports, the git helpers, against a fake transport |
 | `tests/store-wiring.test.tsx` | The real store, driven by the notifications an app-server sends |
+| `tests/steer.test.tsx`, `notify.test.tsx` | The same store: a message for a running turn in every order of events; which sessions are told of, and in what words |
 | `tests/<Component>.ui.test.tsx` | One file per component, rendered in jsdom: what is shown in each state, what a click or a key sends |
 | `tests/gen-protocol.test.ts` | The type generator's decisions: fresh, regenerate, keep the old types when the binary fails |
-| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the start folder, what a Dock start lacks, stopping the server, when a close of the window is held back |
+| `src-tauri/src/tests.rs` | `lib.rs` split into functions that take their inputs: binary and home lookup, line forwarding, the start folder, what a Dock start lacks, stopping the server, when a close of the window is held back, whether Windows knows the app |
 
 A component test starts with `// @vitest-environment jsdom` and imports `render`, `screen`,
 `fireEvent` from `./dom`, which unmounts after each test. Requests are checked on a mocked

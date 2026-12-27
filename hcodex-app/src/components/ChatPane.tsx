@@ -1,24 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  addToTurn,
   agentLabel,
   dismissNotice,
   displayCommand,
   interrupt,
   itemKey,
   sendTurn,
+  sessionTitle,
   startThread,
   switchProvider,
+  takeReturned,
   useAgentRows,
   useApprovals,
   useError,
   useItems,
   useNotices,
+  usePending,
   usePlan,
   useRetry,
+  useReturned,
   useThread,
   useThreads,
   useUsage,
   type ModelChoice,
+  type Pending,
   type Plan,
   type SessionKind,
   type UiItem,
@@ -90,7 +96,10 @@ export function ChatPane(props: Props) {
 
   // Without a thread, the folder tells one session of a mode from the next.
   const seat = rootId ? sessionKey : `${sessionKey}${cwd}`;
-  const running = root?.state === "running" || root?.state === "waiting" || !!sending[seat];
+  const inTurn = root?.state === "running" || root?.state === "waiting";
+  const running = inTurn || !!sending[seat];
+  const pending = usePending(rootId);
+  const returned = useReturned(rootId);
   const switching = !!(root && choice.provider && root.provider && choice.provider !== root.provider);
 
   // The list follows its end while the reader is there, and stops once they scroll up to
@@ -107,13 +116,25 @@ export function ChatPane(props: Props) {
   // A question takes its room from the list, so the step it asks about would slip out of view.
   useEffect(() => {
     if (following.current) listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
-  }, [items, rootId, approvals.length]);
+  }, [items, rootId, approvals.length, pending.length]);
+
+  // Messages the agent did not get to read come back in front of what is being typed. Those of
+  // another session wait until it is opened.
+  useEffect(() => {
+    const text = rootId && returned ? takeReturned(rootId) : "";
+    if (text) setDrafts((d) => ({ ...d, [sessionKey]: d[sessionKey] ? `${text}\n${d[sessionKey]}` : text }));
+  }, [rootId, returned, sessionKey]);
 
   const send = useCallback(async () => {
     const text = input.trim();
-    if (!text || running) return;
+    if (!text || (running && !(inTurn && rootId))) return;
     // Whoever sends a message wants to see what comes of it.
     following.current = true;
+    if (inTurn && rootId) {
+      setDrafts(({ [sessionKey]: _sent, ...rest }) => rest);
+      addToTurn(rootId, text, choice.model);
+      return;
+    }
     // The session the message ends up in: the thread it creates or forks gets a key of its own.
     // (State updaters run later, so each one is given the key as it is now.)
     let key = sessionKey;
@@ -153,8 +174,8 @@ export function ChatPane(props: Props) {
         id = await switchProvider(id, cwd, choice, opts);
         moveTo(id);
       }
-      // A turn the server refused is the thread's own error; the message still has to come back.
-      if (!(await sendTurn(id, text, choice.model))) giveBack();
+      // Of a turn the server refuses the store keeps the reason, and the message to take back.
+      await sendTurn(id, text, choice.model);
     } catch (e) {
       const at = key;
       setSendErrors((all) => ({ ...all, [at]: String(e) }));
@@ -162,13 +183,10 @@ export function ChatPane(props: Props) {
     } finally {
       setSending((b) => seats.reduce(without, b));
     }
-  }, [input, sessionKey, seat, running, rootId, switching, cwd, choice, kind, props.catalog, onRootChange]);
+  }, [input, sessionKey, seat, running, inTurn, rootId, switching, cwd, choice, kind, props.catalog, onRootChange]);
 
   const error = localError || rootError;
-  // A thread gets its server-side title after the first turn; until then use the first message.
-  const firstMessage = items.find((x) => x.item.type === "userMessage")?.item;
-  const firstText = firstMessage?.type === "userMessage" ? firstMessage.content.map((c) => ("text" in c ? c.text : "")).join("").trim().split("\n")[0] : "";
-  const title = root?.title && root.title !== "(untitled)" ? root.title : firstText || (kind === "chat" ? "New chat" : "New session");
+  const title = sessionTitle(root, items) || (kind === "chat" ? "New chat" : "New session");
   const active = agents.filter((a) => a.state === "running" || a.state === "waiting").length;
   const finished = agents.length - active;
 
@@ -217,6 +235,7 @@ export function ChatPane(props: Props) {
             </div>
           ))}
           <Transcript items={items} running={running} plan={plan} retry={retry} links={kind === "code"} onOpenFile={onOpenFile} onOpenAgent={props.onOpenAgent} />
+          {pending.length > 0 && <PendingMessages list={pending} asked={approvals.length > 0} />}
           {error && <div className="error small">{error}</div>}
         </div>
       </div>
@@ -229,7 +248,7 @@ export function ChatPane(props: Props) {
           <textarea
             value={input}
             rows={2}
-            placeholder={kind === "chat" ? "Message hcodex" : "Message or give a task"}
+            placeholder={inTurn ? "Add to the running task" : kind === "chat" ? "Message hcodex" : "Message or give a task"}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               // Enter sends; Shift+Enter adds a line. Ignore Enter while an IME is composing.
@@ -247,12 +266,13 @@ export function ChatPane(props: Props) {
               </span>
             )}
             <span className="grow" />
-            {running && rootId ? (
+            {running && rootId && (
               <button className="send stop" onClick={() => interrupt(rootId)} title="Stop" aria-label="Stop">
                 <Icon name="stop" size={14} />
               </button>
-            ) : (
-              <button className="send" onClick={send} disabled={!input.trim()} title="Send (Enter)" aria-label="Send">
+            )}
+            {(!(running && rootId) || (inTurn && input.trim())) && (
+              <button className="send" onClick={send} disabled={!input.trim()} title={inTurn ? "Add to the running task (Enter)" : "Send (Enter)"} aria-label="Send">
                 <Icon name="up" size={14} />
               </button>
             )}
@@ -267,6 +287,22 @@ export function ChatPane(props: Props) {
         </div>
       </div>
     </section>
+  );
+}
+
+/** Messages for the running turn that the agent has not read yet; `asked`: it waits for an answer first. */
+function PendingMessages({ list, asked }: { list: Pending[]; asked: boolean }) {
+  return (
+    <>
+      {list.map((p) => (
+        <div key={p.id} className="msg user pending">
+          {p.text}
+        </div>
+      ))}
+      <div className="pending-note tiny muted" role="status">
+        {`The agent reads ${list.length === 1 ? "it" : "them"} ${asked ? "after you answer the question below" : "at its next step"}`}
+      </div>
+    </>
   );
 }
 

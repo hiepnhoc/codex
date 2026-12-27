@@ -531,6 +531,22 @@ describe("Sessions: a session's row", () => {
     expect(row("Busy").getAttribute("title")).not.toContain("Waiting");
   });
 
+  it.each([
+    ["finished", "status-ready", "Finished, not opened yet"],
+    ["failed", "status-error", "Failed, not opened yet"],
+  ] as const)("marks a session that %s while nobody looked, in place of its age", async (unread, dot, words) => {
+    vi.mocked(useThreads).mockReturnValue({ a: { id: "a", state: "idle", unread } as ThreadMeta, b: { id: "b", state: "running", unread } as ThreadMeta });
+    request.mockResolvedValueOnce(page([thread("a", { name: "Over" }), thread("b", { name: "Busy" })]));
+    await loaded();
+    expect(row("Over").querySelector(`.dot.${dot}`)).not.toBeNull();
+    expect(row("Over").querySelector(".session-age")).toBeNull();
+    expect(row("Over").getAttribute("title")!.split("\n")[1]).toBe(words);
+    // What a session does now comes before what it did.
+    expect(row("Busy").querySelector(`.${dot}`)).toBeNull();
+    expect(row("Busy").querySelector(".status-running")).not.toBeNull();
+    expect(row("Busy").getAttribute("title")).not.toContain("not opened");
+  });
+
   it.each(["idle", "done", "error", "closed", "notLoaded"] as const)("shows the age of a session the store holds as %s", async (state) => {
     live({ a: state });
     request.mockResolvedValueOnce(page([thread("a", { name: "T" })]));

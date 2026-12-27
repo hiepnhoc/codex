@@ -680,6 +680,139 @@ fn close_window(window: tauri::WebviewWindow, close: State<'_, CloseState>) -> R
     window.close().map_err(|e| e.to_string())
 }
 
+// ------------------------------------------------------------------ notifications
+
+/// Whether the user has the window in front of them.
+#[cfg(not(windows))]
+#[tauri::command]
+fn in_front(window: tauri::WebviewWindow) -> bool {
+    window.is_focused().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+}
+
+/// Whether the user has the window in front of them: the foreground window is this program's.
+///
+/// `is_focused` does not know: the keyboard is in the web view, a window of its own, and the
+/// window around it counts as one that lost the focus.
+#[cfg(windows)]
+#[tauri::command]
+fn in_front() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        fn GetWindowThreadProcessId(window: *mut std::ffi::c_void, process: *mut u32) -> u32;
+    }
+    let mut process = 0;
+    // SAFETY: both are plain queries. A null or closed window leaves `process` at 0, which is
+    // no program's id, and `process` outlives the call that writes it.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// Shows a notification of the system. A click on it brings the window forward and tells the
+/// page which session (`thread_id`) it was about.
+///
+/// Off the main thread: the system is asked, and may take its time.
+#[tauri::command(async)]
+fn notify(
+    app: AppHandle,
+    thread_id: Option<String>,
+    title: String,
+    body: String,
+) -> Result<(), String> {
+    let identifier = app.config().identifier.clone();
+    let name = app.config().product_name.clone().unwrap_or_default();
+    show_notification(&identifier, &name, &title, &body, move || {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        let _ = app.emit("notification-clicked", thread_id.clone());
+    })
+}
+
+/// Windows shows the notifications of programs it knows, and drops the others without a word.
+/// It knows them by their Start menu shortcut, which the installers write: in the menu itself or
+/// in a folder of its own, for one user or for all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_shortcut(menus: &[PathBuf], name: &str, exists: impl Fn(&Path) -> bool) -> bool {
+    let link = format!("{name}.lnk");
+    menus.iter().any(|menu| {
+        let programs = menu.join(r"Microsoft\Windows\Start Menu\Programs");
+        exists(&programs.join(&link)) || exists(&programs.join(name).join(&link))
+    })
+}
+
+#[cfg(windows)]
+fn show_notification(
+    identifier: &str,
+    name: &str,
+    title: &str,
+    body: &str,
+    clicked: impl Fn() + Send + 'static,
+) -> Result<(), String> {
+    use tauri_winrt_notification::Toast;
+    let menus: Vec<PathBuf> = ["APPDATA", "ProgramData"]
+        .iter()
+        .filter_map(|var| std::env::var_os(var).map(PathBuf::from))
+        .collect();
+    // A copy that was never installed borrows PowerShell's name rather than say nothing.
+    let sender = if has_shortcut(&menus, name, Path::exists) {
+        identifier
+    } else {
+        Toast::POWERSHELL_APP_ID
+    };
+    Toast::new(sender)
+        .title(title)
+        .text1(body)
+        .on_activated(move |_| {
+            clicked();
+            Ok(())
+        })
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+/// The call returns when the notification is clicked or taken away, so it gets a thread of its
+/// own, which sleeps until then.
+#[cfg(target_os = "macos")]
+fn show_notification(
+    identifier: &str,
+    _name: &str,
+    title: &str,
+    body: &str,
+    clicked: impl Fn() + Send + 'static,
+) -> Result<(), String> {
+    use mac_notification_sys::{set_application, Notification, NotificationResponse};
+    // Refused after the first time, as it is set by then.
+    let _ = set_application(identifier);
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let sent = Notification::new()
+            .title(&title)
+            .message(&body)
+            .wait_for_click(true)
+            .send();
+        match sent {
+            Ok(NotificationResponse::Click) => clicked(),
+            Ok(_) => {}
+            Err(e) => eprintln!("notification: {e}"),
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn show_notification(
+    _identifier: &str,
+    _name: &str,
+    _title: &str,
+    _body: &str,
+    _clicked: impl Fn() + Send + 'static,
+) -> Result<(), String> {
+    Err("this system's notifications are not supported".into())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -694,7 +827,9 @@ pub fn run() {
             frontend_log,
             set_unsaved,
             close_heard,
-            close_window
+            close_window,
+            in_front,
+            notify
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {

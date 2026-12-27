@@ -1047,3 +1047,26 @@ fn edits_that_were_saved_meanwhile_stop_nothing() {
     close.unsaved = false;
     assert!(!close.stops(first + Duration::from_millis(100)));
 }
+
+// ------------------------------------------------------------------ notifications
+
+#[test]
+fn an_installed_app_is_known_by_its_start_menu_shortcut() {
+    let menus = [PathBuf::from("roaming"), PathBuf::from("all-users")];
+    let programs = |menu: &str| Path::new(menu).join(r"Microsoft\Windows\Start Menu\Programs");
+    let only = |there: PathBuf| has_shortcut(&menus, "hcodex", move |path| path == there);
+
+    assert!(only(programs("roaming").join("hcodex.lnk")));
+    assert!(only(
+        programs("all-users").join("hcodex").join("hcodex.lnk")
+    ));
+}
+
+#[test]
+fn a_copy_that_was_never_installed_is_not_known() {
+    let menus = [PathBuf::from("roaming")];
+    assert!(!has_shortcut(&menus, "hcodex", none));
+    // Another program's shortcut says nothing of this one.
+    assert!(!has_shortcut(&menus, "hcodex", |path| path.ends_with("codex.lnk")));
+    assert!(!has_shortcut(&[], "hcodex", |_| true));
+}

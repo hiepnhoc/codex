@@ -7,9 +7,11 @@ import { locateGitBash } from "./lib/git";
 import { loadCatalog, type Catalog } from "./lib/models";
 import { addPane, closeFilePanes, closePane, loadPanes, openFilePane, openPane, paneForKey, savePanes, type PaneKind } from "./lib/panes";
 import { fileNames, isDirty, patchFile, readOpenFile, saveFile, type OpenFile } from "./lib/openFiles";
+import { wording } from "./lib/notify";
 import { isWindows } from "./lib/platform";
-import { resumeThread, useAgentRows, useDiff, useHasItems, useThread, wireStore, type ModelChoice, type SessionKind } from "./lib/store";
+import { markRead, markUnread, onSessionEvent, resumeThread, useAgentRows, useDiff, useHasItems, useThread, wireStore, type ModelChoice, type SessionKind } from "./lib/store";
 import type { Thread } from "./protocol/v2/Thread";
+import type { ThreadReadResponse } from "./protocol/v2/ThreadReadResponse";
 import { ChatPane } from "./components/ChatPane";
 import { DialogHost } from "./components/Dialog";
 import { Logo } from "./components/Icon";
@@ -435,6 +437,45 @@ export default function App() {
     },
     [chatDir, cwd, goTo, letGo, moveTo, setRoot],
   );
+
+  // The session the user looks at: none while a page covers it.
+  const inView = page ? null : rootId;
+  const inViewRef = useRef(inView);
+  inViewRef.current = inView;
+  const unread = root?.unread;
+  useEffect(() => {
+    if (inView) markRead(inView);
+  }, [inView, unread]);
+
+  // Tell the user of what they cannot see: a session that is not in view, or any of them while
+  // the window is behind another one.
+  useEffect(
+    () =>
+      onSessionEvent(async (e) => {
+        // A question of a thread the app does not know stands in whichever session is open.
+        const seen = inViewRef.current !== null && (e.threadId === null || e.threadId === inViewRef.current);
+        // One that asks has a mark for as long as it waits.
+        if (!seen && e.threadId && e.kind !== "question") markUnread(e.threadId, e.kind);
+        if (!seen || !(await transport.inFront())) transport.notify(wording(e));
+      }),
+    [],
+  );
+
+  const openById = useCallback(
+    async (id: string | null) => {
+      if (!id) return;
+      const mine = ++going.current;
+      if (id === rootId) return setPage(null);
+      try {
+        const { thread } = await rpc.request<ThreadReadResponse>("thread/read", { threadId: id });
+        if (mine === going.current) await openSession(thread);
+      } catch (e) {
+        if (mine === going.current) setNotice(`open session failed: ${e}`);
+      }
+    },
+    [rootId, openSession],
+  );
+  useEffect(() => transport.onNotificationClick(openById), [openById]);
 
   /** The default provider moved while a session was open: the next new session starts on it. */
   const defaultMoved = useRef(false);

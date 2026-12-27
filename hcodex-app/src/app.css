@@ -208,6 +208,9 @@ body.resizing { cursor: col-resize; user-select: none; -webkit-user-select: none
   align-self: flex-end; max-width: 78%; white-space: pre-wrap; background: var(--bg-raised);
   border-radius: 18px 18px 5px 18px; padding: 9px 15px; margin: 14px 0 6px;
 }
+/* Sent into the running turn, and not read by the agent yet. */
+.msg.user.pending { background: none; border: 1px dashed var(--border-strong); color: var(--fg-soft); margin-bottom: 0; }
+.pending-note { align-self: flex-end; margin: 3px 4px 8px; }
 .msg.assistant { padding: 5px 0; position: relative; }
 /* Shown on hover, floating at the message's corner so it takes no room in the transcript. */
 .msg-actions {

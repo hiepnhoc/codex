@@ -126,17 +126,27 @@ export function Sessions({ kind, cwd, chatDir, activeRootId, refreshKey, onOpen,
   };
 
   const row = (t: Thread) => {
-    const state = live[t.id]?.state;
-    const waiting = state === "waiting";
+    const { state, unread } = live[t.id] ?? {};
+    // What it does now comes before how it ended the last time.
+    const mark =
+      state === "waiting"
+        ? { dot: "status-waiting", says: "Waiting for your answer" }
+        : state === "running"
+          ? { dot: "status-running", says: "" }
+          : unread === "failed"
+            ? { dot: "status-error", says: "Failed, not opened yet" }
+            : unread
+              ? { dot: "status-ready", says: "Finished, not opened yet" }
+              : null;
     return (
       <div
         key={t.id}
         className={`session-row ${t.id === activeRootId ? "selected" : ""}`}
-        title={`${title(t) || "Untitled"}${waiting ? "\nWaiting for your answer" : ""}\n${t.modelProvider} · ${t.model ?? "?"}\n${t.cwd}`}
+        title={`${title(t) || "Untitled"}${mark?.says ? `\n${mark.says}` : ""}\n${t.modelProvider} · ${t.model ?? "?"}\n${t.cwd}`}
         onClick={() => onOpen(t)}
       >
         <span className={`session-title ${title(t) ? "" : "blank"}`}>{title(t) || "Untitled"}</span>
-        {waiting ? <span className="dot status-waiting" /> : state === "running" ? <span className="dot status-running" /> : <span className="session-age">{ago(lastUsed(t))}</span>}
+        {mark ? <span className={`dot ${mark.dot}`} /> : <span className="session-age">{ago(lastUsed(t))}</span>}
       </div>
     );
   };

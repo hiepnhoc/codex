@@ -22,7 +22,9 @@ import type { ThreadStartResponse } from "../protocol/v2/ThreadStartResponse";
 import type { ThreadResumeResponse } from "../protocol/v2/ThreadResumeResponse";
 import type { ThreadForkResponse } from "../protocol/v2/ThreadForkResponse";
 import type { ThreadReadResponse } from "../protocol/v2/ThreadReadResponse";
+import type { TurnError } from "../protocol/v2/TurnError";
 import type { TurnStartParams } from "../protocol/v2/TurnStartParams";
+import type { TurnStartResponse } from "../protocol/v2/TurnStartResponse";
 import type { ItemStartedNotification } from "../protocol/v2/ItemStartedNotification";
 import type { ItemCompletedNotification } from "../protocol/v2/ItemCompletedNotification";
 import type { AgentMessageDeltaNotification } from "../protocol/v2/AgentMessageDeltaNotification";
@@ -112,6 +114,8 @@ export type ThreadMeta = {
   /** False until `thread/read` (or start/resume) filled in the real metadata. */
   known: boolean;
   historyLoaded: boolean;
+  /** How the last turn ended, when that has not been seen: another session was open. */
+  unread?: "finished" | "failed" | null;
 };
 
 /** A decision by its name (a command, a file change), or the whole answer (anything else). */
@@ -139,6 +143,23 @@ export type Notice = { id: string; text: string };
  */
 export type Usage = { used: number; window: number | null; last: TokenUsageBreakdown; total: TokenUsageBreakdown };
 
+/**
+ * A message typed while a turn ran, from the moment it is sent until the agent has read it. The
+ * server takes it at once and hands it over at the agent's next step, or forgets it when the turn
+ * is stopped before that.
+ */
+export type Pending = {
+  /** Sent along with the message; the transcript's copy carries it too (`clientId`). */
+  id: string;
+  text: string;
+  /** Model of the turn it starts, when the running one is over before it arrives. */
+  model: string | null;
+  /** The turn that took it; null while no turn has. */
+  turnId: string | null;
+  /** Not on its way: the turn is still starting, or is one that takes no messages. */
+  held: boolean;
+};
+
 type State = {
   threads: Record<string, ThreadMeta>;
   items: Record<string, UiItem[]>;
@@ -150,11 +171,26 @@ type State = {
   usage: Record<string, Usage>;
   approvals: Approval[];
   plans: Record<string, Plan>;
+  pending: Record<string, Pending[]>;
+  /** Messages no agent read, for the composer of their session to take back. */
+  returned: Record<string, string>;
+};
+
+/** Something of a session that its user may be waiting for. */
+export type SessionEvent = {
+  kind: "finished" | "failed" | "question";
+  /** Main thread of the session; null when a thread asks that the app has not been told about. */
+  threadId: string | null;
+  /** Empty when it has no name yet. */
+  title: string;
+  /** What the agent said last, why it failed, or what it asks for. One line. */
+  detail: string;
 };
 
 const EMPTY_ITEMS: UiItem[] = [];
+const NO_PENDING: Pending[] = [];
 
-let state: State = { threads: {}, items: {}, diffs: {}, errors: {}, retries: {}, notices: [], usage: {}, approvals: [], plans: {} };
+let state: State = { threads: {}, items: {}, diffs: {}, errors: {}, retries: {}, notices: [], usage: {}, approvals: [], plans: {}, pending: {}, returned: {} };
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<State>) {
@@ -187,6 +223,13 @@ export function stateFromStatus(status: ThreadStatus, prev: ThreadMeta | undefin
 export function titleOf(t: Thread): string {
   const text = (t.name ?? t.preview ?? "").trim().split("\n")[0].trimEnd();
   return text || "(untitled)";
+}
+
+/** What a session is called: its title, else its first message (the server names it after the first turn); empty for a new one. */
+export function sessionTitle(t: ThreadMeta | null | undefined, items: UiItem[]): string {
+  if (t?.title && t.title !== "(untitled)") return t.title;
+  const first = items.find((x) => x.item.type === "userMessage")?.item;
+  return first?.type === "userMessage" ? first.content.map((c) => ("text" in c ? c.text : "")).join("").trim().split("\n")[0] : "";
 }
 
 function placeholder(id: string, parentId: string | null): ThreadMeta {
@@ -497,6 +540,60 @@ function setHistory(threadId: string, turns: Turn[]) {
   patchThread(threadId, { historyLoaded: true });
 }
 
+// ---------------------------------------------------------------- what a session's user waits for
+
+const sessionListeners = new Set<(e: SessionEvent) => void>();
+
+/** `cb` hears of every session that finishes, fails or asks. What the user stopped is not told of. */
+export function onSessionEvent(cb: (e: SessionEvent) => void): () => void {
+  sessionListeners.add(cb);
+  return () => sessionListeners.delete(cb);
+}
+
+/** The threads this app started or opened: its sessions. The server has others, of its own and sub-agents. */
+const opened = new Set<string>();
+
+function tell(kind: SessionEvent["kind"], threadId: string | null, detail: string) {
+  const title = threadId ? sessionTitle(state.threads[threadId], state.items[threadId] ?? EMPTY_ITEMS) : "";
+  sessionListeners.forEach((l) => l({ kind, threadId, title, detail }));
+}
+
+/** The first line of the turn's last answer, without the marks of a heading or a list. */
+function lastWords(threadId: string, turnId: string): string {
+  const list = state.items[threadId] ?? EMPTY_ITEMS;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const { item, stream } = list[i];
+    if (list[i].turnId !== turnId || item.type !== "agentMessage") continue;
+    const line = (item.text || stream).split("\n").find((l) => l.trim());
+    return line ? line.trim().replace(/^(#+|[-*>])\s+/, "").replace(/\*\*|`/g, "") : "";
+  }
+  return "";
+}
+
+const asksFor = (kind: Approval["kind"], params: unknown): string => {
+  switch (kind) {
+    case "command":
+      return "Wants to run a command";
+    case "file":
+      return "Wants to change files";
+    case "permissions":
+      return "Asks for more permissions";
+    case "input":
+      return "Asks you a question";
+    case "elicitation":
+      return `${(params as McpServerElicitationRequestParams).serverName} asks you a question`;
+  }
+};
+
+export function markUnread(threadId: string, how: "finished" | "failed") {
+  if (state.threads[threadId]) patchThread(threadId, { unread: how });
+}
+
+/** The session is in view. */
+export function markRead(threadId: string) {
+  if (state.threads[threadId]?.unread) patchThread(threadId, { unread: null });
+}
+
 // ---------------------------------------------------------------- notifications
 
 let wired = false;
@@ -521,16 +618,18 @@ export function wireStore() {
     const { threadId } = p as ThreadClosedNotification;
     if (state.threads[threadId]) patchThread(threadId, { state: "closed", turnStartedAt: null });
     settleItems(threadId);
+    handBack(threadId, () => true);
   });
   rpc.onNotification("turn/started", (p) => {
     const { threadId, turn } = p as TurnStartedNotification;
     ensureThread(threadId);
     starting.delete(threadId);
     whole.add(turnKey(threadId, turn.id));
-    patchThread(threadId, { state: "running", turnStartedAt: Date.now(), turnId: turn.id });
+    patchThread(threadId, { state: "running", turnStartedAt: Date.now(), turnId: turn.id, unread: null });
     const { [threadId]: _dropped, ...errors } = state.errors;
     set({ errors });
     clearRetry(threadId);
+    sendHeld(threadId);
   });
   rpc.onNotification("error", (p) => {
     const { threadId, error, willRetry } = p as ErrorNotification;
@@ -572,6 +671,16 @@ export function wireStore() {
     if (state.approvals.some((a) => a.threadId === threadId && a.params.turnId === turn.id)) {
       set({ approvals: state.approvals.filter((a) => !(a.threadId === threadId && a.params.turnId === turn.id)) });
     }
+    ended.set(threadId, turn.id);
+    // What the agent has read of this turn's messages has left the list by now. One that is
+    // still being answered for is settled by that answer (`deliver`).
+    const over = turn.status === "completed";
+    handBack(threadId, (p) => p.turnId === turn.id || (p.held && !over));
+    // A message that is still on its way starts the next turn: the session is not done.
+    const goesOn = state.pending[threadId]?.length;
+    if (over) sendHeld(threadId);
+    if (goesOn || !opened.has(threadId) || turn.status === "interrupted") return;
+    tell(failed ? "failed" : "finished", threadId, failed ? state.errors[threadId] : lastWords(threadId, turn.id));
   });
   rpc.onNotification("turn/plan/updated", (p) => {
     const { threadId, turnId, explanation, plan } = p as TurnPlanUpdatedNotification;
@@ -599,12 +708,14 @@ export function wireStore() {
     const { threadId, turnId, item } = p as ItemStartedNotification;
     ensureThread(threadId);
     clearRetry(threadId);
+    arrived(threadId, item);
     upsertItem(threadId, turnId ?? "", item, false);
   });
   rpc.onNotification("item/completed", (p) => {
     const { threadId, turnId, item } = p as ItemCompletedNotification;
     ensureThread(threadId);
     clearRetry(threadId);
+    arrived(threadId, item);
     upsertItem(threadId, turnId ?? "", item, true);
   });
   rpc.onNotification("item/agentMessage/delta", (p) => {
@@ -639,6 +750,8 @@ export function wireStore() {
         },
       } as Approval;
       set({ approvals: [...state.approvals, approval] });
+      const root = rootOf(state.threads, approval.threadId);
+      tell("question", state.threads[root] ? root : null, asksFor(kind, params));
     });
   // The server hears an error with this reason, and the user reads the same one.
   const refuse = (threadId: string | null | undefined, reason: string) => {
@@ -691,6 +804,7 @@ export type ModelChoice = { provider: string; model: string };
 
 function adopt(r: ThreadStartResponse | ThreadResumeResponse | ThreadForkResponse) {
   upsertThread(r.thread, { provider: r.modelProvider, model: r.model });
+  opened.add(r.thread.id);
   return r.thread.id;
 }
 
@@ -780,31 +894,57 @@ export async function loadHistory(threadId: string): Promise<void> {
   }
 }
 
-/** Starts a turn. `false` when the server did not take it: the reason is then the thread's error. */
-export async function sendTurn(threadId: string, text: string, model: string | null): Promise<boolean> {
-  const params: TurnStartParams = {
-    threadId,
-    input: [{ type: "text", text, text_elements: [] }],
-    model: model || null,
-  };
+const userInput = (text: string): TurnStartParams["input"] => [{ type: "text", text, text_elements: [] }];
+
+/**
+ * Starts a turn. `false` when the server did not take it: the reason is then the thread's error,
+ * and the text waits to be taken back (`useReturned`).
+ */
+export function sendTurn(threadId: string, text: string, model: string | null): Promise<boolean> {
+  return startTurn(threadId, text, model);
+}
+
+/** `pendingId`: the message was meant for a turn that is over, and is on the list of its thread. */
+async function startTurn(threadId: string, text: string, model: string | null, pendingId?: string): Promise<boolean> {
+  const params: TurnStartParams = { threadId, input: userInput(text), model: model || null };
+  if (pendingId) params.clientUserMessageId = pendingId;
   patchThread(threadId, { state: "running", turnStartedAt: Date.now() });
   // Why the last turn failed says nothing about this one.
   const { [threadId]: _dropped, ...errors } = state.errors;
   set({ errors, diffs: { ...state.diffs, [threadId]: null } });
   starting.add(threadId);
+  stopped.delete(threadId);
   try {
-    await rpc.request("turn/start", params);
+    const r = await rpc.request<Partial<TurnStartResponse> | null>("turn/start", params);
+    const turnId = r?.turn?.id;
+    if (!pendingId || !turnId) return true;
+    patchPending(threadId, pendingId, { turnId });
+    if (ended.get(threadId) === turnId) handBack(threadId, (p) => p.id === pendingId);
+    // The old turn was still there, and the server put the message into it: no start of a turn
+    // will be announced.
+    if (starting.has(threadId) && state.threads[threadId]?.turnId === turnId && ended.get(threadId) !== turnId) {
+      starting.delete(threadId);
+      sendHeld(threadId);
+    }
     return true;
   } catch (e) {
     starting.delete(threadId);
     patchThread(threadId, { state: "error", turnStartedAt: null });
     set({ errors: { ...state.errors, [threadId]: String(e) } });
+    if (!pendingId) giveBack(threadId, [text]);
+    handBack(threadId, (p) => p.held || p.id === pendingId, false);
     return false;
   }
 }
 
 /** Threads whose turn was asked for and has not been announced: its id is not known yet. */
 const starting = new Set<string>();
+
+/** Threads whose turn the user has stopped, until they start another. */
+const stopped = new Set<string>();
+
+/** The last turn of each thread that is over. */
+const ended = new Map<string, string>();
 
 /**
  * Stops the running turn. The server wants the id of the turn it should stop and refuses any
@@ -813,7 +953,113 @@ const starting = new Set<string>();
 export function interrupt(threadId: string) {
   const turnId = starting.has(threadId) ? "" : (state.threads[threadId]?.turnId ?? "");
   const params: TurnInterruptParams = { threadId, turnId };
+  stopped.add(threadId);
   rpc.request("turn/interrupt", params).catch(() => {});
+}
+
+// ---------------------------------------------------------------- messages for a running turn
+
+let messages = 0;
+const session = Date.now().toString(36);
+
+function setPending(threadId: string, list: Pending[]) {
+  const { [threadId]: _old, ...rest } = state.pending;
+  set({ pending: list.length ? { ...rest, [threadId]: list } : rest });
+}
+
+const findPending = (threadId: string, id: string) => state.pending[threadId]?.find((p) => p.id === id);
+
+function patchPending(threadId: string, id: string, patch: Partial<Pending>) {
+  if (findPending(threadId, id)) setPending(threadId, state.pending[threadId].map((p) => (p.id === id ? { ...p, ...patch } : p)));
+}
+
+/** The agent has read a message: from here on it is an item of the transcript like any other. */
+function arrived(threadId: string, item: ThreadItem) {
+  if (item.type !== "userMessage" || !item.clientId || !findPending(threadId, item.clientId)) return;
+  setPending(threadId, state.pending[threadId].filter((p) => p.id !== item.clientId));
+}
+
+function giveBack(threadId: string, texts: string[]) {
+  const before = state.returned[threadId];
+  set({ returned: { ...state.returned, [threadId]: [...(before ? [before] : []), ...texts].join("\n") } });
+}
+
+/** Takes the messages `which` names off the list and gives them back; `tell` says so in the transcript. */
+function handBack(threadId: string, which: (p: Pending) => boolean, tell = true) {
+  const list = state.pending[threadId] ?? NO_PENDING;
+  const back = list.filter(which);
+  if (!back.length) return;
+  setPending(threadId, list.filter((p) => !which(p)));
+  giveBack(threadId, back.map((p) => p.text));
+  if (!tell) return;
+  notice(threadId, back.length === 1 ? "The agent stopped before it read your message. It is back in the box." : `The agent stopped before it read your ${back.length} messages. They are back in the box.`);
+}
+
+function sendHeld(threadId: string) {
+  for (const p of state.pending[threadId] ?? NO_PENDING) if (p.held) void deliver(threadId, p.id);
+}
+
+const isLive = (t: ThreadMeta | undefined) => t?.state === "running" || t?.state === "waiting";
+
+/** The turn that runs is one that takes no messages: a compaction, a review. */
+function takesNone(e: unknown): boolean {
+  const info = ((e as { data?: Partial<TurnError> | null } | null)?.data ?? null)?.codexErrorInfo;
+  return typeof info === "object" && info !== null && "activeTurnNotSteerable" in info;
+}
+
+/** The turn was over, or another one had begun, when the message got there. */
+const tooLate = (e: unknown) => /no active turn to steer|expected active turn id/.test(String(e));
+
+/** Hands one message of the list to the running turn, or starts a turn with it when none runs. */
+async function deliver(threadId: string, id: string): Promise<void> {
+  const p = findPending(threadId, id);
+  if (!p) return;
+  if (starting.has(threadId)) return patchPending(threadId, id, { held: true });
+  if (p.held) patchPending(threadId, id, { held: false });
+  const t = state.threads[threadId];
+  if (!isLive(t) || !t.turnId) return void (await startTurn(threadId, p.text, p.model, id));
+  const turnId = t.turnId;
+  const params: TurnSteerParams = { threadId, input: userInput(p.text), expectedTurnId: turnId, clientUserMessageId: id };
+  try {
+    await rpc.request("turn/steer", params);
+  } catch (e) {
+    // Given back meanwhile, as its thread was closed.
+    if (!findPending(threadId, id)) return;
+    const now = state.threads[threadId];
+    const same = isLive(now) && now.turnId === turnId;
+    if (takesNone(e)) {
+      if (same) return patchPending(threadId, id, { held: true });
+    } else if (!tooLate(e)) {
+      set({ errors: { ...state.errors, [threadId]: String(e) } });
+      return handBack(threadId, (x) => x.id === id, false);
+    }
+    // A stop means that nothing more is to happen; so does a turn that failed.
+    if (stopped.has(threadId) || now?.state === "error") return handBack(threadId, (x) => x.id === id);
+    // The server knows of the end before the app does: a turn is started all the same.
+    if (same) return void (await startTurn(threadId, p.text, p.model, id));
+    return deliver(threadId, id);
+  }
+  patchPending(threadId, id, { turnId });
+  // The turn was over by the time the server's yes was heard, and the message was not read.
+  if (ended.get(threadId) === turnId) handBack(threadId, (x) => x.id === id);
+}
+
+/**
+ * Sends a message into the turn that runs, whichever session is in view by then. The agent reads
+ * it at its next step. A turn that is over before the message arrives is followed by one that
+ * starts with it; one that is stopped or fails before the agent reads it gives it back.
+ */
+export function addToTurn(threadId: string, text: string, model: string | null) {
+  const id = `app-${session}-${++messages}`;
+  setPending(threadId, [...(state.pending[threadId] ?? NO_PENDING), { id, text, model, turnId: null, held: false }]);
+  void deliver(threadId, id);
+}
+
+/** The messages nobody read, for the composer; they are its own from then on. */
+export function takeReturned(threadId: string): string {
+  const { [threadId]: text = "", ...returned } = state.returned;
+  if (text) set({ returned });
+  return text;
 }
 
 /** Whether a turn typed for this thread is taken, as far as the app can tell. */
@@ -834,7 +1080,7 @@ export type Delivery = "turn" | "mail";
 export async function messageAgent(threadId: string, text: string): Promise<Delivery> {
   const t = state.threads[threadId];
   if (!t) throw new Error("This agent is not part of the open session.");
-  const input: TurnStartParams["input"] = [{ type: "text", text, text_elements: [] }];
+  const input = userInput(text);
   if (takesDirectInput(t)) {
     if (t.state === "running" && t.turnId && !starting.has(threadId)) {
       const params: TurnSteerParams = { threadId, input, expectedTurnId: t.turnId };
@@ -949,6 +1195,16 @@ export function useRetry(id: string | null): string {
 
 export function useNotices(): Notice[] {
   return useSyncExternalStore(subscribe, () => state.notices);
+}
+
+/** Messages sent into the running turn that the agent has not read yet. */
+export function usePending(id: string | null): Pending[] {
+  return useSyncExternalStore(subscribe, () => (id ? (state.pending[id] ?? NO_PENDING) : NO_PENDING));
+}
+
+/** Text of messages nobody read, until `takeReturned` takes it. */
+export function useReturned(id: string | null): string {
+  return useSyncExternalStore(subscribe, () => (id ? (state.returned[id] ?? "") : ""));
 }
 
 export function useAgentRows(rootId: string | null): AgentRow[] {

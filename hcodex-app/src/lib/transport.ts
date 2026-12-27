@@ -10,6 +10,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { Notification } from "./notify";
 
 export type ServerInfo = { codex_bin: string; codex_home: string | null; pid: number };
 
@@ -33,6 +34,12 @@ export interface Transport {
   onCloseRequest(cb: () => void): () => void;
   /** Closes the window, whatever is unsaved. */
   closeWindow(): void;
+  /** Whether the user has the window in front of them. */
+  inFront(): Promise<boolean>;
+  /** Shows a notification of the system. One it does not take is only logged. */
+  notify(n: Notification): void;
+  /** `cb` runs when a notification was clicked, with its session; the window is in front by then. */
+  onNotificationClick(cb: (threadId: string | null) => void): () => void;
 }
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -84,6 +91,19 @@ class TauriTransport implements Transport {
   closeWindow() {
     invoke("close_window").catch(() => {});
   }
+
+  inFront() {
+    return invoke<boolean>("in_front").catch(() => false);
+  }
+
+  notify({ threadId, title, body }: Notification) {
+    invoke("notify", { threadId, title, body }).catch((e) => console.warn("notification:", e));
+  }
+
+  onNotificationClick(cb: (threadId: string | null) => void) {
+    const stop = listen<string | null>("notification-clicked", (e) => cb(e.payload));
+    return () => void stop.then((off) => off());
+  }
 }
 
 const defaultWs = () => `ws://${location.host}/codex-ws`;
@@ -128,6 +148,15 @@ class WebSocketTransport implements Transport {
     return () => {};
   }
   closeWindow() {}
+
+  // The page of UI development asks for no permission to show notifications.
+  async inFront() {
+    return document.hasFocus();
+  }
+  notify() {}
+  onNotificationClick() {
+    return () => {};
+  }
 }
 
 export const transport: Transport = inTauri ? new TauriTransport() : new WebSocketTransport();

@@ -27,7 +27,7 @@ vi.mock("../src/lib/rpc", () => ({
 }));
 vi.mock("../src/lib/transport", () => ({
   inTauri: false,
-  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn(), setUnsaved: vi.fn(), onCloseRequest: vi.fn(), closeWindow: vi.fn() },
+  transport: { start: vi.fn(), send: vi.fn(), stop: vi.fn(), defaultCwd: vi.fn(), log: vi.fn(), setUnsaved: vi.fn(), onCloseRequest: vi.fn(), closeWindow: vi.fn(), inFront: vi.fn(), notify: vi.fn(), onNotificationClick: vi.fn(() => () => {}) },
 }));
 vi.mock("../src/lib/store", async (original) => ({
   ...(await original<typeof import("../src/lib/store")>()),

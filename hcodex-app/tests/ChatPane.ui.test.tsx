@@ -392,6 +392,8 @@ async function click(element: Element) {
 
 const turnInput = (threadId: string, text: string, model: string | null = "gpt-5") => ["turn/start", { threadId, input: [{ type: "text", text, text_elements: [] }], model }];
 
+const steered = (text: string, turnId = "turn-1") => ["turn/steer", { threadId: ROOT, input: [{ type: "text", text, text_elements: [] }], expectedTurnId: turnId, clientUserMessageId: expect.any(String) }];
+
 const scrollTo = vi.fn<(options: ScrollToOptions) => void>();
 let errors: MockInstance<typeof console.error>;
 
@@ -413,6 +415,7 @@ beforeEach(async () => {
       return { thread: found };
     },
     "turn/start": () => ({}),
+    "turn/steer": (p) => ({ turnId: p.expectedTurnId }),
     "turn/interrupt": () => ({}),
   };
   rpc.request.mockImplementation(async (method, params) => {
@@ -955,13 +958,96 @@ describe("composer: while a turn runs", () => {
     expect(errorText()).toBeUndefined();
   });
 
-  it("keeps what is typed and sends nothing on Enter", async () => {
+  it("offers to send next to stop once something is typed", () => {
     openRoot();
     showRoot();
     turnStarted();
-    await send("wait, also do this");
-    expect(requests()).toEqual([]);
-    expect(composer().value).toBe("wait, also do this");
+    type("   ");
+    expect(sendButton()).toBeNull();
+    type("wait, also do this");
+    expect(sendButton()).not.toBeNull();
+    expect(stopButton()).not.toBeNull();
+  });
+
+  it("adds what is typed to the running turn on Enter, and shows it as not read yet", async () => {
+    openRoot();
+    showRoot();
+    turnStarted();
+    await send("  wait, also do this ");
+    expect(requests()).toEqual([steered("wait, also do this")]);
+    expect(composer().value).toBe("");
+    expect(texts(".msg.user.pending")).toEqual(["wait, also do this"]);
+    expect(one(".pending-note")!.textContent).toBe("The agent reads it at its next step");
+  });
+
+  it("does the same on a click on send", async () => {
+    openRoot();
+    showRoot();
+    turnStarted();
+    type("also this");
+    await click(sendButton()!);
+    expect(requests()).toEqual([steered("also this")]);
+  });
+
+  it("shows the message once, as any other, when the agent has read it", async () => {
+    openRoot();
+    showRoot();
+    turnStarted();
+    await send("also this");
+    const id = (last(requests())[1] as Params).clientUserMessageId as string;
+    itemStarted({ type: "userMessage", id: "u2", clientId: id, content: [{ type: "text", text: "also this", text_elements: [] }] });
+    expect(texts(".msg.user")).toEqual(["also this"]);
+    expect(one(".pending")).toBeNull();
+    expect(one(".pending-note")).toBeNull();
+  });
+
+  it("says that a question comes first while the turn waits for its answer", async () => {
+    openRoot();
+    showRoot();
+    turnStarted();
+    void askApproval("command", 7, commandApproval());
+    statusChanged(ROOT, WAITING);
+    await send("use pnpm");
+    expect(one(".pending-note")!.textContent).toBe("The agent reads it after you answer the question below");
+  });
+
+  it("puts the message back in front of what is being typed when the turn is stopped first", async () => {
+    openRoot();
+    showRoot();
+    turnStarted();
+    await send("also this");
+    type("half a");
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(composer().value).toBe("also this\nhalf a");
+    expect(one(".pending")).toBeNull();
+    expect(texts(".notice")).toEqual(["The agent stopped before it read your message. It is back in the box."]);
+  });
+
+  it("stays on the session's provider for the running turn, whatever is picked for the next", async () => {
+    openRoot();
+    showRoot({ choice: OTHER });
+    turnStarted();
+    await send("also this");
+    expect(requests()).toEqual([steered("also this")]);
+  });
+
+  it("invites to add to the task, and to give one again once the turn is over", () => {
+    openRoot();
+    showRoot();
+    const rest = composer().placeholder;
+    turnStarted();
+    expect(composer().placeholder).toBe("Add to the running task");
+    turnCompleted();
+    expect(composer().placeholder).toBe(rest);
+  });
+
+  it("keeps what is typed while the thread is still being made: there is no turn to add to", async () => {
+    server["thread/start"] = () => new Promise(() => {});
+    show();
+    await send("first");
+    await send("second");
+    expect(requests().map(([method]) => method)).toEqual(["thread/start"]);
+    expect(composer().value).toBe("second");
   });
 
   it("offers to stop while the turn waits for an approval", () => {
@@ -1179,6 +1265,21 @@ describe("composer: each session has its own draft and its own send error", () =
     type("for the other one");
     act(() => open(ROOT));
     expect(composer().value).toBe("half a thought about the root session");
+    act(() => open(OTHER_ROOT));
+    expect(composer().value).toBe("for the other one");
+  });
+
+  it("leaves a message for a running turn in its session, and gives it back there", async () => {
+    turnStarted();
+    render(<Sessions first={ROOT} />);
+    await send("for the root session");
+    act(() => open(OTHER_ROOT));
+    expect(one(".pending")).toBeNull();
+    type("for the other one");
+    turnCompleted(ROOT, { status: "interrupted" });
+    expect(composer().value).toBe("for the other one");
+    act(() => open(ROOT));
+    expect(composer().value).toBe("for the root session");
     act(() => open(OTHER_ROOT));
     expect(composer().value).toBe("for the other one");
   });
