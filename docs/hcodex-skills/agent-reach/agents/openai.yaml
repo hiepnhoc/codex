@@ -1,0 +1,6 @@
+interface:
+  display_name: "Agent Reach"
+  short_description: "Search and read platforms a plain fetch cannot reach, read-only, through the Agent Reach CLI"
+  default_prompt: "Use $agent-reach to find and read what people say about this on the platforms it covers."
+policy:
+  allow_implicit_invocation: false

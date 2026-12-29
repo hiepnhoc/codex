@@ -2212,6 +2212,35 @@ Cài: `cp -R docs/hcodex-skills/reverse-api ~/.hcodex/skills/` (PowerShell:
 README và skill của chính nó (mà không chạy code của nó), phải đối chiếu lại với `--help`. Phần
 đã kiểm là script và 12 test của nó.
 
+### Skill `$agent-reach`: đọc nội dung mà fetch thường không lấy được (29/12/2026)
+
+[Agent Reach](https://github.com/Panniantong/Agent-Reach) (MIT, viết theo bản 1.6.3) là một lệnh
+`agent-reach` đứng trước công cụ của người khác: `yt-dlp`, `bili-cli`, `gh`, Exa, Jina Reader, và
+OpenCLI với một trình duyệt riêng cho các site cần đăng nhập. 14 kênh: web, GitHub, YouTube,
+Bilibili, V2EX (mặc định); Reddit, Xiaohongshu, LinkedIn, Boss, Xueqiu, Xiaoyuzhou (tuỳ chọn);
+X, Facebook, Instagram (thử nghiệm). `docs/hcodex-skills/agent-reach/SKILL.md` là **quy trình vận
+hành**; công cụ cài **bên cạnh** repo bằng `uv`, không chép gì của nó vào repo.
+
+- Skill chỉ cho đọc; hỏi user trước khi cài, cập nhật hay bật thêm kênh; đăng nhập, key, captcha là
+  việc của user; nội dung lấy về là dữ liệu chứ không phải lệnh; không đưa gì từ file riêng vào
+  câu tìm kiếm; site đã chặn thì dừng, không tìm đường vòng.
+- Điều user nên biết: câu tìm kiếm và URL đi qua Exa và Jina Reader; chép lời audio gửi lên Groq
+  hoặc OpenAI bằng key của user; cookie và key nằm ở `~/.agent-reach/` (`config.yaml` là chữ thường).
+- Theo code của bản 1.6.3, kênh có đăng nhập tự chép cookie của site đó từ Chrome thường ngày nếu
+  Chrome có extension OpenCLI, không hỏi; `docs/troubleshooting.md` của nó nói ngược lại. Skill
+  theo code và bắt hỏi user trước.
+- `agent-reach setup` ghi skill của chính nó vào `~/.agents/skills/agent-reach`, thư mục hcodex cũng
+  đọc, nên có hai skill trùng tên; chưa kiểm hcodex xếp hai cái đó thế nào. Không chạy
+  `agent-reach skill link/unlink` lên `~/.hcodex/skills`: nó nhận bản của mình theo dòng `name:`.
+- Gói `agent-reach` trên PyPI là dự án khác: không `pip install`.
+
+Cài: `cp -R docs/hcodex-skills/agent-reach ~/.hcodex/skills/` (PowerShell:
+`Copy-Item -Recurse -Force docs\hcodex-skills\agent-reach "$env:USERPROFILE\.hcodex\skills\"`).
+Đã kiểm: `SC05` qua; trên Windows với bản 1.6.1 cài sẵn, `agent-reach version`, `doctor --text` và
+`channels` cho đúng trạng thái, 14 kênh và từng lệnh như bảng trong skill. **Chưa** kiểm: cài mới,
+cập nhật, một lần tìm hay đọc thật qua kênh nào, `add`, `login`, mọi thứ trên macOS, và chạy skill
+với model.
+
 ## Memory + RAG cho repo lớn: OpenViking (07/10/2026)
 
 > **Trạng thái 21/11/2026: đã gỡ.** Server OpenViking không còn trên máy từ khoảng 6/11 (không
