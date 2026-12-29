@@ -101,6 +101,11 @@ size of the first request itself.
     python cross.py --models gpt-6.1-terra,claude-haiku-5-5 --repeat 2 --jobs 4
     python cross.py --report bench-results/cross-<run>
 
+`--max-requests 100` is a budget per harness and model: once it has made that many requests no
+further attempt starts (the one in flight finishes, so the total can end above the number), and
+every task gets its first run before any gets a second. A model the provider does not answer
+twice in a row is not asked again.
+
 `--dump` keeps each attempt's first request, `--dump-all` every request and response (to read
 why one attempt went the way it did). `gen_stress_tasks.py --verify` rewrites the three tasks
 that lean on the harness (`edit-in-large-file`, `noisy-test-output`, `thread-a-parameter`) and

@@ -324,6 +324,61 @@ class BenchWire(BenchCase):
             cross.provider_endpoint("nexus")
         self.assertIn("3.11", str(stopped.exception))
 
+    def capped_run(self, requests: dict[str, list[int]], statuses: dict[str, str], *argv: str, before: list[dict] = ()) -> tuple[list[tuple[str, str, int]], str]:
+        """cross.py's main loop with the harness replaced: each attempt costs the next number of `requests[model]`."""
+        folder = self.run_dir(list(before))
+        started: list[tuple[str, str, int]] = []
+
+        def attempt(recorder, harness, model, task, rep, timeout, keep):
+            started.append((model, task, rep))
+            cost = requests[model][min(len([a for a in started if a[0] == model]), len(requests[model])) - 1]
+            status = statuses.get(model, "pass")
+            return {"harness": harness, "model": model, "task": task, "rep": rep, "passed": status == "pass", "status": status, "seconds": 1.0, "requests": cost,
+                    "input_tokens": 10, "cached_tokens": 0, "output_tokens": 1, "peak_input_tokens": 10, "first_request_bytes": 1, "first_tools": 1, "wire_tool_calls": 1,
+                    "http_errors": cost if status == "unavailable" else 0, "usage_reported": 1}
+
+        out = io.StringIO()
+        with mock.patch.object(cross, "run_attempt", attempt), mock.patch.object(cross, "provider_endpoint", lambda provider: ("http://127.0.0.1:1", "k")), \
+                mock.patch.object(cross.wire, "Recorder", lambda base, token: types.SimpleNamespace(close=lambda: None)), \
+                mock.patch.object(sys, "argv", ["cross.py", "--harnesses", "hcodex", "--pause", "0", "--resume", folder, *argv]), contextlib.redirect_stdout(out):
+            self.assertEqual(cross.main(), 0)
+        return started, out.getvalue()
+
+    def test_BN75_a_request_cap_stops_a_model_after_every_task_had_a_turn(self):
+        """cross.py `--max-requests`: no attempt starts once a model has used that many requests, every task runs once before any runs twice, and the other models go on."""
+        tasks = "add-feature-parse-duration,find-the-caller"
+        started, out = self.capped_run({"hungry": [40], "lean": [5]}, {}, "--models", "hungry,lean", "--tasks", tasks, "--repeat", "4", "--max-requests", "100")
+        self.assertEqual(
+            [(task, rep) for model, task, rep in started if model == "hungry"],
+            [("add-feature-parse-duration", 0), ("find-the-caller", 0), ("add-feature-parse-duration", 1)],
+        )
+        self.assertEqual(len([a for a in started if a[0] == "lean"]), 8)
+        self.assertIn("hungry: 120 requests", out)
+        # Without the cap the order is the old one: a task's repeats follow each other.
+        started, _ = self.capped_run({"hungry": [40]}, {}, "--models", "hungry", "--tasks", tasks, "--repeat", "2")
+        self.assertEqual([(task, rep) for _, task, rep in started], [("add-feature-parse-duration", 0), ("add-feature-parse-duration", 1), ("find-the-caller", 0), ("find-the-caller", 1)])
+
+    def test_BN76_a_resumed_run_counts_the_requests_it_already_made(self):
+        """cross.py `--max-requests` with `--resume`: requests of the attempts already recorded count toward the cap."""
+        earlier = [{"harness": "hcodex", "model": "hungry", "task": "find-the-caller", "rep": 0, "passed": True, "status": "pass", "seconds": 1.0, "requests": 95,
+                    "input_tokens": 10, "cached_tokens": 0, "output_tokens": 1, "peak_input_tokens": 10, "first_request_bytes": 1, "first_tools": 1, "wire_tool_calls": 1, "http_errors": 0, "usage_reported": 1}]
+        started, _ = self.capped_run({"hungry": [10]}, {}, "--models", "hungry", "--tasks", "add-feature-parse-duration,find-the-caller", "--repeat", "3", "--max-requests", "100", before=earlier)
+        self.assertEqual([(task, rep) for _, task, rep in started], [("add-feature-parse-duration", 0)])
+
+    def test_BN77_a_model_the_provider_does_not_answer_is_left_alone(self):
+        """cross.py: after two attempts in a row that the provider never answered, that model is not asked again; a model that answers runs to the end."""
+        started, out = self.capped_run({"down": [3], "up": [3]}, {"down": "unavailable"}, "--models", "down,up", "--tasks", "add-feature-parse-duration,find-the-caller", "--repeat", "3")
+        self.assertEqual((len([a for a in started if a[0] == "down"]), len([a for a in started if a[0] == "up"])), (2, 6))
+        self.assertIn("down: the provider did not answer two attempts in a row", out)
+
+    def test_BN78_a_scratch_folder_with_read_only_files_is_removed(self):
+        """cross.py: an attempt's scratch folder goes away even when it holds read-only files (the pack of a git clone on Windows)."""
+        folder = os.path.join(self.scratch(), "attempt")
+        pack = self.write(os.path.join(folder, "home", ".tmp", "plugins", ".git", "objects", "pack", "pack-1.pack"), "x")
+        os.chmod(pack, stat.S_IREAD)
+        cross.remove_tree(folder)
+        self.assertFalse(os.path.exists(folder))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 
   cross.py --harnesses hcodex,codex,opencode,claude --models gpt-6.1-terra,claude-haiku-5-5
            [--tasks a,b] [--repeat 2] [--timeout 300] [--jobs 2] [--label name] [--resume DIR]
+           [--max-requests 100]
   cross.py --report bench-results/cross-<run>
 
 `run.py` holds the harness still and varies the model. This holds the model still and varies
@@ -28,6 +29,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -251,6 +253,20 @@ def final_message(kind: str, output: str, last: str) -> str:
 # ---------------------------------------------------------------- one attempt
 
 
+def remove_tree(folder: str) -> None:
+    """Delete an attempt's scratch folder. On Windows the pack files of a git clone are read-only
+    and `rmtree` leaves them: a fresh home clones the plugin catalogue, some 30 MB an attempt."""
+
+    def writable(function, path, _error) -> None:
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            function(path)
+        except OSError:
+            pass  # still in use: what is left is a temp folder
+
+    shutil.rmtree(folder, onerror=writable)
+
+
 def kill_tree(process: subprocess.Popen) -> None:
     if WINDOWS:
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -290,7 +306,7 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
     os.makedirs(user_home, exist_ok=True)
     plan = HARNESSES[harness](ctx)
     if plan is None:
-        shutil.rmtree(scratch, ignore_errors=True)
+        remove_tree(scratch)
         return None
     argv, env, stdin, kind = plan
 
@@ -333,8 +349,16 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
     if keep:
         row["scratch"] = scratch
     else:
-        shutil.rmtree(scratch, ignore_errors=True)
+        remove_tree(scratch)
     return row
+
+
+def attempt_order(tasks: list[str], repeat: int, capped: bool) -> list[tuple[str, int]]:
+    """(task, rep) in the order they run. Under a request cap every task has its first run before
+    any has a second, so a model that is stopped early has still seen all of them."""
+    if capped:
+        return [(task, rep) for rep in range(repeat) for task in tasks]
+    return [(task, rep) for task in tasks for rep in range(repeat)]
 
 
 # ---------------------------------------------------------------- report
@@ -421,6 +445,7 @@ def main() -> int:
     parser.add_argument("--pause", type=float, default=2)
     parser.add_argument("--label", default="")
     parser.add_argument("--resume", default="")
+    parser.add_argument("--max-requests", type=int, default=0, help="per harness and model: start no further attempt once it has made this many requests (the attempt in flight still finishes)")
     parser.add_argument("--report", default="")
     parser.add_argument("--keep", action="store_true", help="keep each attempt's scratch folder")
     parser.add_argument("--dump", action="store_true", help="keep each attempt's first agent request under <run>/requests")
@@ -453,23 +478,33 @@ def main() -> int:
 
     def combo(harness: str, model: str) -> None:
         """One harness on one model: its attempts run one after another."""
-        for task in tasks:
-            for rep in range(args.repeat):
-                if (harness, model, task, rep) in done:
-                    continue
-                row = run_attempt(recorder, harness, model, task, rep, args.timeout, args.keep)
-                if row is None:
-                    print(f"skip  {harness:9} {model}: not installed, or cannot run this model", flush=True)
-                    return
-                with lock:
-                    rows.append(row)
-                    with open(os.path.join(run_dir, "results.jsonl"), "a", encoding="utf-8") as f:
-                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                print(
-                    f"{row['status']:5} {harness:9} {model:20} {task:28} {row['seconds']:5.0f}s req={row['requests']:<3} in={k(row['input_tokens']):>7} cached={k(row['cached_tokens']):>7} out={k(row['output_tokens']):>6} err={row['http_errors']}",
-                    flush=True,
-                )
-                time.sleep(args.pause)
+        with lock:
+            used = sum(r.get("requests", 0) for r in rows if (r["harness"], r["model"]) == (harness, model))
+        unanswered = 0
+        for task, rep in attempt_order(tasks, args.repeat, bool(args.max_requests)):
+            if (harness, model, task, rep) in done:
+                continue
+            if args.max_requests and used >= args.max_requests:
+                print(f"cap   {harness:9} {model}: {used} requests, --max-requests is {args.max_requests}; no further attempts", flush=True)
+                return
+            row = run_attempt(recorder, harness, model, task, rep, args.timeout, args.keep)
+            if row is None:
+                print(f"skip  {harness:9} {model}: not installed, or cannot run this model", flush=True)
+                return
+            used += row["requests"]
+            with lock:
+                rows.append(row)
+                with open(os.path.join(run_dir, "results.jsonl"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            print(
+                f"{row['status']:5} {harness:9} {model:20} {task:28} {row['seconds']:5.0f}s req={row['requests']:<3} in={k(row['input_tokens']):>7} cached={k(row['cached_tokens']):>7} out={k(row['output_tokens']):>6} err={row['http_errors']}",
+                flush=True,
+            )
+            unanswered = unanswered + 1 if row["status"] == "unavailable" else 0
+            if unanswered == 2:
+                print(f"stop  {harness:9} {model}: the provider did not answer two attempts in a row; not asking again", flush=True)
+                return
+            time.sleep(args.pause)
 
     combos = [(h, m) for m in args.models.split(",") if m for h in harnesses]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
