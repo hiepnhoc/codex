@@ -4,7 +4,8 @@
 #   git tag hcodex-v0.1.0 && git push origin hcodex-v0.1.0
 #
 # or run it by hand from the Actions tab with a version. The harness test suite runs on
-# both built binaries first; nothing is published unless it passes. Install / update:
+# both built binaries first (Mac: inside the build job; Windows: its own job); nothing is
+# published unless it passes. Install / update:
 #
 #   macOS:   curl -fsSL https://github.com/hiepnhoc/codex/releases/latest/download/install.sh | sh
 #   Windows: irm https://github.com/hiepnhoc/codex/releases/latest/download/install.ps1 | iex
@@ -207,7 +208,48 @@ jobs:
           path: dist/*
           if-no-files-found: error
           # The release keeps the files; the artifact is only a hand-off to the publish job.
-          retention-days: 2
+          # Five days, not two: 0.1.8 lost its Windows archive while the Mac test job waited
+          # for a runner, and the whole build had to be started again.
+          retention-days: 5
+
+      # GitHub had no second macOS arm64 runner for a separate test job on 28/12/2026: ten
+      # attempts, each dropped after 15 minutes in the queue ("capacity constraints"). The Mac
+      # suite therefore runs here, on the runner that built the binary, from a clean second
+      # checkout and on the archive that is about to ship. Windows keeps its own job below.
+      - name: Check out a clean tree for the harness tests (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: verify-src
+
+      - name: Run the harness test suite on the packaged binary (macOS)
+        if: runner.os == 'macOS'
+        working-directory: verify-src
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verify-bin"
+          tar -xzf "$GITHUB_WORKSPACE/dist/hcodex-${TARGET}.tar.gz" -C "$RUNNER_TEMP/verify-bin"
+          export HCODEX_BIN="$RUNNER_TEMP/verify-bin/hcodex"
+          "$HCODEX_BIN" --version
+          python3 scripts/harness-tests/run.py --jobs 4 2>&1 | tee "$GITHUB_WORKSPACE/harness-tests.log"
+          {
+            echo "## Harness tests on ${TARGET} ($("$HCODEX_BIN" --version))"
+            echo
+            echo '```'
+            grep -Ev '^ok ' "$GITHUB_WORKSPACE/harness-tests.log" | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always() && runner.os == 'macOS'
+        with:
+          name: harness-tests-${{ matrix.target }}
+          path: harness-tests.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   verify:
     name: Harness tests on ${{ matrix.target }}
@@ -220,8 +262,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
-            target: aarch64-apple-darwin
+          # The Mac suite runs inside the Mac build job (see there).
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
