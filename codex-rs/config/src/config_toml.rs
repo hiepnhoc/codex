@@ -31,6 +31,7 @@ use crate::types::SkillsConfig;
 use crate::types::ToolSuggestConfig;
 use crate::types::Tui;
 use crate::types::UriBasedFileOpener;
+use crate::types::VerifyGateToml;
 use crate::types::WindowsToml;
 use codex_features::FeaturesToml;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
@@ -521,6 +522,9 @@ pub struct ConfigToml {
 
     /// Lifecycle hooks configured inline in TOML plus user-level overrides.
     pub hooks: Option<HooksToml>,
+
+    /// hcodex: a check the harness runs before a turn that changed files may end.
+    pub verify_gate: Option<VerifyGateToml>,
 
     /// Default and per-plugin settings keyed by exact `<plugin>@<marketplace>` IDs.
     #[serde(default)]

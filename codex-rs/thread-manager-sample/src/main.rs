@@ -321,6 +321,7 @@ async fn new_config(
         model_overrides: Default::default(),
         tui_model_picker_providers: None,
         tui_model_picker_models: None,
+        hcodex_verify_gate: None,
         tui_terminal_title: None,
         tui_theme: None,
         tui_raw_output_mode: false,

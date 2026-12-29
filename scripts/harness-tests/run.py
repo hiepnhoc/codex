@@ -42,6 +42,7 @@ AREAS = {
     "MM": "memories: summary, background models, Windows",
     "SK": "skills: listing, trigger phrases, home isolation",
     "PL": "plugins: marketplace, install, skills, MCP, hook approval",
+    "VG": "verify gate: the check a turn has to pass before it ends",
     "SC": "scripts and shipped files",
     "BN": "harness bench: pure functions and task checkers",
     "HL": "the test library itself",

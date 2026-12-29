@@ -9,6 +9,7 @@ Branch `my-harness` trong repo này. Binary tên `hcodex`, tách hoàn toàn kh�
 |---|---|
 | Binary `hcodex` (thay vì `codex`) | `codex-rs/cli/Cargo.toml` |
 | Home mặc định `~/.hcodex` (vẫn tôn trọng `CODEX_HOME`) | `codex-rs/utils/home-dir/src/lib.rs` |
+| Cổng kiểm tra `[verify_gate]` (28/12/2026): lượt có đổi file phải qua lệnh test của dự án trước khi kết thúc, rớt thì lỗi được đưa lại cho model, tối đa `max_rounds` lần. Tắt cho tới khi khai trong config | `codex-rs/core/src/session/hcodex_verify_gate.rs`, `codex-rs/config/src/types.rs` |
 | Provider built-in `local-proxy` và là provider **mặc định** | `codex-rs/model-provider-info/src/lib.rs` |
 | Model mặc định `claude-sonnet-5.5` khi dùng `local-proxy` (đổi từ `claude-sonnet-5` ngày 09/10/2026 vì Kiro bỏ model cũ) | `codex-rs/model-provider-info/src/lib.rs` (`LOCAL_PROXY_DEFAULT_MODEL`), `codex-rs/core/src/config/mod.rs` |
 | Branding `OpenAI Codex` → `hcodex` | `codex-rs/tui/...`, `codex-rs/exec/...` |
@@ -642,6 +643,46 @@ binary 24/12, đọc lại từ file rollout):
 | `I'll spawn a third sub-agent as requested.` (reply đầu tiên của turn, hai turn liền) | Turn đó chưa có tool call nào, mà nudge chỉ xét **sau ít nhất một tool call** (để một câu chat "I'll keep that in mind." không bị nhắc) |
 
 Chưa sửa: cả hai đều là nới điều kiện, dễ nhắc nhầm một câu trả lời thật, nên cần bench trước.
+
+## Cổng kiểm tra: lệnh test của dự án có tiếng nói trước khi lượt kết thúc (28/12/2026)
+
+Model nói "xong" chưa phải là bằng chứng. Bench 27/12 cho thấy sửa `apply_patch` không còn nâng tỉ
+lệ qua bài, và nhiều lượt rớt là model báo xong khi test của bài còn đỏ. Cổng này là "bước 2" đã ghi
+ở mục trên. Nó nằm trong harness, không nằm trong prompt: model không chọn được có bị kiểm hay không.
+
+```toml
+# ~/.hcodex/config.toml, hoặc .codex/config.toml của một dự án đã trust
+[verify_gate]
+command = "npm test && npm run lint"        # một chuỗi: chạy qua shell (sh -c, Windows: cmd /C)
+# command = ["python3", "-m", "pytest", "-q"]   # một danh sách: chương trình và tham số, chạy thẳng
+max_rounds = 2      # số lần đưa lỗi lại cho model trong một lượt (mặc định 2)
+timeout_sec = 300   # quá giờ thì dừng lệnh (mặc định 300)
+```
+
+| Tình huống | hcodex làm gì |
+|---|---|
+| Lượt có đổi file, model trả lời xong | chạy `command` ở thư mục làm việc của phiên |
+| Lệnh thoát 0 | lượt kết thúc như thường, không thêm request nào |
+| Lệnh thoát khác 0 | model nhận một tin của harness: lệnh, mã thoát, 40 dòng cuối của stdout và stderr; lượt chạy tiếp |
+| Vẫn đỏ sau `max_rounds` lần | lượt kết thúc với câu trả lời cuối của model, người dùng thấy cảnh báo "still fails after N rounds" |
+| Lệnh quá `timeout_sec`, hoặc không khởi động được | không đổ lỗi cho model: cảnh báo cho người dùng, lượt kết thúc |
+| Lượt không đổi file nào | không chạy. Trong repo git: so `git status` (kèm cỡ và giờ sửa của từng file đang khác HEAD) và HEAD lúc đầu lượt với lúc cuối. Ngoài git: lượt có gọi tool thì coi như có thể đã đổi |
+| Sub-agent, phiên nội bộ (memory, review) | không chạy; thay đổi của sub-agent được kiểm ở cuối lượt của agent cha |
+
+- Tin gửi model dặn rõ: không sửa hay xoá test cho qua; lỗi có sẵn từ trước và ngoài phạm vi thì để
+  nguyên, nói đó là lỗi nào rồi trả lời. Nó là tin của harness như nudge (`HcodexNudge`), không tính
+  là lời người dùng khi nén lịch sử.
+- Lệnh chạy bằng quyền của người dùng, ngoài sandbox, giống hook: nó đến từ config, không đến từ model.
+  Đừng trỏ `command` vào script mà model sửa được nếu không tin model.
+- Mỗi vòng đỏ tốn thêm ít nhất một request và thời gian chạy test. Với chuỗi shell trên Windows, quá
+  giờ chỉ dừng được `cmd`, tiến trình con của nó có thể còn chạy.
+- **Chưa đo:** cổng này có nâng tỉ lệ qua bài của model yếu hay không. Bộ test chỉ chứng minh cơ chế
+  (VG01–VG10 với provider giả, unit test của `hcodex_verify_gate`). Đo bật/tắt bằng model thật là việc
+  tiếp theo.
+
+Code: `codex-rs/core/src/session/hcodex_verify_gate.rs`, móc trong `core/src/session/turn.rs`; config
+`VerifyGateToml` ở `codex-rs/config/src/types.rs`. Test: `scripts/harness-tests/test_verify_gate.py`,
+`hcodex_verify_gate_tests.rs`, `config_hcodex_tests.rs`.
 
 ## Thử nghiệm: dòng meter sau mỗi bước tool (08/12/2026, tắt mặc định)
 

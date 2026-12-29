@@ -146,3 +146,43 @@ async fn marketplaces_upgrade_themselves_at_startup_unless_the_feature_is_off()
     assert!(config.plugins_config_input().marketplace_auto_upgrade);
     Ok(())
 }
+
+#[tokio::test]
+async fn the_verify_gate_is_off_until_it_is_configured() -> std::io::Result<()> {
+    assert_eq!(load("").await?.hcodex_verify_gate, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_verify_gate_command_is_a_shell_line_or_a_program_with_arguments() -> std::io::Result<()>
+{
+    use codex_config::types::VerifyGateCommand;
+    use codex_config::types::VerifyGateToml;
+
+    let line = load("[verify_gate]\ncommand = \"npm test && npm run lint\"\n").await?;
+    assert_eq!(
+        line.hcodex_verify_gate,
+        Some(VerifyGateToml {
+            command: VerifyGateCommand::Shell("npm test && npm run lint".to_string()),
+            max_rounds: None,
+            timeout_sec: None,
+        })
+    );
+    let argv = load(
+        "[verify_gate]\ncommand = [\"python3\", \"-m\", \"pytest\", \"-q\"]\nmax_rounds = 3\ntimeout_sec = 90\n",
+    )
+    .await?;
+    assert_eq!(
+        argv.hcodex_verify_gate,
+        Some(VerifyGateToml {
+            command: VerifyGateCommand::Argv(
+                ["python3", "-m", "pytest", "-q"]
+                    .map(str::to_string)
+                    .to_vec()
+            ),
+            max_rounds: Some(3),
+            timeout_sec: Some(90),
+        })
+    );
+    Ok(())
+}

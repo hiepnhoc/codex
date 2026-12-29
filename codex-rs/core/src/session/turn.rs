@@ -503,6 +503,8 @@ pub(crate) async fn run_turn(
     let mut hcodex_nudges = hcodex_nudge_budget::HcodexNudgeBudget::default();
     let mut hcodex_saw_tool_calls = false;
     let mut hcodex_pending_nudge: Vec<crate::session::InputQueueEntry> = Vec::new();
+    // hcodex: see `hcodex_verify_gate.rs`.
+    let mut hcodex_verify = hcodex_verify_gate::HcodexVerifyGate::start(&turn_context).await;
     // hcodex: see `hcodex_meter.rs`.
     let mut hcodex_meter = hcodex_meter::HcodexTurnMeter::new();
     let mut can_drain_pending_input = input.is_empty();
@@ -900,6 +902,7 @@ pub(crate) async fn run_turn(
                 if model_needs_follow_up {
                     hcodex_saw_tool_calls = true;
                     hcodex_nudges.went_on();
+                    hcodex_verify.tools_ran();
                 } else if hcodex_saw_tool_calls
                     && !worker_self_stop
                     && !mailbox_preempted
@@ -916,6 +919,22 @@ pub(crate) async fn run_turn(
                     hcodex_nudges.spend();
                     hcodex_pending_nudge
                         .push(hcodex_nudge::hcodex_nudge_entry(&turn_context, nudge));
+                }
+                // hcodex: the model says it is done; with `[verify_gate]` the project's check
+                // has a say first.
+                if !model_needs_follow_up
+                    && hcodex_pending_nudge.is_empty()
+                    && !worker_self_stop
+                    && !mailbox_preempted
+                {
+                    let checked = hcodex_verify.at_turn_end(&turn_context).await;
+                    if let Some(message) = checked.warning {
+                        sess.send_event(&turn_context, EventMsg::Warning(WarningEvent { message }))
+                            .await;
+                    }
+                    if let Some(text) = checked.retry {
+                        hcodex_pending_nudge.push(hcodex_verify_gate::hcodex_verify_entry(text));
+                    }
                 }
                 if model_needs_follow_up {
                     sess.accept_mailbox_delivery_for_current_turn(&turn_context)
@@ -4388,3 +4407,6 @@ pub(crate) mod hcodex_leaked_markup;
 
 #[path = "hcodex_meter.rs"]
 mod hcodex_meter;
+
+#[path = "hcodex_verify_gate.rs"]
+mod hcodex_verify_gate;

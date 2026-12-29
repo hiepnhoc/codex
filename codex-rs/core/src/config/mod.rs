@@ -987,6 +987,9 @@ pub struct Config {
     /// hcodex: per-provider glob filters for the merged `/model` picker.
     pub tui_model_picker_models: Option<HashMap<String, Vec<String>>>,
 
+    /// hcodex: `[verify_gate]`, the check a turn that changed files has to pass before it ends.
+    pub hcodex_verify_gate: Option<codex_config::types::VerifyGateToml>,
+
     /// Ordered list of terminal title item identifiers for the TUI.
     ///
     /// When unset, the TUI defaults to: `activity` and `project`.
@@ -5353,6 +5356,7 @@ impl Config {
                 .tui
                 .as_ref()
                 .and_then(|t| t.model_picker_models.clone()),
+            hcodex_verify_gate: cfg.verify_gate.clone(),
             tui_terminal_title: cfg.tui.as_ref().and_then(|t| t.terminal_title.clone()),
             tui_theme: cfg.tui.as_ref().and_then(|t| t.theme.clone()),
             tui_pet: cfg.tui.as_ref().and_then(|t| t.pet.clone()),

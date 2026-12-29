@@ -1428,3 +1428,30 @@ pub struct SandboxWorkspaceWrite {
 #[cfg(test)]
 #[path = "types_tests.rs"]
 mod tests;
+
+/// hcodex: `[verify_gate]`, a command the harness runs itself when a turn that changed files is
+/// about to end. A failure is handed back to the model and the turn goes on. See
+/// `core/src/session/hcodex_verify_gate.rs`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct VerifyGateToml {
+    /// One string is a shell line (`sh -c`, `cmd /C` on Windows); a list is a program and its
+    /// arguments, started as they are. It runs in the session's working directory.
+    pub command: VerifyGateCommand,
+
+    /// How many times in one turn a failure is handed back to the model. Default 2.
+    #[serde(default)]
+    pub max_rounds: Option<u8>,
+
+    /// Seconds the command may run before it is stopped. Default 300.
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+/// hcodex: the command of `[verify_gate]`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(untagged)]
+pub enum VerifyGateCommand {
+    Shell(String),
+    Argv(Vec<String>),
+}

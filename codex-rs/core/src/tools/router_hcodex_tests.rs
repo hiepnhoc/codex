@@ -153,12 +153,7 @@ fn a_namespaced_tool_with_the_same_name_is_not_taken_for_the_freeform_tool() {
         function_call("apply_patch", Some("mcp__files"), &arguments),
     );
 
-    assert_eq!(
-        call.payload,
-        ToolPayload::Function {
-            arguments: arguments.clone()
-        }
-    );
+    assert_eq!(call.payload, ToolPayload::Function { arguments });
     assert!(!router.responds_as_function(&ToolName::namespaced("mcp__files", "apply_patch")));
 }
 
