@@ -131,6 +131,44 @@ async fn a_command_passes_fails_times_out_or_cannot_start() {
     ));
 }
 
+/// `npm test` under a shell is the shell's child, not ours: stopping the shell alone would leave
+/// the tests running after the user pressed Stop.
+#[tokio::test]
+async fn a_timeout_and_a_dropped_check_stop_what_the_shell_started_too() {
+    // The inner shell would leave a file behind after some three seconds.
+    let line = if cfg!(windows) {
+        r#"cmd /D /C "ping -n 4 127.0.0.1 >NUL & echo late> late.txt" & exit 0"#
+    } else {
+        "sh -c 'sleep 3; echo late > late.txt'; exit 0"
+    };
+    let gate = |timeout_sec| VerifyGateToml {
+        command: VerifyGateCommand::Shell(line.to_string()),
+        max_rounds: None,
+        timeout_sec,
+    };
+    let (timed_out, dropped, finished) = (
+        tempfile::tempdir().expect("a temp dir"),
+        tempfile::tempdir().expect("a temp dir"),
+        tempfile::tempdir().expect("a temp dir"),
+    );
+    let (short, long) = (gate(Some(1)), gate(None));
+    let (by_timeout, by_drop, left_alone) = tokio::join!(
+        run(&short, timed_out.path()),
+        // An interrupted turn drops the future it was waiting on.
+        tokio::time::timeout(Duration::from_secs(1), run(&long, dropped.path())),
+        run(&long, finished.path()),
+    );
+    assert_eq!(by_timeout, Run::TimedOut(1));
+    assert!(by_drop.is_err(), "{by_drop:?}");
+    assert_eq!(left_alone, Run::Passed);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let late = |dir: &tempfile::TempDir| dir.path().join("late.txt").exists();
+    assert_eq!(
+        (late(&timed_out), late(&dropped), late(&finished)),
+        (false, false, true)
+    );
+}
+
 #[tokio::test]
 async fn outside_a_git_repository_there_is_no_mark() {
     let dir = tempfile::tempdir().expect("a temp dir");

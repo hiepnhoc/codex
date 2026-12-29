@@ -22,6 +22,8 @@ use codex_config::types::VerifyGateCommand;
 use codex_config::types::VerifyGateToml;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
+#[cfg(windows)]
+use codex_utils_pty::JobObject;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -315,15 +317,30 @@ async fn run(setting: &VerifyGateToml, cwd: &Path) -> Run {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // An interrupted turn, or a timeout, drops the child and with it the process.
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(/*pgroup*/ 0);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up from the app
-    let child = match cmd.spawn() {
+    let spawned = JobObject::spawn_background(&mut cmd); // opens no console window
+    #[cfg(not(windows))]
+    let spawned = cmd.spawn();
+    let child = match spawned {
         Ok(child) => child,
         Err(error) => return Run::CannotStart(error.to_string()),
     };
-    match tokio::time::timeout(Duration::from_secs(seconds), child.wait_with_output()).await {
+    #[cfg(windows)]
+    let (child, job) = child;
+    // An interrupted turn, or a timeout, drops this and with it everything the command started.
+    let mut tree = ProcessTree {
+        leader: child.id(),
+        #[cfg(windows)]
+        job,
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(seconds), child.wait_with_output()).await;
+    if ended.is_ok() {
+        tree.release();
+    }
+    match ended {
         Err(_) => Run::TimedOut(seconds),
         Ok(Err(error)) => Run::CannotStart(error.to_string()),
         Ok(Ok(output)) if output.status.success() => Run::Passed,
@@ -332,6 +349,41 @@ async fn run(setting: &VerifyGateToml, cwd: &Path) -> Run {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         },
+    }
+}
+
+/// Stops the command and all it started when dropped. The shell of a `command = "npm test"` is
+/// only the parent of what does the work, and killing a parent leaves its children running.
+struct ProcessTree {
+    leader: Option<u32>,
+    /// `None` when Windows refused the job; then only the command itself is stopped.
+    #[cfg(windows)]
+    job: Option<JobObject>,
+}
+
+impl ProcessTree {
+    /// The command came to its end by itself: a server or a build daemon it left stays up.
+    fn release(&mut self) {
+        self.leader = None;
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.preserve_descendants();
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(leader) = self.leader {
+            let _ = codex_utils_pty::process_group::kill_process_group(leader);
+        }
+        #[cfg(windows)]
+        if self.leader.is_some()
+            && let Some(job) = &self.job
+        {
+            let _ = job.terminate();
+        }
     }
 }
 

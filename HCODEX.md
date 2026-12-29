@@ -674,8 +674,10 @@ timeout_sec = 300   # quá giờ thì dừng lệnh (mặc định 300)
   là lời người dùng khi nén lịch sử.
 - Lệnh chạy bằng quyền của người dùng, ngoài sandbox, giống hook: nó đến từ config, không đến từ model.
   Đừng trỏ `command` vào script mà model sửa được nếu không tin model.
-- Mỗi vòng đỏ tốn thêm ít nhất một request và thời gian chạy test. Với chuỗi shell trên Windows, quá
-  giờ chỉ dừng được `cmd`, tiến trình con của nó có thể còn chạy.
+- Mỗi vòng đỏ tốn thêm ít nhất một request và thời gian chạy test.
+- Quá giờ, hoặc người dùng bấm Stop lúc lệnh đang chạy: dừng cả lệnh lẫn mọi tiến trình nó đẻ ra (job
+  object trên Windows, process group trên Unix). Bản đầu chỉ dừng `cmd`/`sh`, nên `npm test` vẫn chạy
+  ngầm (sửa 29/12/2026). Lệnh tự chạy xong thì server hay daemon nó để lại không bị đụng tới.
 - **Chưa đo:** cổng này có nâng tỉ lệ qua bài của model yếu hay không. Bộ test chỉ chứng minh cơ chế
   (VG01–VG10 với provider giả, unit test của `hcodex_verify_gate`). Đo bật/tắt bằng model thật là việc
   tiếp theo.
