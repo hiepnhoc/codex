@@ -49,6 +49,7 @@ AREAS = {
     "IN": "installers against a fake release",
     "SS": "scripts shipped inside skills",
     "SY": "sync-upstream.sh against throwaway repositories",
+    "RL": "release-local.sh: a release from the maintainer's machines, against a pretend GitHub",
     "LV": "this machine's ~/.hcodex (live)",
 }
 

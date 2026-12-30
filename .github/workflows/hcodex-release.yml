@@ -5,7 +5,8 @@
 #
 # or run it by hand from the Actions tab with a version. The harness test suite runs on
 # both built binaries first (Mac: inside the build job; Windows: its own job); nothing is
-# published unless it passes. Install / update:
+# published unless it passes. When GitHub has no runner for a platform, the same release is
+# made from your own machines with scripts/release-local.sh. Install / update:
 #
 #   macOS:   curl -fsSL https://github.com/hiepnhoc/codex/releases/latest/download/install.sh | sh
 #   Windows: irm https://github.com/hiepnhoc/codex/releases/latest/download/install.ps1 | iex
@@ -39,14 +40,18 @@ jobs:
   version:
     name: Resolve version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      published: ${{ steps.v.outputs.published }}
     steps:
       - id: v
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -60,10 +65,21 @@ jobs:
           [[ "$version" != "0.0.0" ]] || { echo "::error::0.0.0 means 'source build' and disables update checks"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=hcodex-v$version" >> "$GITHUB_OUTPUT"
+          # scripts/release-local.sh publishes a release built on the maintainer's machines.
+          # That creates the tag, and the tag starts this workflow: it must not build again
+          # and put its own archives over the ones that were tested and published.
+          published=false
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]] \
+            && [[ "$(gh release view "hcodex-v$version" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == "false" ]]; then
+            published=true
+            echo "::notice::hcodex-v$version is already published; nothing is built"
+          fi
+          echo "published=$published" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
     permissions:

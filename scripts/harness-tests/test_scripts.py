@@ -24,7 +24,7 @@ SCRIPTS = os.path.join(REPO, "scripts")
 APP = os.path.join(REPO, "hcodex-app")
 SHELL_SCRIPTS = sorted(
     glob.glob(os.path.join(SCRIPTS, "hc-*.sh"))
-    + [os.path.join(SCRIPTS, name) for name in ("fusebox.sh", "harness-smoke.sh", "harness-test.sh", "harness-unit.sh", "ov-index-repo.sh", "sync-upstream.sh")]
+    + [os.path.join(SCRIPTS, name) for name in ("fusebox.sh", "harness-smoke.sh", "harness-test.sh", "harness-unit.sh", "ov-index-repo.sh", "release-local.sh", "sync-upstream.sh")]
 )
 THREAD = "0199aaaa-bbbb-7ccc-8ddd-00000000%04d"
 

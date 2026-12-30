@@ -21,6 +21,7 @@ on:
       - "scripts/install/**"
       - "scripts/sync-upstream.sh"
       - "scripts/fusebox.sh"
+      - "scripts/release-local.sh"
       - "scripts/ov-index-repo.sh"
       - ".gitattributes"
       - "hcodex-app/**"

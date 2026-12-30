@@ -511,6 +511,46 @@ Lưu ý Windows native: hooks, `scripts/*.sh`, `ocr-safe.sh` của harness là b
 **Git for Windows** để có `bash` trên PATH; sandbox dùng helper Windows đi kèm zip. Bản
 Linux/WSL2 không còn trong release (build từ source theo mục dưới nếu cần).
 
+### Khi GitHub không có máy: phát hành từ máy mình (30/12/2026)
+
+Bản 0.1.8 kẹt ba ngày vì GitHub không cấp được máy macOS arm64 cho job build Mac (mỗi lần xếp
+hàng 15 phút rồi bị bỏ, "capacity constraints"). `scripts/release-local.sh` làm đúng các bước
+của `hcodex-release.yml` trên máy của mình, cho ra đúng những file đó:
+
+```bash
+# Trên Mac (Apple Silicon), trong checkout my-harness mới nhất:
+scripts/release-local.sh build 0.1.8 --ref <commit>    # build, đóng gói, chạy bộ test trên file vừa đóng gói
+scripts/release-local.sh upload 0.1.8                  # đưa vào bản NHÁP của release
+
+# Trên Windows (Git Bash): bản CI đã build, hoặc `build` như trên Mac
+scripts/release-local.sh fetch-ci 0.1.8 <id của run hcodex-release>
+scripts/release-local.sh verify 0.1.8
+scripts/release-local.sh upload 0.1.8
+
+# Trên máy nào cũng được, khi bản nháp đã đủ hai nền tảng:
+scripts/release-local.sh status 0.1.8
+scripts/release-local.sh publish 0.1.8 --dry-run       # xem trước ghi chú, không đổi gì
+scripts/release-local.sh publish 0.1.8
+```
+
+- **Không đụng checkout đang làm việc.** Build chạy trong một git worktree của đúng commit đó,
+  dưới `~/hcodex-release/` (đổi bằng `HCODEX_RELEASE_DIR`); số phiên bản chỉ được ghi vào
+  worktree và được trả lại trước khi bộ test đọc cây source. V8 dựng sẵn được tải và đối chiếu
+  checksum với danh sách trong repo, như action `setup-rusty-v8` làm trên máy GitHub.
+- **Mỗi máy tự kiểm file của nền tảng mình.** `upload` chỉ nhận file đã qua bộ test harness
+  trên chính máy đó (đúng sha256, đúng commit), và chỉ vào bản nháp của cùng commit. Bản nháp
+  không hiện ra ngoài và `releases/latest` không trỏ tới nó, nên `hcodex update` chưa thấy gì.
+- **`publish` kiểm lại rồi mới công bố:** đủ hai file nén, hai `.sha256`, hai bản ghi kết quả
+  test; sha256 trong bản ghi khớp với `.sha256` và với digest GitHub tự tính; dòng kết quả là
+  "0 failed". Sau đó nó thêm `install.sh`, `install.ps1`, `SHA256SUMS.txt`, công bố, và xoá hai
+  bản ghi, để release có đúng các file như release do workflow làm.
+- **Tag mới làm workflow chạy lại.** Công bố tạo tag `hcodex-v*`, và tag đó khởi động
+  `hcodex-release.yml`. Workflow từ commit này trở đi tự dừng khi thấy release đã công bố; tag
+  ở commit cũ hơn thì không, nên `publish` huỷ run đó sau khi công bố.
+- Test: `RL01`–`RL08` (`test_release_local_unit.py`), với một `gh` giả, không build gì. Lệnh
+  `fetch-ci` và `verify` đã chạy thật trên Windows với bản 0.1.8. **Chưa** chạy thật: `build`
+  trên máy nào, và mọi thứ trên macOS.
+
 ## Model rẻ code tốt: apply_patch dạng function, lọc tool-call rơi vào text, bench theo model (05–06/12/2026)
 
 Mục tiêu của hcodex là dùng model rẻ (Gemini, DeepSeek, GLM...) qua proxy mà vẫn code được. Ba
