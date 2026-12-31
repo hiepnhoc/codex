@@ -231,3 +231,34 @@ async fn hcodex_openai_replies_are_neither_stripped_nor_nudged() -> Result<()> {
     }
     Ok(())
 }
+
+/// The first reply of a turn promises the work and makes no tool call (amazon-ergo, session of
+/// 2026-12-31): the turn is reminded once. A second promise ends it, and a chat answer is never
+/// reminded.
+#[test_case::test_case("Tao tạo ngay `REPORT.md` ở thư mục gốc repo.", 2; "a_promise")]
+#[test_case::test_case("I'll keep that in mind.", 1; "a_chat_answer")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hcodex_a_first_reply_that_only_promises_work_is_reminded_once(
+    reply: &str,
+    expected_requests: usize,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mut bodies = vec![answer("r1", reply), answer("r2", reply)];
+    bodies.truncate(expected_requests);
+    let mock = responses::mount_sse_sequence(&server, bodies).await;
+    let test = test_codex()
+        .with_config(third_party)
+        .build_with_auto_env(&server)
+        .await?;
+
+    turn(&test, "WRITE THE REPORT", ModeKind::Default).await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), expected_requests);
+    assert_eq!(
+        nudges(requests.last().expect("at least one request")),
+        expected_requests - 1
+    );
+    Ok(())
+}

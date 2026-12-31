@@ -682,7 +682,29 @@ binary 24/12, đọc lại từ file rollout):
 | `The sub-agent is still running. Since 40 seconds have likely already passed, let me check if it's completed its task by sending it a follow-up message.` | Câu báo việc nằm **giữa dòng**. `hcodex_line_announces_an_action` chỉ nhận dòng **mở đầu** bằng "let me / I'll…", và loại dòng có `. ` ở giữa |
 | `I'll spawn a third sub-agent as requested.` (reply đầu tiên của turn, hai turn liền) | Turn đó chưa có tool call nào, mà nudge chỉ xét **sau ít nhất một tool call** (để một câu chat "I'll keep that in mind." không bị nhắc) |
 
-Chưa sửa: cả hai đều là nới điều kiện, dễ nhắc nhầm một câu trả lời thật, nên cần bench trước.
+Kiểu thứ nhất chưa sửa: nới điều kiện dễ nhắc nhầm một câu trả lời thật, cần bench trước. Kiểu
+thứ hai đã sửa ngày 31/12/2026, xem mục dưới.
+
+### Lượt mở đầu bằng một lời hứa rồi dừng (31/12/2026)
+
+Phiên thật ngày 31/12 (`amazon-ergo` qua `hiboxon`, đọc lại từ rollout): người dùng xin một file,
+model trả "Tao sẽ tạo một file Markdown… ở thư mục gốc…" rồi hết lượt; hỏi "xong chưa" thì "Tao
+tạo ngay `HCODEX-EVALUATION.md`…" rồi lại hết lượt. Sáu lượt liền như vậy, mỗi lượt 58–100 token
+ra, không tool call nào. Reasoning ghi model định "delegating to the dev agent" theo routing trong
+hướng dẫn của người dùng, nhưng không gọi tool mở agent và cũng không tự ghi. Nudge cũ không chạm
+tới vì lượt chưa có tool call.
+
+| Hành vi | Ở đâu |
+|---|---|
+| Lượt **chưa có tool call nào**, reply không kèm tool call và có một câu **mở đầu** ở ngôi thứ nhất, thì tương lai hoặc đang làm, và trong 4 từ kế có một động từ làm việc (`I'll / I will / I'm going to / let me` + create, write, run, check, spawn…; `tao/tôi/mình/em sẽ`, `để tao…`, `tao đang…`, `tao … ngay` + tạo, ghi, viết, sửa, chạy, kiểm, đọc…) thì hcodex gửi thêm một request: `[hcodex] Your reply said "…" but made no tool call, so nothing has been done. Do it now with tool calls. If there is nothing to do, say so in one line.` | `core/src/session/hcodex_nudge.rs`: `hcodex_nudge_for_reply`, `hcodex_promise_without_a_start` |
+| Không nhắc khi: reply dài hơn 600 ký tự, kết thúc bằng `?`, có lời mời ("if you want", "let me know", "nếu mày muốn", "nếu cần"…), đang ở Plan mode, hoặc lượt đã được nhắc một lần. **Mỗi lượt tối đa một lần**: model hứa lần hai thì lượt kết thúc như cũ | `HcodexNudgeBudget::untouched` |
+| Cùng cờ và cùng phạm vi với nudge cũ: `[features] hcodex_unfinished_turn_nudge = false` để tắt, chỉ với provider không phải OpenAI | `turn.rs` |
+
+Giá phải trả: một câu chat kiểu "I'll check that next time." bị nhắc nhầm thì tốn thêm một request
+và model trả lời lại một dòng. Test: `hcodex_nudge_tests.rs` (`promise_without_a_start`, 4 test,
+gồm đúng các câu của phiên trên) và `core/tests/suite/hcodex_nudge.rs`
+(`hcodex_a_first_reply_that_only_promises_work_is_reminded_once`). **Chưa đo bằng bench và chưa
+thử với model thật.**
 
 ## Cổng kiểm tra: lệnh test của dự án có tiếng nói trước khi lượt kết thúc (28/12/2026)
 

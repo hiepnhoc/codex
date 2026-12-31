@@ -307,3 +307,79 @@ fn the_quoted_line_is_capped_by_characters_not_bytes() {
     assert_eq!(quoted.chars().count(), 120);
     assert!(quoted.chars().all(|c| c == 'é'));
 }
+
+mod promise_without_a_start {
+    use super::super::hcodex_nudge::hcodex_nudge_for_reply;
+    use super::super::hcodex_nudge::hcodex_promise_without_a_start;
+    use codex_protocol::config_types::ModeKind;
+    use pretty_assertions::assert_eq;
+
+    const FIRST: &str = "Tao sẽ tạo một file Markdown độc lập ở thư mục gốc, viết theo hướng gửi người khác đọc: kết luận trước, bảng so sánh, bằng chứng. Nội dung sẽ ghi rõ commit đã review.";
+    const SECOND: &str = "Chưa, phần đánh giá đã xong nhưng file MD chưa được ghi. Tao tạo ngay `HCODEX-EVALUATION.md` ở thư mục gốc repo.";
+
+    #[test]
+    fn the_replies_seen_in_the_session_of_2026_12_31_are_promises() {
+        assert_eq!(
+            hcodex_promise_without_a_start(SECOND).as_deref(),
+            Some(
+                "[hcodex] Your reply said \"Tao tạo ngay `HCODEX-EVALUATION.md` ở thư mục gốc repo.\" but made no tool call, so nothing has been done. Do it now with tool calls. If there is nothing to do, say so in one line."
+            )
+        );
+        assert!(hcodex_promise_without_a_start(FIRST).is_some());
+        assert!(
+            hcodex_promise_without_a_start("I'll spawn a third sub-agent as requested.").is_some()
+        );
+        assert!(hcodex_promise_without_a_start("Let me check the config file first.").is_some());
+        assert!(hcodex_promise_without_a_start("Để tao kiểm tra lại file đó.").is_some());
+        // Later replies of the same session.
+        for text in [
+            "Mày nói đúng, tao mới chỉ đưa đánh giá trong chat, **chưa ghi file**. Tao tạo ngay `HCODEX-EVALUATION.md` ở thư mục gốc repo.",
+            "Tao dừng ở báo cáo trong chat là thiếu, không biện minh. Tao đang ghi file `HCODEX-EVALUATION.md` ở thư mục gốc repo, nội dung hoàn chỉnh để gửi bạn; không hỏi lại và không đụng code.",
+            "Chưa. Lỗi của tao: tao cứ nói “ghi ngay” mà chưa thực sự ghi. Tao tạo file `/Users/x/repo/HCODEX-EVALUATION.md` ngay bây giờ, không hỏi thêm và không đụng vào code.",
+        ] {
+            assert!(hcodex_promise_without_a_start(text).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn chat_answers_offers_questions_and_reports_are_left_alone() {
+        for text in [
+            "I'll keep that in mind.",
+            "Hi! What would you like to work on today?",
+            "I'll create the file if you want.",
+            "Tao sẽ tạo file nếu mày muốn.",
+            "Should I run the tests now?",
+            "Tao đã tạo file `HCODEX-EVALUATION.md` ở thư mục gốc.",
+            "The fix is in `client.py`: the retry loop now stops after three attempts.",
+            "Xong rồi.",
+            "",
+        ] {
+            assert_eq!(hcodex_promise_without_a_start(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_answer_that_mentions_a_next_step_is_left_alone() {
+        let long = format!(
+            "{} I'll write the report next.",
+            "This is the answer. ".repeat(40)
+        );
+        assert_eq!(hcodex_promise_without_a_start(&long), None);
+    }
+
+    #[test]
+    fn before_a_tool_call_the_turn_is_reminded_once_and_not_in_plan_mode() {
+        let ask = |saw_tool_calls, no_nudge_yet, mode| {
+            hcodex_nudge_for_reply(saw_tool_calls, no_nudge_yet, mode, Some(SECOND)).is_some()
+        };
+        assert!(ask(false, true, ModeKind::Default));
+        assert!(!ask(false, false, ModeKind::Default));
+        assert!(!ask(false, true, ModeKind::Plan));
+        // After a tool call the wide rule decides: this reply ends in a full sentence that
+        // does not open with a promise, so it is an answer there.
+        assert!(!ask(true, true, ModeKind::Default));
+        // An empty reply is unfinished only once tools have run.
+        assert!(hcodex_nudge_for_reply(true, true, ModeKind::Default, None).is_some());
+        assert!(hcodex_nudge_for_reply(false, true, ModeKind::Default, None).is_none());
+    }
+}

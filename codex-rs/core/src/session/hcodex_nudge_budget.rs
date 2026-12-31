@@ -39,6 +39,11 @@ impl HcodexNudgeBudget {
         self.in_a_row < MAX_IN_A_ROW && self.in_turn < MAX_IN_A_TURN
     }
 
+    /// No reminder has been sent in this turn yet.
+    pub(super) fn untouched(&self) -> bool {
+        self.in_turn == 0
+    }
+
     pub(super) fn spend(&mut self) {
         self.in_a_row = self.in_a_row.saturating_add(1);
         self.in_turn = self.in_turn.saturating_add(1);

@@ -903,8 +903,7 @@ pub(crate) async fn run_turn(
                     hcodex_saw_tool_calls = true;
                     hcodex_nudges.went_on();
                     hcodex_verify.tools_ran();
-                } else if hcodex_saw_tool_calls
-                    && !worker_self_stop
+                } else if !worker_self_stop
                     && !mailbox_preempted
                     && hcodex_nudges.has_room()
                     && turn_context
@@ -912,8 +911,12 @@ pub(crate) async fn run_turn(
                         .features
                         .enabled(Feature::HcodexUnfinishedTurnNudge)
                     && !turn_context.provider.info().is_openai()
-                    && let Some(nudge) =
-                        hcodex_nudge::hcodex_unfinished_turn_nudge(hcodex_final_answer.as_deref())
+                    && let Some(nudge) = hcodex_nudge::hcodex_nudge_for_reply(
+                        hcodex_saw_tool_calls,
+                        hcodex_nudges.untouched(),
+                        turn_context.mode(),
+                        hcodex_final_answer.as_deref(),
+                    )
                     && !hcodex_nudge::hcodex_reply_held_a_plan(&sess, &turn_context).await
                 {
                     hcodex_nudges.spend();

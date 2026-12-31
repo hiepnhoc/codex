@@ -50,6 +50,156 @@ pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option
     ))
 }
 
+/// Which reminder, if any, the reply that just ended the response gets.
+///
+/// After a tool call in the turn the wide rule applies (`hcodex_unfinished_turn_nudge`). Before
+/// any tool call only a promise of work does (`hcodex_promise_without_a_start`), once per turn
+/// and not in Plan mode, where saying what will be done is the answer.
+pub(super) fn hcodex_nudge_for_reply(
+    saw_tool_calls: bool,
+    no_nudge_yet: bool,
+    mode: ModeKind,
+    final_answer: Option<&str>,
+) -> Option<String> {
+    if saw_tool_calls {
+        hcodex_unfinished_turn_nudge(final_answer)
+    } else if no_nudge_yet && mode != ModeKind::Plan {
+        hcodex_promise_without_a_start(final_answer?)
+    } else {
+        None
+    }
+}
+
+/// A turn whose first reply says the work will be done and makes no tool call. Seen on
+/// 2026-12-31 (amazon-ergo through a proxy, rollout read back): the user asked for a file, the
+/// reply was "Tao sẽ tạo một file Markdown ... ở thư mục gốc ..." and the turn ended; asked
+/// "xong chưa", it answered "... Tao tạo ngay `HCODEX-EVALUATION.md` ở thư mục gốc repo." and
+/// ended again. On 2026-12-25 deepseek-3.2 did the same with "I'll spawn a third sub-agent as
+/// requested."
+///
+/// The wide rule is not used here because a turn with no tool call is most often a chat
+/// answer ("I'll keep that in mind."). So this one asks for more: a short reply, no question
+/// and no offer in it, and a sentence that opens in the first person and the future and names
+/// a piece of work (create, write, run, ...). English and Vietnamese are covered.
+pub(super) fn hcodex_promise_without_a_start(final_answer: &str) -> Option<String> {
+    let text = final_answer.trim();
+    if text.is_empty() || text.chars().count() > HCODEX_PROMISE_MAX_CHARS || text.ends_with('?') {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    if HCODEX_OFFERS.iter().any(|offer| lower.contains(offer)) {
+        return None;
+    }
+    let promise = text
+        .lines()
+        .flat_map(|line| line.split_inclusive(". "))
+        .map(str::trim)
+        .filter(|sentence| !sentence.is_empty())
+        .find(|sentence| hcodex_sentence_promises_work(sentence))?;
+    let shown: String = promise.chars().take(120).collect();
+    Some(format!(
+        "[hcodex] Your reply said \"{shown}\" but made no tool call, so nothing has been done. Do it now with tool calls. If there is nothing to do, say so in one line."
+    ))
+}
+
+/// A reply longer than this is an answer that happens to mention what comes next.
+const HCODEX_PROMISE_MAX_CHARS: usize = 600;
+
+/// Words that turn "I'll do X" into an offer the user has yet to accept.
+const HCODEX_OFFERS: &[&str] = &[
+    "let me know",
+    "if you want",
+    "if you'd like",
+    "if you would like",
+    "would you like",
+    "do you want",
+    "shall i",
+    "should i",
+    "nếu mày",
+    "nếu bạn",
+    "nếu anh",
+    "nếu muốn",
+    "nếu cần",
+    "có muốn",
+    "mày muốn",
+    "bạn muốn",
+];
+
+fn hcodex_sentence_promises_work(sentence: &str) -> bool {
+    const FUTURE: &[&str] = &[
+        "i'll ",
+        "i will ",
+        "i am going to ",
+        "i'm going to ",
+        "let me ",
+        "tao sẽ ",
+        "tôi sẽ ",
+        "mình sẽ ",
+        "em sẽ ",
+        "tao đang ",
+        "tôi đang ",
+        "mình đang ",
+        "em đang ",
+        "để tao ",
+        "để tôi ",
+        "để mình ",
+        "để em ",
+    ];
+    // "Tao tạo ngay ...": the present tense with "ngay" (right now) is the same promise.
+    const NOW: &[&str] = &["tao ", "tôi ", "mình ", "em "];
+    const WORK: &[&str] = &[
+        "create",
+        "write",
+        "add",
+        "update",
+        "fix",
+        "run",
+        "check",
+        "read",
+        "spawn",
+        "implement",
+        "generate",
+        "edit",
+        "open",
+        "look",
+        "search",
+        "inspect",
+        "review",
+        "apply",
+        "make",
+        "save",
+        "build",
+        "start",
+        "tạo",
+        "ghi",
+        "viết",
+        "sửa",
+        "chạy",
+        "kiểm",
+        "đọc",
+        "thêm",
+        "cập",
+        "xem",
+        "mở",
+        "tìm",
+        "làm",
+        "lưu",
+    ];
+    let lower = sentence.to_lowercase();
+    let rest = if let Some(rest) = FUTURE.iter().find_map(|lead| lower.strip_prefix(lead)) {
+        rest
+    } else if let Some(rest) = NOW.iter().find_map(|lead| lower.strip_prefix(lead))
+        && rest.split_whitespace().take(4).any(|word| word == "ngay")
+    {
+        rest
+    } else {
+        return false;
+    };
+    rest.split(|c: char| !c.is_alphanumeric())
+        .take(4)
+        .any(|word| WORK.contains(&word))
+}
+
 /// A line that promises an action instead of giving an answer: it ends in `:` or `...`, or it
 /// opens with "let me" / "I'll" / "I need to" and the like (deepseek-3.2, bench 2026-12-06:
 /// "Let me check the test file to understand what needs to remain working."). "Let me know
