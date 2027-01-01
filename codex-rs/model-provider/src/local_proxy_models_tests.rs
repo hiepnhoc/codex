@@ -243,6 +243,42 @@ fn effort_variant_ids_fold_into_base_model_and_hide_from_picker() {
     assert_eq!(mystery.supported_reasoning_levels.len(), 4);
 }
 
+/// A proxy can list a model and say nothing about its size (seen 2026-12-31: 20 of the 34 text
+/// models one proxy could serve). Planned as a million tokens, a smaller model's conversation is
+/// compacted far too late and the provider refuses the request first, which ends the turn.
+#[test]
+fn a_model_whose_size_the_provider_does_not_report_is_planned_as_a_small_one() {
+    let info = model_info_for(
+        "deepseek-3.2",
+        Some("kiro"),
+        /*priority*/ 0,
+        "Local Proxy",
+        &ProxyModelMetadata::default(),
+    );
+    assert_eq!(info.context_window, Some(200_000));
+    // Compaction starts at nine tenths of the window.
+    assert_eq!(info.auto_compact_token_limit(), Some(180_000));
+    // Upstream's own figure for a model it knows nothing about is the ceiling for a guess.
+    assert!(info.context_window <= Some(272_000));
+
+    // A size the provider did report stands, larger or smaller than the guess.
+    let told = |size: i64| {
+        model_info_for(
+            "told",
+            /*owned_by*/ None,
+            /*priority*/ 0,
+            "Local Proxy",
+            &ProxyModelMetadata {
+                context_window: Some(size),
+                ..ProxyModelMetadata::default()
+            },
+        )
+        .context_window
+    };
+    assert_eq!(told(1_000_000), Some(1_000_000));
+    assert_eq!(told(131_072), Some(131_072));
+}
+
 #[test]
 fn provider_metadata_sets_modalities_and_context_window() {
     let mut text_only = openai_model("qwen3-coder");

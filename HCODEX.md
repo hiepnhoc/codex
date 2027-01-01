@@ -777,7 +777,7 @@ vào bộ lọc `--lib` trong `scripts/harness-unit-groups.txt`).
 Kết luận: **không thấy khác biệt**. Hai lần chạy cùng một cấu hình đã lệch nhau 8/16 và 7/16,
 và lưới kết quả theo task đổi chỗ gần hết, nên 9/16 hay 8/16 đều nằm trong nhiễu. Bench này
 cũng không tạo được tình huống mà meter có thể giúp: hcodex coi cửa sổ của `deepseek-3.2` là
-1 triệu token (số provider báo), còn context cuối mỗi attempt chỉ 46–54 k, tức chưa tới 6%.
+1 triệu token (lúc đó ghi là số provider báo; kiểm lại 31/12/2026 thì provider không báo kích thước cho model này, 1 triệu là mức mặc định cũ của hcodex), còn context cuối mỗi attempt chỉ 46–54 k, tức chưa tới 6%.
 Chưa đo trường hợp context căng (phiên dài, sát ngưỡng compact). Cờ để tắt; nếu tới lần sync
 sau vẫn không dùng thì gỡ ba chỗ trong `turn.rs` và mục trong `features/src/lib.rs`.
 
@@ -1257,7 +1257,8 @@ danh sách đầy đủ.
 |---|---|
 | Một dòng lạ trong `/models` làm mất cả danh sách | bỏ đúng dòng đó; không dòng nào đọc được thì báo lỗi, không trả danh sách rỗng |
 | Danh sách model hỏi bằng header khác với lúc chat; login OpenAI có thể được gửi sang provider không xin nó | hỏi đúng như một lượt chat; login chỉ đi tới provider có khai báo |
-| Model không có trong danh sách của provider bị coi là model OpenAI lạ: prompt gốc, context 272.000 | được đối xử như model của provider: prompt trung tính, context **1.000.000** (sai thì đặt `context_window` trong `model_overrides.toml`) |
+| Model không có trong danh sách của provider bị coi là model OpenAI lạ: prompt gốc, context 272.000 | được đối xử như model của provider: prompt trung tính, context **200.000** từ 31/12/2026 (trước đó 1.000.000; model lớn hơn thì đặt `context_window` trong `model_overrides.toml`) |
+| Model có trong danh sách nhưng provider không báo kích thước context bị coi là 1.000.000 token: model nhỏ hơn thì compact quá muộn, provider từ chối request trước và lượt kết thúc. Ngày 31/12/2026 một proxy không báo kích thước cho 20 trong 34 model text nó phục vụ được | coi là **200.000** (compact ở 180.000): đoán thấp thì chỉ compact sớm, đoán cao thì mất lượt. Kích thước provider có báo vẫn được dùng nguyên, kể cả 1.000.000; `context_window` trong `model_overrides.toml` ghi đè. Chưa thử với phiên dài thật sát ngưỡng |
 | Effort mặc định không nằm trong danh sách effort của model | lấy mức gần nhất có trong danh sách |
 
 **TUI và CLI**
@@ -1640,7 +1641,7 @@ công bố cho từng model:
   effort của `<model>` và **ẩn khỏi `/model`** (81 id → ~25 model), mức
   `medium` là mặc định nếu có, không thì mức đầu tiên
 
-Thiếu field nào thì dùng mặc định cũ (context 1M, thang low/medium/high/xhigh,
+Thiếu field nào thì dùng mặc định (context 200.000, trước 31/12/2026 là 1M; thang low/medium/high/xhigh,
 text+image). `model_overrides.toml` bên dưới ghi đè lên tất cả.
 
 `hcodex` tự đọc `~/.hcodex/model_overrides.toml` lúc khởi động. File này bổ

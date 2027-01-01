@@ -36,7 +36,13 @@ use sha2::Sha256;
 use tokio::time::timeout;
 
 const MODELS_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_CONTEXT_WINDOW: i64 = 1_000_000;
+/// The size planned for when the provider's list gives none. A guess that is too small costs an
+/// early compaction; one that is too large is found out by the provider refusing the request,
+/// and that ends the turn. So this is the smallest size a proxy has been seen to report for a
+/// current model, below upstream's 272,000 for a model it knows nothing about. It was one
+/// million until 2026-12-31. A model known to be larger gets its size from `context_window` in
+/// `model_overrides.toml`, or from a proxy that reports it.
+const DEFAULT_CONTEXT_WINDOW: i64 = 200_000;
 /// Context sizes outside this range are a provider's placeholder (0, 1, "unlimited" as a huge
 /// number), not a limit to plan compaction by.
 const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<i64> = 1_000..=100_000_000;
@@ -102,8 +108,7 @@ fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
 
 /// The context size under the names in use: `context_window` (Kiro-Go), `context_length`
 /// (OpenRouter), `max_model_len` (vLLM), `max_context_length` (LM Studio), and OpenRouter's
-/// `top_provider`. Without it a small model is taken for one with a million tokens, and its
-/// conversation is never compacted in time.
+/// `top_provider`. Without it the model is planned as `DEFAULT_CONTEXT_WINDOW`.
 fn context_window_from_row(row: &Value) -> Option<i64> {
     [
         row.get("context_window"),

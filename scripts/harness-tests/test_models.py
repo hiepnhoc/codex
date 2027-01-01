@@ -72,13 +72,16 @@ class Models(HarnessTest):
         self.assertEqual(models["no-medium"]["defaultReasoningEffort"], "low")
 
     def test_MD06_context_window_comes_from_the_provider(self):
-        """A model's `context_window` published in /models sizes the session's context window."""
-        _a, _b, sandbox = self.catalog((entry("small-ctx", context_window=120000), "plain"))
+        """A model's `context_window` published in /models sizes the session's context window, also when it is a large one; a model listed without a size is planned as a small one, not as a million tokens."""
+        _a, _b, sandbox = self.catalog((entry("small-ctx", context_window=120000), entry("big-ctx", context_window=1000000), "plain"))
         small = self.context_window(sandbox, "small-ctx")
+        big = self.context_window(sandbox, "big-ctx")
         default = self.context_window(sandbox, "plain")
         self.assertLessEqual(small, 120000)
         self.assertGreater(small, 100000)
-        self.assertGreater(default, 500000, "models without metadata should keep the 1M default")
+        self.assertGreater(big, 900000, "a size the provider reports is believed")
+        self.assertLessEqual(default, 200000, "a guess that is too large is only found out when the provider refuses a request")
+        self.assertGreater(default, 150000)
 
     def test_MD07_input_modalities_come_from_the_provider(self):
         """A model's `input_modalities` published in /models decides whether it takes images."""
