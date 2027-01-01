@@ -828,6 +828,57 @@ Code: `core/src/tools/hcodex_unknown_tool.rs`, một đoạn móc trong `core/sr
 trong `core/src/tools/handlers/mod.rs`. Test: `hcodex_unknown_tool_tests.rs` (nhóm `hcodex_unknown_tool`
 của `scripts/harness-unit-groups.txt`), suite `RQ31` và `RQ32`.
 
+## `apply_patch` báo "Success" mà mất file, cắt file hoặc sửa nhầm chỗ (01/01/2027)
+
+Lượt rà CLI ngày 01/01/2027 cho `apply_patch` ăn những dạng mà model chưa học ngữ pháp hay viết.
+Năm dạng được trả lời "Success" trong khi file bị xoá, bị ghi thiếu hoặc bị sửa ở chỗ khác; hai dạng
+bị từ chối đúng nhưng lời từ chối không giúp được gì. Cả bảy tái hiện được bằng provider giả trên
+bản build cùng ngày, và giờ là bảy ca `RQ33`–`RQ39` của suite.
+
+| Model gửi | Trước | Giờ |
+|---|---|---|
+| `*** Move to: ./a.py` dưới `*** Update File: a.py`, hoặc diff `--- a.py` / `+++ ./a.py` | Ghi file rồi xoá chính nó: `a.py` mất, "Success" | Sửa tại chỗ, không còn bước xoá |
+| `--- a/Readme.md` / `+++ b/README.md` ở nơi hai tên là một file (Windows, macOS mặc định) | File mất hẳn, "Success" | Từ chối trước khi ghi, file nguyên vẹn; câu trả lời nói lý do và bảo đổi tên bằng lệnh shell |
+| Hai hunk viết ngược thứ tự file, phía dưới có một hàm giống hàm định sửa | Hunk sau bị cắt đôi rồi áp vào hàm giống đó, "Success" | Từ chối với gợi ý `put the hunks in file order`; file nguyên vẹn |
+| Diff tạo file mới, một dòng quên dấu `+`, dòng `@@` không ghi số dòng | File được ghi thiếu đúng dòng đó, "Success" | Từ chối, không ghi file; câu trả lời nêu tên file và dòng thiếu `+` |
+| File thứ hai của diff chỉ có dòng `diff --git`, không có cặp `---` / `+++` | Hunk của nó áp vào file đứng trên | Có header riêng, sửa đúng file |
+| Patch bọc trong một khối ``` không đóng, thêm một README có khối code của riêng nó | File bị cắt tại dấu ``` cuối của khối code, "Success" | Ghi đủ file |
+| `--- a/new.py` / `+++ b/new.py` / `@@ -0,0 +1,2 @@` cho file chưa có | Từ chối, nhưng chỉ bảo viết thêm "dòng đã có trong file" | Thêm một câu: file chưa có thì viết `*** Add File: new.py`, mọi dòng có `+` |
+
+- **Đổi tên trùng chính file đó.** Upstream làm một lần đổi tên bằng hai bước "ghi file đích, rồi
+  xoá file nguồn"; khi đích và nguồn là một file thì bước hai xoá cái bước một vừa ghi.
+  `real_move` trong `apply-patch/src/hcodex_same_file.rs` xét hai trường hợp: cùng một cách viết
+  sau khi bỏ `.` và `..` thì không phải đổi tên, sửa tại chỗ; khác cách viết mà `canonicalize` ra
+  cùng một file (khác hoa thường, hoặc đích là symlink trỏ về nguồn) thì từ chối. Không tự đổi tên
+  hộ: lớp file system của upstream không có lệnh rename, còn hai bước kia xếp theo thứ tự nào cũng
+  có lúc file không tồn tại. Hàm được gọi ở cả bước kiểm (`hcodex_verify_as_written`) lẫn bước ghi
+  (`apply_hunks_to_files`), nên patch bị từ chối trước khi file nào của nó bị đụng tới.
+- **Hunk ngược thứ tự.** Cách đọc lần hai của `hcodex_relax.rs` (cắt một hunk thành nhiều mảnh khi
+  nó liệt kê các chỗ sửa nằm xa nhau) chỉ tìm từ hunk trước trở xuống. Giờ một hunk mà cả khối của
+  nó có trong file, chỉ là nằm phía trên, thì không bị cắt: đó là sai thứ tự, và lỗi của patch như
+  đã viết đã có sẵn gợi ý xếp lại.
+- **Bộ chuyển unified diff** (`core/src/tools/apply_patch_compat.rs`): dấu ``` đóng khối chỉ là một
+  dòng đứng riêng mà sau nó không còn dòng nào của patch (`closing_fence`), không phải dấu ``` cuối
+  cùng tìm được; hai cách viết một đường dẫn là sửa chứ không phải đổi tên (`is_one_spelling`);
+  dòng `diff --git` cho header khi không có cặp `---` / `+++` (`git_pair`); dòng không có `+` nằm
+  giữa các dòng của file mới được giữ lại để parser từ chối (`new_file_goes_on`).
+- Parser từ chối dòng đó bằng câu `'B = 2' is not a valid hunk header. Valid hunk headers: ...`,
+  không nhắc tới file lẫn dấu `+`. `unprefixed_new_line_message` thay bằng: ``under `*** Add File:
+  conf.py` the line `B = 2` does not start with `+` `` kèm cách viết đúng. Móc ở
+  `environments_for_input` của handler, nơi patch được parse lần đầu.
+- Dấu ``` không nhận ra được thì để nguyên trong patch cho parser từ chối. Mất một lượt gửi lại,
+  không mất nội dung.
+- **Chưa làm:** file có BOM UTF-8 vẫn bị từ chối với "this line is not in the file" (từ chối an toàn,
+  muốn sửa phải móc vào phần đọc file của upstream). **Chưa kiểm:** ca đổi hoa thường trên macOS
+  (dựa vào việc `canonicalize` trả tên thật trên đĩa; trên Windows đã chạy, trên macOS chưa), và
+  chưa đo bằng model thật.
+
+Code: `apply-patch/src/hcodex_same_file.rs` cùng hai đoạn móc trong `apply-patch/src/lib.rs` và
+`invocation.rs`; `apply-patch/src/hcodex_relax.rs`; `core/src/tools/apply_patch_compat.rs` và một
+đoạn móc trong `core/src/tools/handlers/apply_patch.rs`. Test:
+`hcodex_same_file_hcodex_tests.rs`, `hcodex_relax_hcodex_tests.rs`, `apply_patch_compat_tests.rs`,
+suite `RQ33`–`RQ39`.
+
 ## Thử nghiệm: dòng meter sau mỗi bước tool (08/12/2026, tắt mặc định)
 
 Ý lấy từ [microsoft/FreeHand](https://github.com/microsoft/FreeHand): cho model biết context đã

@@ -205,6 +205,37 @@ async fn a_hunk_that_applies_as_written_is_not_cut_for_its_neighbour() {
     );
 }
 
+#[tokio::test]
+async fn a_hunk_written_above_the_one_before_it_is_not_cut_to_fit_further_down() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("m.py");
+    // `x = 1` and `y = 1` follow each other in `a`; in `b` a line lies between them.
+    let original = "def a():\n    x = 1\n    y = 1\n\ndef mid():\n    pass\n\ndef b():\n    x = 1\n    log()\n    y = 1\n";
+    fs::write(&path, original).unwrap();
+    let for_mid = "@@\n-    pass\n+    return 0\n";
+    let for_a = "@@\n-    x = 1\n+    x = 2\n-    y = 1\n+    y = 2\n";
+
+    // The hunk for `a` comes after the one for `mid`. Cut in two, it fits `b` and nothing
+    // else: that is what was applied, with the answer "Success".
+    let patch = format!("*** Begin Patch\n*** Update File: m.py\n{for_mid}{for_a}*** End Patch");
+    let error = verify_and_apply(dir.path(), &patch).await.unwrap_err();
+    assert!(
+        error.starts_with("Failed to find expected lines in ")
+            && error.contains("hint: these lines are at line 2, above line ")
+            && error.contains("put the hunks in file order"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    // In the order of the file both apply as written.
+    let patch = format!("*** Begin Patch\n*** Update File: m.py\n{for_a}{for_mid}*** End Patch");
+    assert_eq!(verify_and_apply(dir.path(), &patch).await, Ok(()));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "def a():\n    x = 2\n    y = 2\n\ndef mid():\n    return 0\n\ndef b():\n    x = 1\n    log()\n    y = 1\n"
+    );
+}
+
 /// The same lines in two functions; only the second one has the blank line.
 const TWO_FUNCTIONS: &str = "def a():\n    timeout = 5\n    run(timeout)\n    return None\n\ndef b():\n    timeout = 5\n\n    return None\n";
 

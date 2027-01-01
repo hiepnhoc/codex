@@ -37,8 +37,8 @@
 -p codex-app-server --lib -- hcodex_tests
 
 # apply_patch: a `@@` line written as a label, replacements that are apart in the file, the
-# hint after "Failed to find expected lines". The whole crate, because two upstream tests pin
-# the text of that error.
+# hint after "Failed to find expected lines", a move onto the file itself. The whole crate,
+# because two upstream tests pin the text of that error.
 -p codex-apply-patch
 
 # `--help` and argument errors say `hcodex`. Only that module: the crate's other tests are

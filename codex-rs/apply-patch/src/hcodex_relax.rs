@@ -23,6 +23,9 @@
 //!
 //! - Only a hunk that cannot be placed as written is cut. Its neighbours stay whole: they may
 //!   well fit somewhere else once cut.
+//! - A hunk whose block is in the file, only above the hunk before it, is not cut either. It is
+//!   out of order, not a list: cut, its pieces went looking below and changed a look-alike there
+//!   (two hunks in the wrong order edited another function, and the answer was "Success").
 //! - Every piece has lines to look for, and they are in the file exactly once from where the
 //!   search for that piece begins.
 //! - A hunk that starts with an addition and ends with a removal is left alone. That is also
@@ -100,11 +103,18 @@ fn cuts_for_file(
         let cut = as_written.is_err();
         start = match as_written {
             Ok((_, next)) => next,
+            // Whole somewhere in the file: the error about the patch as written says where.
+            Err(_) if fits_from_the_top(lines, chunk) => return Err(String::new()),
             Err(_) => place_pieces(lines, pieces, start)?,
         };
         cuts.extend(std::iter::repeat_n(cut, pieces.len().saturating_sub(1)));
     }
     Ok(cuts)
+}
+
+/// Whether `chunk` as written has a place when the whole file is searched.
+fn fits_from_the_top(lines: &[String], chunk: &UpdateFileChunk) -> bool {
+    compute_replacements(lines, /*path*/ "", std::slice::from_ref(chunk), 0).is_ok()
 }
 
 /// How many of `pieces`, from the first on, `chunk` was cut into.

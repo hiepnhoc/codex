@@ -248,6 +248,15 @@ async fn hcodex_verify_as_written(
                     content: contents,
                     ..
                 } = unified_diff_from_chunks(&path, &chunks, fs, sandbox).await?;
+                // hcodex: a move onto the file itself (see the module).
+                let move_path = crate::hcodex_same_file::real_move(
+                    &path,
+                    move_path.as_deref(),
+                    cwd,
+                    fs,
+                    sandbox,
+                )
+                .await?;
                 changes.insert(
                     path,
                     ApplyPatchFileChange::Update {

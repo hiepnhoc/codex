@@ -174,6 +174,110 @@ class RequestTools(HarnessTest):
         with open(os.path.join(sandbox.cwd, "pricing.py"), encoding="utf-8") as f:
             self.assertEqual(f.read(), PRICING.replace("(units)", "(units, free=1)"), result.output[-800:])
 
+    def patched(self, files: dict, *patches: str):
+        """Run one `apply_patch` call per patch on a folder that holds `files`. Returns the folder, the answer to each call, and the output of the run."""
+        replies = [call("apply_patch", {"input": patch}, f"p-{n}") for n, patch in enumerate(patches)]
+        provider, sandbox = self.single(replies=[*replies, say("done")])
+        for name, text in files.items():
+            with open(os.path.join(sandbox.cwd, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        result = sandbox.exec("apply it", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), len(patches) + 1, result.output[-800:])
+        return sandbox.cwd, [output_for(turns[n + 1], f"p-{n}") or "" for n in range(len(patches))], result.output[-800:]
+
+    def read(self, folder: str, name: str):
+        """The text of a file, or None when it is not there."""
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8", newline="") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def test_RQ33_a_move_to_the_file_itself_edits_it_where_it_is(self):
+        """`*** Move to: ./a.py` under `*** Update File: a.py`, and a diff with `--- a.py` / `+++ ./a.py`, change the file and leave it there. Both used to write the file and then remove it, with the answer "Success"."""
+        as_move = "*** Begin Patch\n*** Update File: a.py\n*** Move to: ./a.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n"
+        as_diff = "--- a.py\n+++ ./a.py\n@@ -1 +1 @@\n-x = 2\n+x = 3\n"
+        folder, answers, output = self.patched({"a.py": "x = 1\n"}, as_move, as_diff)
+        self.assertIn("Success", answers[0], answers[0])
+        self.assertIn("Success", answers[1], answers[1])
+        self.assertEqual(self.read(folder, "a.py"), "x = 3\n", output)
+        self.assertEqual(os.listdir(folder), ["a.py"])
+
+    def test_RQ34_a_rename_to_the_same_letters_in_another_case_never_loses_the_file(self):
+        """`--- a/Readme.md` / `+++ b/README.md` where both names are one file (Windows, macOS) is refused with the reason and the file is as it was; it used to be written and then removed. Where they are two files it is an ordinary rename."""
+        diff = "--- a/Readme.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n"
+        folder, answers, output = self.patched({"Readme.md": "old\n"}, diff)
+        # Whether this folder has one file for a name in two cases.
+        with open(os.path.join(folder, "Case.probe"), "w", encoding="utf-8"):
+            pass
+        one_file = os.path.exists(os.path.join(folder, "CASE.PROBE"))
+        os.remove(os.path.join(folder, "Case.probe"))
+        if one_file:
+            self.assertIn("`README.md` is another name of", answers[0], answers[0])
+            self.assertIn("To rename the file, use a shell command.", answers[0], answers[0])
+            self.assertNotIn("Success", answers[0])
+            self.assertEqual(os.listdir(folder), ["Readme.md"], output)
+            self.assertEqual(self.read(folder, "Readme.md"), "old\n")
+        else:
+            self.assertIn("Success", answers[0], answers[0])
+            self.assertEqual(os.listdir(folder), ["README.md"], output)
+            self.assertEqual(self.read(folder, "README.md"), "new\n")
+
+    def test_RQ35_a_hunk_above_the_one_before_it_is_not_applied_further_down(self):
+        """Two hunks in the wrong order, and lower in the file a function that looks like the one meant: the patch is refused with "put the hunks in file order" and nothing changes. It used to change the look-alike and answer "Success". In file order the same hunks apply."""
+        before = "def a():\n    x = 1\n    y = 1\n\ndef mid():\n    pass\n\ndef b():\n    x = 1\n    log()\n    y = 1\n"
+        for_mid = "@@\n-    pass\n+    return 0\n"
+        for_a = "@@\n-    x = 1\n+    x = 2\n-    y = 1\n+    y = 2\n"
+        head = "*** Begin Patch\n*** Update File: m.py\n"
+        folder, answers, output = self.patched({"m.py": before}, head + for_mid + for_a + "*** End Patch\n")
+        self.assertIn("put the hunks in file order", answers[0], answers[0])
+        self.assertNotIn("Success", answers[0])
+        self.assertEqual(self.read(folder, "m.py"), before, output)
+
+        folder, answers, output = self.patched({"m.py": before}, head + for_a + for_mid + "*** End Patch\n")
+        self.assertIn("Success", answers[0], answers[0])
+        after = "def a():\n    x = 2\n    y = 2\n\ndef mid():\n    return 0\n\ndef b():\n    x = 1\n    log()\n    y = 1\n"
+        self.assertEqual(self.read(folder, "m.py"), after, output)
+
+    def test_RQ36_a_new_file_is_not_written_with_a_line_missing(self):
+        """A diff for a new file with one line that lost its `+` is refused with the file and the line named, and no file is written; it used to be written without that line. With every `+` in place it is written whole."""
+        short = "--- /dev/null\n+++ b/conf.py\n@@\n+A = 1\nB = 2\n+C = 3\n"
+        whole = "--- /dev/null\n+++ b/conf.py\n@@\n+A = 1\n+B = 2\n+C = 3\n"
+        folder, answers, output = self.patched({}, short)
+        self.assertNotIn("Success", answers[0], answers[0])
+        self.assertIn("under `*** Add File: conf.py` the line `B = 2` does not start with `+`", answers[0], answers[0])
+        self.assertIsNone(self.read(folder, "conf.py"), output)
+
+        folder, answers, output = self.patched({}, whole)
+        self.assertIn("Success", answers[0], answers[0])
+        self.assertEqual(self.read(folder, "conf.py"), "A = 1\nB = 2\nC = 3\n", output)
+
+    def test_RQ37_a_file_named_only_by_its_diff_git_line_is_the_file_that_changes(self):
+        """The second file of a diff has a `diff --git` line and no `---` / `+++`: its hunk changes that file. It used to be applied to the file above it."""
+        diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\ndiff --git a/b.py b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n"
+        folder, answers, output = self.patched({"a.py": "x = 1\ny = 1\n", "b.py": "y = 1\n"}, diff)
+        self.assertIn("Success", answers[0], answers[0])
+        self.assertEqual(self.read(folder, "a.py"), "x = 2\ny = 1\n", output)
+        self.assertEqual(self.read(folder, "b.py"), "y = 2\n", output)
+
+    def test_RQ38_a_code_block_in_a_new_file_does_not_end_the_patch(self):
+        """A patch inside a Markdown fence that is never closed adds a README with a code block of its own: the whole file is written. It used to end at the block's last fence."""
+        patch = "```\n*** Begin Patch\n*** Add File: README.md\n+# Title\n+```sh\n+run me\n+```\n+after the block\n+last line\n"
+        folder, answers, output = self.patched({}, patch)
+        self.assertIn("Success", answers[0], answers[0])
+        self.assertEqual(self.read(folder, "README.md"), "# Title\n```sh\nrun me\n```\nafter the block\nlast line\n", output)
+
+    def test_RQ39_lines_added_to_a_file_that_is_not_there_are_told_to_be_an_add_file(self):
+        """`--- a/new.py` / `+++ b/new.py` / `@@ -0,0 +1,2 @@` for a file that does not exist: the answer says to write it as `*** Add File: new.py`, and that form then writes it."""
+        diff = "--- a/new.py\n+++ b/new.py\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n"
+        added = "*** Begin Patch\n*** Add File: new.py\n+a = 1\n+b = 2\n*** End Patch\n"
+        folder, answers, output = self.patched({}, diff, added)
+        self.assertIn("If `new.py` does not exist yet, write it as a new file: `*** Add File: new.py`", answers[0], answers[0])
+        self.assertNotIn("Success", answers[0])
+        self.assertIn("Success", answers[1], answers[1])
+        self.assertEqual(self.read(folder, "new.py"), "a = 1\nb = 2\n", output)
+
     def test_RQ14_an_invented_mcp_server_gets_the_real_server_names_back(self):
         """`read_mcp_resource` with a server that does not exist answers with the configured servers and a pointer to the shell."""
         mcp = (

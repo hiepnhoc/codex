@@ -375,7 +375,11 @@ impl CoreToolRuntime for ApplyPatchHandler {
             ));
         };
         let args = codex_apply_patch::parse_patch(input).map_err(|err| {
-            FunctionCallError::RespondToModel(format!("apply_patch verification failed: {err}"))
+            // hcodex: a line of a new file without its `+` is named, with the file it is in.
+            FunctionCallError::RespondToModel(
+                crate::tools::apply_patch_compat::unprefixed_new_line_message(input)
+                    .unwrap_or_else(|| format!("apply_patch verification failed: {err}")),
+            )
         })?;
         let environment = invocation
             .step_context

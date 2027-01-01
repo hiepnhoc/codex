@@ -1,6 +1,7 @@
 use super::normalize_apply_patch_input;
 use super::unchanged_update_message;
 use super::unplaced_insertion_message;
+use super::unprefixed_new_line_message;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -491,4 +492,194 @@ fn a_new_file_with_an_unprefixed_line_is_left_to_the_parsers_error() {
     let fixed = normalize_apply_patch_input(diff);
     assert!(fixed.contains("\ndef f():\n"), "{fixed}");
     assert!(codex_apply_patch::parse_patch(&fixed).is_err());
+}
+
+#[test]
+fn a_fence_inside_an_added_file_is_not_the_fence_around_the_patch() {
+    let patch = "*** Begin Patch\n*** Add File: README.md\n+# Title\n+```sh\n+run me\n+```\n+after the block\n+last line\n*** End Patch\n";
+    let without_end = patch.trim_end_matches("*** End Patch\n");
+    for wrapped in [
+        // The outer fence is never closed: this once cut the file after `run me`.
+        format!("```\n{without_end}"),
+        format!("```\n{patch}"),
+        format!("```\n{patch}```\n"),
+        format!("```diff\n{without_end}```"),
+        format!("```\n{patch}```\nThat adds the README."),
+    ] {
+        assert_eq!(normalize_apply_patch_input(&wrapped), patch, "{wrapped}");
+    }
+    // The file ends with its code block.
+    let patch = "*** Begin Patch\n*** Add File: run.md\n+```sh\n+run me\n+```\n*** End Patch\n";
+    for wrapped in [
+        format!("```\n{patch}```"),
+        format!("```\n{patch}"),
+        format!("```\n{}", patch.trim_end_matches("*** End Patch\n")),
+    ] {
+        assert_eq!(normalize_apply_patch_input(&wrapped), patch, "{wrapped}");
+    }
+}
+
+#[test]
+fn a_bare_fence_with_more_of_the_patch_below_it_is_left_for_the_parser() {
+    // The fence of the README's code block lost its `+`. Taken for the end of the text, the
+    // file would be written without `after`.
+    let inner = "*** Begin Patch\n*** Add File: README.md\n+# Title\n```\n+after\n*** End Patch\n";
+    for wrapped in [format!("```\n{inner}"), format!("```\n{inner}```\n")] {
+        let fixed = normalize_apply_patch_input(&wrapped);
+        assert_eq!(fixed, inner, "{wrapped}");
+        assert!(codex_apply_patch::parse_patch(&fixed).is_err());
+    }
+    // The same in a diff, where nothing marks the end.
+    let diff = "```diff\n--- /dev/null\n+++ b/README.md\n@@\n+# Title\n```\n+after\n";
+    let fixed = normalize_apply_patch_input(diff);
+    assert!(fixed.contains("\n```\n+after\n"), "{fixed}");
+    assert!(codex_apply_patch::parse_patch(&fixed).is_err());
+}
+
+#[test]
+fn two_spellings_of_one_path_are_an_edit_and_not_a_rename() {
+    // As a rename this was "write `./a.py`, then remove `a.py`": the file was gone.
+    for (old, new) in [
+        ("a.py", "./a.py"),
+        ("./a.py", "a.py"),
+        ("a/src/a.py", "b/./src/a.py"),
+        ("a/src\\a.py", "b/src/a.py"),
+    ] {
+        let diff = format!("--- {old}\n+++ {new}\n@@ -1 +1 @@\n-x = 1\n+x = 2\n");
+        let fixed = normalize_apply_patch_input(&diff);
+        assert!(!fixed.contains("*** Move to: "), "{fixed}");
+        let parsed = codex_apply_patch::parse_patch(&fixed).expect("parses");
+        assert_eq!(parsed.hunks.len(), 1, "{fixed}");
+    }
+    assert_eq!(
+        normalize_apply_patch_input("--- a.py\n+++ ./a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"),
+        "*** Begin Patch\n*** Update File: ./a.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n"
+    );
+    // A move to another spelling of the name, with nothing changed, changes nothing.
+    let patch =
+        "*** Begin Patch\n*** Update File: a.py\n*** Move to: ./a.py\n@@\n x = 1\n*** End Patch\n";
+    assert!(unchanged_update_message(patch).is_some());
+}
+
+#[test]
+fn a_new_file_with_an_unprefixed_line_between_its_lines_is_left_to_the_parsers_error() {
+    // No counts on the `@@` line: `B = 2` was dropped and the file written without it.
+    for diff in [
+        "--- /dev/null\n+++ b/conf.py\n@@\n+A = 1\nB = 2\n+C = 3\n",
+        "--- /dev/null\n+++ b/conf.py\n+A = 1\nB = 2\n+C = 3\n",
+        "*** Add File: conf.py\n+A = 1\nB = 2\n+C = 3\n--- a/x.py\n+++ b/x.py\n@@\n-x\n+y\n",
+    ] {
+        let fixed = normalize_apply_patch_input(diff);
+        assert!(fixed.contains("\n+A = 1\nB = 2\n+C = 3\n"), "{fixed}");
+        assert!(codex_apply_patch::parse_patch(&fixed).is_err(), "{fixed}");
+    }
+    // A sentence after the last line of the file is still not part of it.
+    for diff in [
+        "--- /dev/null\n+++ b/conf.py\n@@\n+A = 1\nThat is the whole file.\n",
+        "--- /dev/null\n+++ b/conf.py\n@@\n+A = 1\nNow the other file:\n--- a/x.py\n+++ b/x.py\n@@\n-x\n+y\n",
+    ] {
+        let fixed = normalize_apply_patch_input(diff);
+        assert!(
+            fixed.starts_with("*** Begin Patch\n*** Add File: conf.py\n+A = 1\n*** "),
+            "{fixed}"
+        );
+        codex_apply_patch::parse_patch(&fixed).expect("parses");
+    }
+}
+
+#[test]
+fn a_file_named_only_by_its_diff_git_line_gets_a_header_of_its_own() {
+    // Without one, the hunk for `b.py` was applied to `a.py`.
+    let diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\ndiff --git a/b.py b/b.py\nindex 1..2 100644\n@@ -1 +1 @@\n-y = 1\n+y = 2\n";
+    assert_eq!(
+        normalize_apply_patch_input(diff),
+        "*** Begin Patch\n*** Update File: a.py\n@@\n-x = 1\n+x = 2\n*** Update File: b.py\n@@\n-y = 1\n+y = 2\n*** End Patch\n"
+    );
+    for (names, header) in [
+        ("a/b.py b/b.py", "*** Update File: b.py\n@@\n"),
+        (
+            "a/my file.py b/my file.py",
+            "*** Update File: my file.py\n@@\n",
+        ),
+        // The path itself has ` b/` in it.
+        ("a/x b/y.py b/x b/y.py", "*** Update File: x b/y.py\n@@\n"),
+        (
+            "a/old.py b/new.py",
+            "*** Update File: old.py\n*** Move to: new.py\n@@\n",
+        ),
+    ] {
+        let diff = format!("diff --git {names}\n@@ -1 +1 @@\n-y = 1\n+y = 2\n");
+        let fixed = normalize_apply_patch_input(&diff);
+        assert_eq!(
+            fixed,
+            format!("*** Begin Patch\n{header}-y = 1\n+y = 2\n*** End Patch\n"),
+            "{names}"
+        );
+    }
+    // The usual form says the file twice; it is named once.
+    let usual = "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n";
+    assert_eq!(
+        normalize_apply_patch_input(usual),
+        "*** Begin Patch\n*** Update File: b.py\n@@\n-y = 1\n+y = 2\n*** End Patch\n"
+    );
+    let doubled = "*** Begin Patch\n*** Update File: b.py\ndiff --git a/b.py b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n*** End Patch\n";
+    assert_eq!(
+        normalize_apply_patch_input(doubled),
+        "*** Begin Patch\n*** Update File: b.py\n@@\n-y = 1\n+y = 2\n*** End Patch\n"
+    );
+}
+
+#[test]
+fn lines_added_to_nothing_are_told_how_a_new_file_is_written() {
+    // `--- a/new.py` / `+++ b/new.py` for a file that is not there yet.
+    let diff = "--- a/new.py\n+++ b/new.py\n@@ -0,0 +1,2 @@\n+a = 1\n+b = 2\n";
+    let fixed = normalize_apply_patch_input(diff);
+    let message = unplaced_insertion_message(&fixed).unwrap_or_default();
+    assert!(message.starts_with(REFUSED), "{message}");
+    assert!(
+        message.ends_with(
+            "\nIf `new.py` does not exist yet, write it as a new file: `*** Add File: new.py`, then every line of it with a `+` in front."
+        ),
+        "{message}"
+    );
+    // Any other line number is a place in a file that is there.
+    let diff = "--- a/a.py\n+++ b/a.py\n@@ -10,0 +11,2 @@\n+x = 1\n+y = 2\n";
+    let message =
+        unplaced_insertion_message(&normalize_apply_patch_input(diff)).unwrap_or_default();
+    assert!(message.starts_with(REFUSED), "{message}");
+    assert!(!message.contains("does not exist yet"), "{message}");
+}
+
+#[test]
+fn a_line_of_a_new_file_without_its_plus_is_named_in_the_answer() {
+    for patch in [
+        "--- /dev/null\n+++ b/conf.py\n@@\n+A = 1\nB = 2\n+C = 3\n",
+        "*** Begin Patch\n*** Add File: conf.py\n+A = 1\nB = 2\n+C = 3\n*** End Patch\n",
+    ] {
+        let fixed = normalize_apply_patch_input(patch);
+        let message = unprefixed_new_line_message(&fixed).unwrap_or_default();
+        assert!(
+            message.starts_with(
+                "apply_patch applied nothing: under `*** Add File: conf.py` the line `B = 2` does not start with `+`."
+            ),
+            "{patch}\n{message}"
+        );
+    }
+    // What the model often puts first in a new file, out of habit.
+    let with_marker = "*** Begin Patch\n*** Add File: conf.py\n@@\n+A = 1\n*** End Patch\n";
+    let message = unprefixed_new_line_message(with_marker).unwrap_or_default();
+    assert!(
+        message.contains("the line `@@` does not start with `+`"),
+        "{message}"
+    );
+
+    for patch in [
+        "*** Begin Patch\n*** Add File: conf.py\n+A = 1\n+B = 2\n*** End Patch\n",
+        // Wrong, but not in a new file.
+        "*** Begin Patch\n*** Update File: a.py\nnot a hunk\n",
+        "*** Begin Patch\n*** Add File: conf.py\n+A = 1\n*** End Patch\nB = 2\n",
+        "not a patch",
+    ] {
+        assert_eq!(unprefixed_new_line_message(patch), None, "{patch}");
+    }
 }

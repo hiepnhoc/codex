@@ -1,6 +1,7 @@
 mod file_update;
 mod hcodex_locate;
 mod hcodex_relax;
+mod hcodex_same_file;
 mod invocation;
 mod parser;
 mod seek_sequence;
@@ -579,6 +580,16 @@ async fn apply_hunks_to_files(
                     chunks,
                     fs,
                     follow_symlinks,
+                    sandbox,
+                )
+                .await?;
+                // hcodex: a move onto the file itself is an edit in place or an error, never
+                // "write it, then remove it" (see the module).
+                let move_path = crate::hcodex_same_file::real_move(
+                    &path_uri,
+                    move_path.as_deref(),
+                    cwd,
+                    fs,
                     sandbox,
                 )
                 .await?;

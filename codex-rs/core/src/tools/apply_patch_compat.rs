@@ -121,9 +121,12 @@ pub(crate) fn unchanged_update_message(input: &str) -> Option<String> {
         .filter_map(|hunk| match hunk {
             codex_apply_patch::Hunk::UpdateFile {
                 path,
-                move_path: None,
+                move_path,
                 chunks,
-            } if chunks
+            } if move_path.as_deref().is_none_or(|to| {
+                // `*** Move to: ./a.py` under `a.py` moves nothing.
+                is_one_spelling(&path.to_string_lossy(), &to.to_string_lossy())
+            }) && chunks
                 .iter()
                 .all(|chunk| chunk.old_lines == chunk.new_lines) =>
             {
@@ -154,13 +157,53 @@ pub(crate) fn unplaced_insertion_message(input: &str) -> Option<String> {
             .map(|header| (path.display().to_string(), header)),
         _ => None,
     })?;
+    // `-0,0` is how a diff writes "there was nothing": most often a file that is not there yet.
+    let new_file = if header.starts_with("@@ -0,0 ") {
+        format!(
+            "\nIf `{path}` does not exist yet, write it as a new file: `*** Add File: {path}`, \
+             then every line of it with a `+` in front."
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
         "apply_patch applied nothing: the hunk `{header}` for `{path}` only adds lines, and line \
          numbers are not used to find the place. Write 1 to 3 unchanged lines of the file next \
          to the new ones, each starting with a space:\n\
          {BEGIN}\n*** Update File: {path}\n@@\n line that is already in the file\n+new line\n{END}\n\
-         To add the lines at the end of the file, write `*** End of File` after them instead."
+         To add the lines at the end of the file, write `*** End of File` after them instead.{new_file}"
     ))
+}
+
+/// What to tell the model when a line under `*** Add File` has no `+`. `None` for a patch
+/// that parses, and for one that is wrong in another way.
+///
+/// The parser's words for it are "'B = 2' is not a valid hunk header. Valid hunk headers: ...",
+/// which name neither the file nor the `+` that is missing.
+pub(crate) fn unprefixed_new_line_message(input: &str) -> Option<String> {
+    if codex_apply_patch::parse_patch(input).is_ok() {
+        return None;
+    }
+    let mut new_file = None;
+    for line in input.lines().map(|raw| raw.trim_end_matches('\r')) {
+        if let Some((section, path)) = section_of(line) {
+            new_file = (section == Section::Add).then_some(path);
+        } else if line == END {
+            new_file = None;
+        } else if let Some(path) = new_file
+            && !line.starts_with('+')
+            && !line.trim().is_empty()
+        {
+            let shown: String = line.chars().take(120).collect();
+            return Some(format!(
+                "apply_patch applied nothing: under `*** Add File: {path}` the line `{shown}` does \
+                 not start with `+`. Every line of a new file starts with `+`, an empty line is \
+                 `+` alone, and nothing else goes between them. Send the patch again with a `+` \
+                 in front of each line of the file."
+            ));
+        }
+    }
+    None
 }
 
 /// The `@@ -a,b +c,d @@` header of a chunk that has nothing else to be found by.
@@ -182,10 +225,34 @@ fn strip_code_fence(input: &str) -> &str {
         return input;
     };
     let inner = &trimmed[first_newline + 1..];
-    match inner.rfind("```") {
-        Some(close) => &inner[..close],
-        None => inner,
+    &inner[..closing_fence(inner).unwrap_or(inner.len())]
+}
+
+/// Where the fence that closes the text starts: the last line that is nothing but "```" with
+/// no line of a patch after it, or a "```" stuck to `*** End Patch` on the last line.
+///
+/// Any other "```" belongs to the patch: the fence of a code block in a file it adds
+/// (`+```sh` ... `+```), or a line of such a block that lost its prefix. This once cut at the
+/// last "```" of the text wherever it was; with the outer fence never closed, a README lost
+/// everything from the end of its code block on and the tool answered "Success". A fence that
+/// is not recognised stays in the text and the parser refuses it, which loses nothing.
+fn closing_fence(inner: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut alone = None;
+    for line in inner.split_inclusive('\n') {
+        if line.trim() == "```" {
+            alone = Some(offset);
+        } else if line.starts_with([' ', '+', '-', '@', '*']) && !line.trim().is_empty() {
+            // The patch goes on, so that was not its end.
+            alone = None;
+        }
+        offset += line.len();
     }
+    alone.or_else(|| {
+        let text = inner.trim_end();
+        let last_line = &text[text.rfind('\n').map_or(0, |at| at + 1)..];
+        (last_line.starts_with(END) && last_line.ends_with("```")).then(|| text.len() - 3)
+    })
 }
 
 /// The text from the first `*** Begin Patch` line to the last `*** End Patch` line, when
@@ -317,9 +384,21 @@ fn file_pair<'a>(old: &'a str, new: &'a str) -> (Section, &'a str, Option<&'a st
     match (strip_diff_prefix(old), strip_diff_prefix(new)) {
         ("/dev/null", new) => (Section::Add, new, None),
         (old, "/dev/null") => (Section::Delete, old, None),
-        (old, new) if old != new && !old.is_empty() => (Section::Update, old, Some(new)),
+        (old, new) if !old.is_empty() && !is_one_spelling(old, new) => {
+            (Section::Update, old, Some(new))
+        }
         (_, new) => (Section::Update, new, None),
     }
+}
+
+/// Whether `old` and `new` spell one path: `a.py`, `./a.py`, `.\a.py`. Such a pair edits the
+/// file. Read as a rename it became "write `./a.py`, then remove `a.py`": the file was gone.
+fn is_one_spelling(old: &str, new: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.trim().replace('\\', "/");
+        path.trim_start_matches("./").to_string()
+    };
+    plain(old) == plain(new)
 }
 
 /// Whether two spellings name one file: `a.py`, `./a.py`, `/work/a.py`.
@@ -374,22 +453,59 @@ fn push_file_header(out: &mut Vec<String>, old: &str, new: &str) -> Section {
     section
 }
 
+/// The two paths of a `diff --git a/x b/x` line. A path may hold spaces, so the line is split
+/// at the ` b/` that leaves one path on both sides, else at the first. A line that cannot be
+/// split names itself: there is no such file and the model is told so, which is better than
+/// its hunks landing in the file above.
+fn git_pair(names: &str) -> (&str, &str) {
+    let names = names.trim();
+    let splits: Vec<(&str, &str)> = names
+        .match_indices(" b/")
+        .map(|(at, _)| (&names[..at], &names[at + 1..]))
+        .collect();
+    splits
+        .iter()
+        .find(|(old, new)| strip_diff_prefix(old) == strip_diff_prefix(new))
+        .or(splits.first())
+        .copied()
+        .unwrap_or((names, names))
+}
+
+/// Whether a header starts at `rest[index]`: another file or another hunk.
+fn is_header_at(rest: &[&str], index: usize) -> bool {
+    let line = rest[index];
+    let is_file_pair = line.starts_with("--- ")
+        && rest
+            .get(index + 1)
+            .is_some_and(|next| next.starts_with("+++ "));
+    is_file_pair
+        || line.starts_with("@@")
+        || line.starts_with("*** ")
+        || line.starts_with("diff --git ")
+}
+
 /// Whether the hunk goes on after a line without a prefix: more of its lines come before the
 /// next header.
 fn hunk_goes_on(rest: &[&str]) -> bool {
     for (index, line) in rest.iter().enumerate() {
-        let is_file_pair = line.starts_with("--- ")
-            && rest
-                .get(index + 1)
-                .is_some_and(|next| next.starts_with("+++ "));
-        if is_file_pair
-            || line.starts_with("@@")
-            || line.starts_with("*** ")
-            || line.starts_with("diff --git ")
-        {
+        if is_header_at(rest, index) {
             return false;
         }
         if line.starts_with([' ', '+', '-']) && !line.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a new file goes on after a line without a `+`: more of its `+` lines come before
+/// the next header.
+fn new_file_goes_on(rest: &[&str]) -> bool {
+    for (index, line) in rest.iter().enumerate() {
+        if is_header_at(rest, index) {
+            return false;
+        }
+        if line.starts_with('+') {
             return true;
         }
     }
@@ -406,6 +522,8 @@ fn hunk_goes_on(rest: &[&str]) -> bool {
 fn unified_diff_to_hunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut old_path: Option<&str> = None;
+    // What the last `diff --git` line names, until a `---` / `+++` pair or a header says it.
+    let mut git_names: Option<&str> = None;
     let mut section = Section::Update;
     let mut in_file = false;
     let mut in_hunk = false;
@@ -417,7 +535,8 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
         if line == BEGIN || line == END || line.starts_with("\\ No newline") {
             continue;
         }
-        if line.starts_with("diff --git ") {
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            git_names = Some(names);
             in_hunk = false;
             owed = (0, 0);
             continue;
@@ -437,12 +556,14 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
             && let Some(old) = old_path.take()
         {
             section = push_file_header(&mut out, old, new);
+            git_names = None;
             in_file = true;
             in_hunk = false;
             owed = (0, 0);
             continue;
         }
         if let Some((kind, _)) = section_of(line) {
+            git_names = None;
             section = kind;
             in_file = true;
             in_hunk = false;
@@ -452,6 +573,13 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
         }
         if line.starts_with("*** ") || line.starts_with("@@") {
             if line.starts_with("@@") {
+                // A file that has only its `diff --git` line: without a header of its own
+                // its hunks would be read as more hunks of the file above.
+                if let Some(names) = git_names.take() {
+                    let (old, new) = git_pair(names);
+                    section = push_file_header(&mut out, old, new);
+                    in_file = true;
+                }
                 in_hunk = true;
                 owed = unified_range(line).unwrap_or((0, 0));
             }
@@ -473,9 +601,10 @@ fn unified_diff_to_hunks(text: &str) -> Vec<String> {
                         owed.1 = owed.1.saturating_sub(1);
                         out.push("+".to_string());
                     }
-                } else if owed.1 > 0 {
-                    // A line the counts promise, without its `+`. The parser refuses it, which
-                    // is better than a new file with a line missing.
+                } else if owed.1 > 0 || new_file_goes_on(rest) {
+                    // A line of the new file without its `+`: the counts promise it, or `+`
+                    // lines follow it. The parser refuses it, which is better than a new file
+                    // with a line missing.
                     out.push(line.to_string());
                 }
                 continue;
