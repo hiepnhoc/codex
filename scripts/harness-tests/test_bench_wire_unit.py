@@ -14,6 +14,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -28,6 +29,7 @@ sys.path.insert(0, BENCH)  # cross.py imports wire.py by name
 wire = load("hcodex_bench_wire", "wire.py")
 probe = load("hcodex_bench_probe", "probe.py")
 cross = load("hcodex_bench_cross", "cross.py")
+ux = load("hcodex_bench_ux", "ux.py")
 
 REAL_KEY = "real-key-for-the-provider"
 RESPONSES_STREAM = (
@@ -192,7 +194,7 @@ class BenchWire(BenchCase):
                 seen = wire.read_response(body.encode())
                 self.assertEqual((seen["input"], seen["cached"], seen["output"], seen["tool_calls"], seen["usage_seen"]), (900, 600, 40, 1, True))
         for junk in (b"", b"<html>", b"[1]", b"data: {broken\n\n"):
-            self.assertEqual(wire.read_response(junk), {"input": 0, "cached": 0, "cache_write": 0, "output": 0, "reasoning": 0, "tool_calls": 0, "usage_seen": False})
+            self.assertEqual(wire.read_response(junk), {"input": 0, "cached": 0, "cache_write": 0, "output": 0, "reasoning": 0, "tool_calls": 0, "called": [], "text": "", "usage_seen": False})
 
     def test_BN66_a_request_is_measured_in_any_protocol(self):
         """wire.py: system text, items and tool names are read from a request of each protocol; the first request that offers tools is the agent's, others are side questions."""
@@ -378,6 +380,210 @@ class BenchWire(BenchCase):
         os.chmod(pack, stat.S_IREAD)
         cross.remove_tree(folder)
         self.assertFalse(os.path.exists(folder))
+
+    def test_BN83_the_tools_a_model_called_are_counted_by_name(self):
+        """wire.py: each protocol's tool calls are kept by the name the model used, once per call, and an attempt's summary counts them over its answered requests."""
+        named = RESPONSES_STREAM.replace('"call_id":"c1"', '"call_id":"c1","name":"mcp__inventory__stock_level"')
+        self.assertEqual(wire.read_response(named.encode())["called"], ["mcp__inventory__stock_level"])
+        self.assertEqual(wire.read_response(CHAT_STREAM.encode())["called"], ["bash"], "the name comes with the first piece of a streamed call only")
+        self.assertEqual(wire.read_response(ANTHROPIC_STREAM.encode())["called"], ["Bash"])
+        self.assertEqual(wire.read_response(RESPONSES_STREAM.encode())["called"], [], "a call without a name is still counted, under no name")
+        patch = json.dumps({"object": "response", "output": [{"type": "custom_tool_call", "call_id": "p1", "name": "apply_patch"}, {"type": "function_call", "call_id": "s1", "name": "exec_command"}, {"type": "function_call", "call_id": "s2", "name": "exec_command"}]})
+        self.assertEqual(wire.read_response(patch.encode())["called"], ["apply_patch", "exec_command", "exec_command"])
+        common = {"method": "POST", "status": 200, "path": "/v1/responses", "model": "m", "tools": 2}
+        summary = wire.summarize([{**common, "called": ["exec_command", "spawn_agent"]}, {**common, "called": ["exec_command"]}, {**common, "status": 500, "called": ["never"]}])
+        self.assertEqual(summary["tools_called"], {"exec_command": 2, "spawn_agent": 1})
+
+    def feature_attempt(self, spec: dict, called: list[str], agent_passes: bool = True):
+        """One real `cross.run_attempt` of a made-up feature task; a script plays the harness. Returns (row, what the script saw)."""
+        tasks = self.scratch()
+        task = os.path.join(tasks, "probe-task")
+        self.write(os.path.join(task, "task.md"), "do it\n")
+        self.write(os.path.join(task, "repo", "README.md"), "x\n")
+        self.write(os.path.join(task, "check.py"), "import os, sys\nsys.exit(0 if os.path.exists('done.txt') else 1)\n")
+        self.write(os.path.join(task, "task.json"), json.dumps(spec))
+        self.write(os.path.join(task, "home", "skills", "probe", "SKILL.md"), "---\nname: probe\n---\nserver at @EXTRA@/server.py\n")
+        self.write(os.path.join(task, "extra", "server.py"), "# run by @PYTHON@\n")
+        with open(os.path.join(task, "extra", "blob.bin"), "wb") as f:
+            f.write(b"\xff\x00@not-text")
+        seen_path = os.path.join(self.scratch(), "seen.json")
+        agent = self.write(os.path.join(self.scratch(), "agent.py"), (
+            "import json, os, sys\n"
+            "home, seen_path = os.environ['CODEX_HOME'], sys.argv[1]\n"
+            "seen = json.load(open(seen_path)) if os.path.exists(seen_path) else {'setup': []}\n"
+            "if sys.argv[2] != 'exec':\n"
+            "    seen['setup'].append(sys.argv[2:])\n"
+            "else:\n"
+            "    seen['config'] = open(os.path.join(home, 'config.toml'), encoding='utf-8').read()\n"
+            "    seen['skill'] = open(os.path.join(home, 'skills', 'probe', 'SKILL.md'), encoding='utf-8').read()\n"
+            "    seen['cwd'] = os.getcwd()\n"
+            "    if sys.argv[3] == 'pass':\n"
+            "        open('done.txt', 'w').write('x')\n"
+            "json.dump(seen, open(seen_path, 'w'))\n"
+        ))
+
+        def harness(ctx):
+            env = cross.codex_home(ctx["home"], ctx["base"], ctx["model"], ctx.get("tables", ""))
+            return [sys.executable, agent, seen_path, "exec", "pass" if agent_passes else "idle"], env, None, "file"
+
+        rows = [{"method": "POST", "status": 200, "path": "/v1/responses", "model": "m", "tools": 2, "called": called}]
+        recorder = types.SimpleNamespace(base=lambda attempt: "http://127.0.0.1:1/a/" + attempt, take=lambda attempt: rows)
+        with mock.patch.object(cross, "TASKS_DIR", tasks), mock.patch.dict(cross.HARNESSES, {"hcodex": harness}), mock.patch.object(cross, "owner_skills_off", lambda: ""), \
+                mock.patch.object(cross, "HOME_CONFIG", '[verify_gate]\ncommand = ["python3", "-m", "unittest"]\n'), mock.patch.object(tempfile, "tempdir", self.scratch()):
+            row = cross.run_attempt(recorder, "hcodex", "m", "probe-task", 0, 60, True)
+            runs_for = (cross.task_runs("hcodex", "probe-task"), cross.task_runs("opencode", "probe-task"))
+        self.addCleanup(cross.remove_tree, row["scratch"])
+        with open(seen_path, encoding="utf-8") as f:
+            return row, json.load(f), runs_for
+
+    def test_BN84_a_feature_task_builds_the_home_it_needs(self):
+        """cross.py: a task's `home/` reaches the harness's home and `extra/` lies next to the workspace, placeholders filled in; `config` and `--home-config` are tables of the home's config; `setup` runs as the harness's own subcommands before the attempt."""
+        spec = {"harnesses": ["hcodex"], "config": '[mcp_servers.inv]\ncommand = "@PYTHON@"\nargs = ["@EXTRA@/server.py"]\n', "setup": [["plugin", "marketplace", "add", "@EXTRA@/market"], ["plugin", "add", "kit@market"]]}
+        row, seen, runs_for = self.feature_attempt(spec, [])
+        extra = os.path.join(row["scratch"], "extra").replace("\\", "/")
+        self.assertEqual(row["status"], "pass", row)
+        self.assertEqual(seen["setup"], [["plugin", "marketplace", "add", extra + "/market"], ["plugin", "add", "kit@market"]])
+        self.assertIn(f"server at {extra}/server.py", seen["skill"])
+        with open(os.path.join(row["scratch"], "extra", "server.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# run by " + sys.executable.replace("\\", "/") + "\n")
+        with open(os.path.join(row["scratch"], "extra", "blob.bin"), "rb") as f:
+            self.assertEqual(f.read(), b"\xff\x00@not-text", "a file without a placeholder is copied byte for byte")
+        self.assertEqual(os.path.realpath(seen["cwd"]), os.path.realpath(os.path.join(row["scratch"], "repo")))
+        self.assertEqual(runs_for, (True, False), "the task is skipped for a harness it was not written for")
+        if cross.tomllib:
+            config = cross.tomllib.loads(seen["config"])
+            self.assertEqual(config["mcp_servers"]["inv"], {"command": sys.executable.replace("\\", "/"), "args": [extra + "/server.py"]})
+            self.assertEqual(config["verify_gate"]["command"], ["python3", "-m", "unittest"])
+            self.assertEqual((config["model"], config["model_providers"]["bench"]["env_key"]), ("m", "BENCH_KEY"))
+
+    def test_BN85_a_feature_task_passes_only_when_its_tool_was_called(self):
+        """cross.py `need_tools`: the check passing is not enough when the model never called the tool the task is about; the row says which was missed, and a failed check stays a failure."""
+        spec = {"need_tools": ["stock_level", "spawn_agent"]}
+        row, _seen, _ = self.feature_attempt(spec, ["mcp__inventory__stock_level", "multi_agent_v1__spawn_agent", "exec_command"])
+        self.assertEqual((row["status"], row["passed"], row["check_passed"], row["missed_tools"]), ("pass", True, True, []))
+        self.assertEqual(row["tools_called"], {"exec_command": 1, "mcp__inventory__stock_level": 1, "multi_agent_v1__spawn_agent": 1})
+        row, _seen, _ = self.feature_attempt(spec, ["mcp__inventory__stock_level", "exec_command"])
+        self.assertEqual((row["status"], row["passed"], row["check_passed"], row["missed_tools"]), ("fail", False, True, ["spawn_agent"]))
+        row, _seen, _ = self.feature_attempt(spec, ["mcp__inventory__stock_level", "multi_agent_v1__spawn_agent"], agent_passes=False)
+        self.assertEqual((row["status"], row["check_passed"], row["missed_tools"]), ("fail", False, []))
+        self.assertEqual(cross.missed_tools([], {}), [])
+
+    def test_BN86_the_feature_suite_runs_its_own_tasks_for_hcodex_only(self):
+        """cross.py `--suite features`: the tasks are those of feature-tasks/, no other harness is given one, and `--home-config` is read into every home."""
+        self.addCleanup(setattr, cross, "TASKS_DIR", cross.SUITES["coding"])
+        self.addCleanup(setattr, cross, "HOME_CONFIG", "")
+        gate = self.write(os.path.join(self.scratch(), "gate.toml"), "[verify_gate]\ncommand = \"true\"\n")
+        started, _ = self.capped_run({"m": [3]}, {}, "--harnesses", "hcodex,codex,opencode", "--models", "m", "--suite", "features", "--home-config", gate)
+        self.assertEqual(sorted(task for _, task, _ in started), ["follow-agents-md", "mcp-inventory", "plugin-release-signoff", "skill-changelog-entry", "skill-release-tag", "subagents-fanout"])
+        self.assertEqual(cross.HOME_CONFIG, "[verify_gate]\ncommand = \"true\"\n")
+        started, _ = self.capped_run({"m": [3]}, {}, "--harnesses", "hcodex,codex", "--models", "m", "--tasks", "find-the-caller")
+        self.assertEqual((len(started), cross.HOME_CONFIG), (2, ""), "the coding tasks still run for every harness")
+
+    def turn_notes(self, *events: tuple) -> list[tuple[float, dict]]:
+        """(seconds after the message was sent, method, params) as app-server notifications; the message is sent at t=100."""
+        return [(100.0 + at, {"method": method, "params": params}) for at, method, params in events]
+
+    def test_BN87_a_turn_is_measured_the_way_the_app_draws_it(self):
+        """ux.py: the person's own message is not the model showing up; a Thinking block exists once a reasoning item with a summary has finished, however early its text streamed; the answer's pieces, the longest silence and the turn's length come from the arrival times."""
+        notes = self.turn_notes(
+            (-3.0, "thread/started", {}),
+            (0.4, "turn/started", {}),
+            (0.5, "item/started", {"item": {"type": "userMessage"}}),
+            (2.0, "item/reasoning/summaryTextDelta", {"delta": "Looking"}),
+            (2.5, "item/reasoning/summaryTextDelta", {"delta": " at the test"}),
+            (6.0, "item/completed", {"item": {"type": "reasoning", "summary": ["Looking at the test"], "content": []}}),
+            (6.5, "item/started", {"item": {"type": "commandExecution"}}),
+            (7.0, "item/commandExecution/outputDelta", {"delta": "FAILED"}),
+            (7.1, "item/completed", {"item": {"type": "commandExecution"}}),
+            (19.0, "item/completed", {"item": {"type": "fileChange"}}),
+            (19.1, "turn/diff/updated", {}),
+            (20.0, "item/agentMessage/delta", {"delta": "The loop "}),
+            (20.2, "item/agentMessage/delta", {"delta": "stopped one short."}),
+            (20.3, "item/completed", {"item": {"type": "agentMessage"}}),
+            (20.3, "thread/tokenUsage/updated", {"tokenUsage": {}}),
+            (21.0, "turn/completed", {"threadId": "t", "turn": {"status": "completed"}}),
+        )
+        seen = ux.measure(notes, 100.0)
+        self.assertEqual((seen["turn_status"], seen["seconds"], seen["turn_started_s"]), ("completed", 21.0, 0.4))
+        self.assertEqual((seen["first_event_s"], seen["first_thinking_s"], seen["thinking_drawn_s"]), (2.0, 2.0, 6.0))
+        self.assertEqual((seen["thinking_items"], seen["thinking_drawn"], seen["thinking_summary_chars"], seen["thinking_deltas"]), (1, 1, 19, 2))
+        self.assertEqual((seen["first_text_s"], seen["text_deltas"], seen["text_chars"]), (20.0, 2, 27))
+        self.assertEqual((seen["longest_silence_s"], seen["commands"], seen["command_output_deltas"], seen["file_changes"], seen["diff_updates"], seen["usage_updates"]), (11.9, 1, 1, 1, 1, 1))
+
+    def test_BN88_thinking_the_app_cannot_draw_and_a_turn_that_never_ends(self):
+        """ux.py: a reasoning item whose text is only in `content`, or that is empty, arrives but makes no Thinking block; a turn without `turn/completed` has no length and says so; its report line reads a model the provider never answered apart."""
+        notes = self.turn_notes(
+            (1.0, "item/started", {"item": {"type": "reasoning"}}),
+            (4.0, "item/completed", {"item": {"type": "reasoning", "summary": [], "content": ["raw thoughts"]}}),
+            (5.0, "item/completed", {"item": {"type": "reasoning", "summary": [], "content": []}}),
+        )
+        seen = ux.measure(notes, 100.0)
+        self.assertEqual((seen["thinking_items"], seen["thinking_drawn"], seen["thinking_drawn_s"], seen["first_thinking_s"]), (2, 0, None, 1.0))
+        self.assertEqual((seen["thinking_summary_chars"], seen["thinking_content_chars"]), (0, 12))
+        self.assertEqual((seen["turn_status"], seen["seconds"], seen["first_text_s"], seen["text_deltas"]), ("no turn/completed", None, None, 0))
+        self.assertEqual(ux.measure([], 100.0)["first_event_s"], None)
+        base = {**seen, "passed": True, "status": "pass", "provider_first_byte_s": 1.5}
+        table = ux.summary([{**base, "model": "up", "rep": 0}, {**base, "model": "down", "rep": 0, "status": "unavailable", "passed": False}])
+        self.assertIn("| up | 1 | 1/1 |", table)
+        self.assertIn("| down | 1 | provider never answered |", table)
+        self.assertIn("0.0 of 2.0", table, "blocks drawn, of reasoning items received")
+
+    def test_BN89_the_text_of_a_reply_is_kept_in_every_protocol(self):
+        """wire.py: a reply's text is read from Responses, chat completions and Anthropic answers, streamed or whole; an attempt's last reply is that of the last request the provider answered."""
+        streams = {
+            "responses": 'data: {"type":"response.output_text.delta","delta":"orders/pricing.py:"}\n\ndata: {"type":"response.output_text.delta","delta":"discount_for"}\n\n',
+            "chat": 'data: {"choices":[{"delta":{"content":"orders/pricing.py:"}}]}\n\ndata: {"choices":[{"delta":{"content":"discount_for"},"finish_reason":"stop"}]}\n\n',
+            "anthropic": 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"orders/pricing.py:"}}\n\ndata: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}\n\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"discount_for"}}\n\n',
+        }
+        whole = {
+            "responses": {"object": "response", "output": [{"type": "reasoning", "content": [{"type": "output_text", "text": "thinking"}]}, {"type": "message", "content": [{"type": "output_text", "text": "orders/pricing.py:discount_for"}]}]},
+            "chat": {"choices": [{"message": {"content": "orders/pricing.py:discount_for"}}]},
+            "anthropic": {"type": "message", "usage": {}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash"}, {"type": "text", "text": "orders/pricing.py:discount_for"}]},
+        }
+        for name, body in list(streams.items()) + [(n, json.dumps(b)) for n, b in whole.items()]:
+            with self.subTest(protocol=name, streamed=body.startswith("data")):
+                self.assertEqual(wire.read_response(body.encode())["text"], "orders/pricing.py:discount_for")
+        self.assertEqual(wire.read_response(CHAT_STREAM.encode())["text"], "", "a reply that is only a tool call says nothing")
+        long = json.dumps({"choices": [{"message": {"content": "x" * (wire.TEXT_KEPT + 50) + "END"}}]})
+        self.assertEqual(len(wire.read_response(long.encode())["text"]), wire.TEXT_KEPT)
+        self.assertTrue(wire.read_response(long.encode())["text"].endswith("END"), "the end of a long reply is the part kept")
+        common = {"method": "POST", "status": 200, "path": "/v1/chat/completions", "model": "m"}
+        rows = [{**common, "text": "a session title"}, {**common, "text": ""}, {**common, "text": "the answer"}, {**common, "status": 500, "text": "never"}, {"method": "GET", "status": 200, "path": "/v1/models"}]
+        self.assertEqual(wire.last_reply(rows), "the answer")
+        self.assertEqual(wire.last_reply(rows[:2]), "", "a last reply without text is not replaced by an earlier one")
+        self.assertEqual(wire.last_reply([]), "")
+
+    def answer_attempt(self, kind: str, printed: str, on_the_wire: str) -> dict:
+        """One real `cross.run_attempt` of a task whose check reads the answer; a script plays a harness of `kind` that prints `printed`."""
+        tasks = self.scratch()
+        task = os.path.join(tasks, "answer-task")
+        self.write(os.path.join(task, "task.md"), "name it\n")
+        self.write(os.path.join(task, "repo", "README.md"), "x\n")
+        self.write(os.path.join(task, "check.py"), "import os, sys\nprint('answer:', os.environ.get('LAST_MESSAGE', ''))\nsys.exit(0 if os.environ.get('LAST_MESSAGE', '').strip().endswith('pricing.py') else 1)\n")
+        agent = self.write(os.path.join(self.scratch(), "agent.py"), "import sys\nsys.stdout.write(sys.argv[1])\n")
+
+        def harness(ctx):
+            return [sys.executable, agent, printed], {}, None, kind
+
+        rows = [{"method": "POST", "status": 200, "path": "/v1/chat/completions", "model": "m", "tools": 2, "text": on_the_wire}]
+        recorder = types.SimpleNamespace(base=lambda attempt: "http://127.0.0.1:1/a/" + attempt, take=lambda attempt: rows)
+        with mock.patch.object(cross, "TASKS_DIR", tasks), mock.patch.dict(cross.HARNESSES, {"opencode": harness}), mock.patch.object(tempfile, "tempdir", self.scratch()):
+            return cross.run_attempt(recorder, "opencode", "m", "answer-task", 0, 60, False)
+
+    def test_BN90_an_answer_opencode_did_not_print_is_read_on_the_wire(self):
+        """cross.py: opencode ending without its last step printed is scored on the last reply the wire saw, and the row says so; what it did print wins; another kind of harness with no answer stays without one."""
+        step = json.dumps({"type": "step_finish", "part": {"type": "step-finish", "reason": "tool-calls"}})
+        text = json.dumps({"type": "text", "part": {"type": "text", "text": "wrong.py"}})
+        silent = self.answer_attempt("opencode-json", step, "pricing.py")
+        self.assertEqual((silent["status"], silent["last_message"], silent["answer_from"]), ("pass", "pricing.py", "wire"), silent)
+        spoke = self.answer_attempt("opencode-json", step + "\n" + text, "pricing.py")
+        self.assertEqual((spoke["status"], spoke["last_message"], spoke["answer_from"]), ("fail", "wrong.py", "harness"))
+        nothing = self.answer_attempt("opencode-json", step, "")
+        self.assertEqual((nothing["status"], nothing["last_message"], nothing["answer_from"]), ("fail", "", "harness"))
+        arrow = self.answer_attempt("opencode-json", step, "cart.py \u2192 pricing.py")
+        self.assertEqual(arrow["status"], "pass", "a checker that prints the answer must not fall over a character the console's code page lacks: " + arrow["check_output"])
+        other = self.answer_attempt("claude-json", "", "pricing.py")
+        self.assertEqual((other["status"], other["last_message"], other["answer_from"]), ("fail", "", "harness"), "only opencode's missing print is made up for")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,21 @@
+{
+  "harnesses": [
+    "hcodex"
+  ],
+  "setup": [
+    [
+      "plugin",
+      "marketplace",
+      "add",
+      "@EXTRA@/market"
+    ],
+    [
+      "plugin",
+      "add",
+      "relkit@bench-market"
+    ]
+  ],
+  "need_tools": [
+    "sign_release"
+  ]
+}

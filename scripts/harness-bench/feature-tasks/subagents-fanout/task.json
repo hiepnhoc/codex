@@ -1,0 +1,8 @@
+{
+  "harnesses": [
+    "hcodex"
+  ],
+  "need_tools": [
+    "spawn_agent"
+  ]
+}

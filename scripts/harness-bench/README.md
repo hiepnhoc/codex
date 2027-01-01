@@ -112,6 +112,44 @@ that lean on the harness (`edit-in-large-file`, `noisy-test-output`, `thread-a-p
 proves each check red on the task and green on a solution. Results of the first run:
 [REPORT-2026-12-20-cross.md](REPORT-2026-12-20-cross.md).
 
+## Does the model use what the harness brings?
+
+The tasks above need a shell and a patch tool. `feature-tasks/` holds six that cannot be solved
+without a piece of the harness, so a pass means the piece reached the model and the model used it:
+
+    python cross.py --suite features --harnesses hcodex --models deepseek-3.2,claude-haiku-5-5 --repeat 3
+
+| Task | The piece | Passes when |
+|---|---|---|
+| `skill-changelog-entry` | a skill of the home, found by its description (the prompt does not name it) | the entry has the area code, risk level and counter only the skill describes |
+| `skill-release-tag` | a skill whose script has to be run | `RELEASE_TAG` holds what the script prints |
+| `mcp-inventory` | the tools of an MCP server of the home, twelve calls with two arguments | `restock.json` is right and `stock_level` was called |
+| `plugin-release-signoff` | a plugin installed from a marketplace: its skill says to call its MCP tool | the tool's signature is in `RELEASE_SIGNED` and the tool was called |
+| `subagents-fanout` | sub-agents, one per service | `slowest.json` is right and `spawn_agent` was called |
+| `follow-agents-md` | the repository's `AGENTS.md`, whose rules the prompt does not repeat | the function works, the licence line and the API list are as the rules say |
+
+A task's `task.json` says what its home holds (`config` tables, `setup` commands, `need_tools`),
+`home/` is copied into the harness's home and `extra/` next to the workspace; `cross.task_spec`
+has the details. `gen_feature_tasks.py --verify` rewrites the six and proves each check red on the
+task and green on a solution. They only run for hcodex: the other harnesses have other homes.
+Each row records `tools_called` (how often the model asked for each tool, by name), so a failure
+can be told apart: the model never opened the skill, called the tool but did not finish, or asked
+for a tool that does not exist. `--home-config FILE` appends tables to every attempt's config, to
+run a suite with a harness setting on and off (`[verify_gate]`, for one).
+
+## What the app shows while the model works
+
+`ux.py` runs one turn per model through `hcodex app-server`, the way the desktop app does, and
+keeps every notification with the time it arrived:
+
+    python ux.py --models gpt-6.1-terra,claude-haiku-5-5,deepseek-3.2 --repeat 2 --jobs 2
+
+Per model: seconds until the turn starts, until anything of the model is drawn, until thinking
+arrives on the wire and until the app can draw a Thinking block (it draws one from a finished
+reasoning item with a summary), until the first text of the answer, how many pieces the answer
+came in, the longest stretch with nothing new on the screen, and the provider's own time to first
+byte. `notes/<model>.<n>.jsonl` under the run folder has the notifications themselves.
+
 ## Caveats
 
 - On Windows without the sandbox service the bench runs `hcodex` with

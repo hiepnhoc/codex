@@ -1,0 +1,9 @@
+{
+  "harnesses": [
+    "hcodex"
+  ],
+  "config": "[mcp_servers.inventory]\ncommand = \"@PYTHON@\"\nargs = [\"@EXTRA@/inventory_server.py\"]\n",
+  "need_tools": [
+    "stock_level"
+  ]
+}

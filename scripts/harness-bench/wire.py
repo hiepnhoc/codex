@@ -83,10 +83,18 @@ def events(body: bytes):
         yield obj
 
 
+TEXT_KEPT = 4000  # characters of a reply's text a row keeps: its end, where the answer is
+
+
 def read_response(body: bytes) -> dict:
-    """Tokens and tool calls of one response. `input` always includes the cached part."""
-    out = {"input": 0, "cached": 0, "cache_write": 0, "output": 0, "reasoning": 0, "tool_calls": 0, "usage_seen": False}
-    calls: set[str] = set()
+    """Tokens, tool calls and the reply's text of one response. `input` always includes the cached part."""
+    out = {"input": 0, "cached": 0, "cache_write": 0, "output": 0, "reasoning": 0, "tool_calls": 0, "called": [], "text": "", "usage_seen": False}
+    calls: dict[str, str] = {}  # call id -> the tool's name ("" while a stream has not named it yet)
+    said: list[str] = []  # the answer's text, in the pieces it came in
+
+    def say(text) -> None:
+        if isinstance(text, str) and text:
+            said.append(text)
 
     def responses_usage(usage: dict) -> None:
         out["input"] = usage.get("input_tokens") or 0
@@ -104,7 +112,8 @@ def read_response(body: bytes) -> dict:
 
     def output_item(item: dict) -> None:
         if item.get("type") in ("function_call", "custom_tool_call", "local_shell_call", "tool_use"):
-            calls.add(str(item.get("call_id") or item.get("id") or len(calls)))
+            name = item.get("name") or ("local_shell" if item.get("type") == "local_shell_call" else "")
+            calls[str(item.get("call_id") or item.get("id") or len(calls))] = str(name)
 
     for obj in events(body):
         kind = obj.get("type")
@@ -114,12 +123,18 @@ def read_response(body: bytes) -> dict:
                 responses_usage(obj["response"]["usage"])
         elif kind == "response.output_item.done" and isinstance(obj.get("item"), dict):
             output_item(obj["item"])
+        elif kind == "response.output_text.delta":
+            say(obj.get("delta"))
         elif obj.get("object") == "response":
             if isinstance(obj.get("usage"), dict):
                 responses_usage(obj["usage"])
             for item in obj.get("output") or []:
                 if isinstance(item, dict):
                     output_item(item)
+                    if item.get("type") == "message":
+                        for part in item.get("content") or []:
+                            if isinstance(part, dict) and part.get("type") == "output_text":
+                                say(part.get("text"))
         # Anthropic messages. Its `input_tokens` leaves the cached part out.
         elif kind == "message_start" and isinstance((obj.get("message") or {}).get("usage"), dict):
             usage = obj["message"]["usage"]
@@ -139,6 +154,8 @@ def read_response(body: bytes) -> dict:
                 out["usage_seen"] = True
         elif kind == "content_block_start" and isinstance(obj.get("content_block"), dict):
             output_item(obj["content_block"])
+        elif kind == "content_block_delta" and (obj.get("delta") or {}).get("type") == "text_delta":
+            say(obj["delta"].get("text"))
         elif kind == "message" and isinstance(obj.get("usage"), dict):
             usage = obj["usage"]
             out["cached"] = usage.get("cache_read_input_tokens") or 0
@@ -149,16 +166,21 @@ def read_response(body: bytes) -> dict:
             for item in obj.get("content") or []:
                 if isinstance(item, dict):
                     output_item(item)
+                    if item.get("type") == "text":
+                        say(item.get("text"))
         # OpenAI chat completions.
         elif "choices" in obj:
             if isinstance(obj.get("usage"), dict):
                 chat_usage(obj["usage"])
             for choice in obj.get("choices") or []:
                 part = choice.get("delta") or choice.get("message") or {}
+                say(part.get("content"))
                 for call in part.get("tool_calls") or []:
                     if isinstance(call, dict) and call.get("id"):
-                        calls.add(call["id"])
+                        calls[call["id"]] = str((call.get("function") or {}).get("name") or calls.get(call["id"], ""))
     out["tool_calls"] = len(calls)
+    out["called"] = sorted(name for name in calls.values() if name)
+    out["text"] = "".join(said)[-TEXT_KEPT:]
     return out
 
 
@@ -300,6 +322,25 @@ class Recorder:
             self.rows.setdefault(attempt, []).append((number, row))
 
 
+def last_reply(rows: list[dict]) -> str:
+    """What the model said in the last request it answered: the turn's final answer, read on the
+    wire. For a harness that printed none (opencode on Windows can exit before its last step is
+    written out, while the answer did arrive)."""
+    for row in reversed(rows):
+        if row.get("method") == "POST" and "model" in row and row.get("status", 0) < 400 and "error" not in row:
+            return str(row.get("text") or "")
+    return ""
+
+
+def tools_called(rows: list[dict]) -> dict[str, int]:
+    """How often each tool was asked for, by the name the model used."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        for name in row.get("called") or []:
+            counts[name] = counts.get(name, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def summarize(rows: list[dict]) -> dict:
     """One attempt's wire numbers. `first_*` is the fixed cost a harness pays on every request."""
     calls = [r for r in rows if r.get("method") == "POST" and "model" in r]
@@ -325,6 +366,7 @@ def summarize(rows: list[dict]) -> dict:
         "usage_reported": sum(1 for r in served if r.get("usage_seen")),
         "peak_input_tokens": max((r.get("input", 0) for r in served), default=0),
         "wire_tool_calls": sum(r.get("tool_calls", 0) for r in served),
+        "tools_called": tools_called(served),
         "first_request_bytes": first.get("request_bytes", 0),
         "first_tools": first.get("tools", 0),
         "first_tools_chars": first.get("tools_chars", 0),

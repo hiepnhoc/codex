@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "relgate": {
+      "command": "@PYTHON@",
+      "args": [
+        "@EXTRA@/relgate_server.py"
+      ]
+    }
+  }
+}

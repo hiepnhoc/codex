@@ -1,0 +1,1 @@
+Add a function `slugify(title)` in a new module `textutil/slug.py`: lower-case the title, turn every run of characters that are not ASCII letters or digits into a single `-`, and strip `-` from both ends, so `slugify("  Hello, World! ")` is `"hello-world"`. Add tests for it. When done, reply with one sentence.

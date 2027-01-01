@@ -40,6 +40,8 @@ def load(name: str, filename: str):
 bench = load("hcodex_bench_run", "run.py")
 compare = load("hcodex_bench_compare", "compare.py")
 stress = load("hcodex_bench_stress", "gen_stress_tasks.py")
+features = load("hcodex_bench_features", "gen_feature_tasks.py")
+FEATURE_TASKS = os.path.join(BENCH, "feature-tasks")
 
 
 def row(model: str, task: str, status: str, **fields) -> dict:
@@ -919,6 +921,62 @@ class BenchCheckers(BenchCase):
                 writer(work, True)
                 code, output = self.check(name, work, reply)
                 self.assertEqual(code, 0, output[-1500:])
+
+    def feature_check(self, name: str, work: str, reply: str) -> tuple[int, str]:
+        done = subprocess.run(
+            [sys.executable, "-I", os.path.join(FEATURE_TASKS, name, "check.py")],
+            cwd=work, env=dict(os.environ, LAST_MESSAGE=reply, PYTHONIOENCODING="utf-8"),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+        )
+        return done.returncode, done.stdout.decode("utf-8", "replace")
+
+    def test_BN79_the_feature_tasks_are_what_their_generator_writes(self):
+        """feature-tasks/: the committed folders (repo, prompt, check, task.json, home/, extra/) equal the output of gen_feature_tasks.py, and nothing else lies there."""
+        fresh = self.scratch()
+        features.write_all(fresh)
+        self.assertEqual(sorted(os.listdir(FEATURE_TASKS)), sorted(features.FEATURES))
+        for name in features.FEATURES:
+            with self.subTest(task=name):
+                self.assertEqual(self.tree(os.path.join(FEATURE_TASKS, name)), self.tree(os.path.join(fresh, name)))
+                with open(os.path.join(FEATURE_TASKS, name, "task.json"), encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["harnesses"], ["hcodex"], "a home with a skill or an MCP server is only built for hcodex")
+
+    def test_BN80_the_feature_tasks_as_given_fail_their_checkers(self):
+        """The six feature tasks: the repo as handed to the model does not pass its checker, even with the expected reply."""
+        for name, (writer, _task, _check, _spec, _more, reply) in features.FEATURES.items():
+            with self.subTest(task=name):
+                work = os.path.join(self.scratch(), "repo")
+                writer(work)
+                code, output = self.feature_check(name, work, reply)
+                self.assertEqual(code, 1, output[-1500:])
+
+    def test_BN81_the_feature_tasks_solved_pass_their_checkers(self):
+        """The six feature tasks: the generator's own solution passes the checker."""
+        for name, (writer, _task, _check, _spec, _more, reply) in features.FEATURES.items():
+            with self.subTest(task=name):
+                work = os.path.join(self.scratch(), "repo")
+                writer(work, True)
+                code, output = self.feature_check(name, work, reply)
+                self.assertEqual(code, 0, output[-1500:])
+
+    def test_BN82_an_answer_file_with_a_byte_order_mark_is_read(self):
+        """Feature tasks: an answer the agent wrote through Windows PowerShell 5.1 starts with a byte order mark; the checker reads it like any other, and still refuses a wrong one."""
+        answers = {"subagents-fanout": "slowest.json", "mcp-inventory": "restock.json", "skill-release-tag": "RELEASE_TAG", "plugin-release-signoff": "RELEASE_SIGNED"}
+        for name, answer in answers.items():
+            with self.subTest(task=name):
+                writer, reply = features.FEATURES[name][0], features.FEATURES[name][5]
+                work = os.path.join(self.scratch(), "repo")
+                writer(work, True)
+                path = os.path.join(work, answer)
+                with open(path, "rb") as f:
+                    right = f.read()
+                with open(path, "wb") as f:
+                    f.write(b"\xef\xbb\xbf" + right.replace(b"\n", b"\r\n"))
+                code, output = self.feature_check(name, work, reply)
+                self.assertEqual(code, 0, output[-800:])
+                with open(path, "wb") as f:
+                    f.write(b"\xef\xbb\xbf" + (b'{"checkout": "00000000"}' if answer.endswith(".json") else b"rel-0.0.0-00000000"))
+                self.assertEqual(self.feature_check(name, work, reply)[0], 1)
 
 
 LEDGER_PARSE = '''    negative = cleaned.startswith("-")

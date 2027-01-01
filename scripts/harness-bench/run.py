@@ -123,7 +123,7 @@ def run_attempt(provider: str, model: str, task: str, effort: str | None, timeou
 
     message = read(last) if os.path.exists(last) else ""
     check_env = dict(os.environ, LAST_MESSAGE=message)
-    check = subprocess.run([sys.executable, "-I", os.path.join(task_dir, "check.py")], cwd=workspace, env=check_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    check = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], cwd=workspace, env=check_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     passed = check.returncode == 0
 
     # The provider refusing the model is not the model failing a task. Two kinds are kept apart:

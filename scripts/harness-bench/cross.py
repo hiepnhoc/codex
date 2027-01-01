@@ -3,7 +3,7 @@
 
   cross.py --harnesses hcodex,codex,opencode,claude --models gpt-6.1-terra,claude-haiku-5-5
            [--tasks a,b] [--repeat 2] [--timeout 300] [--jobs 2] [--label name] [--resume DIR]
-           [--max-requests 100]
+           [--max-requests 100] [--suite features] [--home-config FILE]
   cross.py --report bench-results/cross-<run>
 
 `run.py` holds the harness still and varies the model. This holds the model still and varies
@@ -18,6 +18,11 @@ the harness, so a difference in the numbers is the harness's. Three things keep 
 The provider (`--provider`, default `hibox`) and its key are read from `~/.hcodex`; the key
 stays in this process (see `wire.py`). A harness that is not installed is skipped, and so is
 a harness that cannot run a model (Claude Code only runs `claude-*`).
+
+`--suite features` runs `feature-tasks/` instead of `tasks/`: tasks that can only be solved with
+something the harness brings (a skill, an MCP server, a plugin, sub-agents, AGENTS.md). Such a
+task says what its home holds in `task.json`; see `task_spec`. `--home-config FILE` appends the
+file's tables to the config of every attempt, to run the same tasks with a setting on and off.
 """
 
 from __future__ import annotations
@@ -45,7 +50,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import wire  # noqa: E402
 
-TASKS_DIR = os.path.join(HERE, "tasks")
+SUITES = {"coding": os.path.join(HERE, "tasks"), "features": os.path.join(HERE, "feature-tasks")}
+TASKS_DIR = SUITES["coding"]
+HOME_CONFIG = ""  # tables appended to the config of every codex-family home (`--home-config`)
 RESULTS_DIR = os.path.join(HERE, "bench-results")
 WINDOWS = sys.platform == "win32"
 HCODEX_HOME = os.path.expanduser("~/.hcodex")
@@ -128,13 +135,15 @@ def owner_skills_off() -> str:
     return "\n".join(rules) + "\n" if rules else ""
 
 
-def codex_home(home: str, base: str, model: str) -> dict[str, str]:
+def codex_home(home: str, base: str, model: str, tables: str = "") -> dict[str, str]:
+    """`tables` is TOML that only holds tables (`[mcp_servers.x]`, `[verify_gate]`): it follows a table."""
     write(
         os.path.join(home, "config.toml"),
         f'model = "{model}"\nmodel_provider = "bench"\ncheck_for_update_on_startup = false\n\n'
         + owner_skills_off()
         +
-        f'[model_providers.bench]\nname = "bench"\nbase_url = "{base}/v1"\nwire_api = "responses"\nenv_key = "BENCH_KEY"\n',
+        f'[model_providers.bench]\nname = "bench"\nbase_url = "{base}/v1"\nwire_api = "responses"\nenv_key = "BENCH_KEY"\n'
+        + (f"\n{tables.strip()}\n" if tables.strip() else ""),
     )
     return {"CODEX_HOME": home, "BENCH_KEY": PLACEHOLDER_KEY}
 
@@ -149,7 +158,7 @@ def hcodex(ctx: dict):
     binary = os.environ.get("HCODEX_BIN") or find("hcodex", "~/.hcodex/bin/hcodex.exe", "~/.hcodex/bin/hcodex")
     if not binary:
         return None
-    env = codex_home(ctx["home"], ctx["base"], ctx["model"])
+    env = codex_home(ctx["home"], ctx["base"], ctx["model"], ctx.get("tables", ""))
     return codex_argv([binary], ctx["last"]), env, ctx["prompt"], "file"
 
 
@@ -159,7 +168,7 @@ def codex(ctx: dict):
     node = shutil.which("node")
     if not (script and node) and not binary:
         return None
-    env = codex_home(ctx["home"], ctx["base"], ctx["model"])
+    env = codex_home(ctx["home"], ctx["base"], ctx["model"], ctx.get("tables", ""))
     return codex_argv([node, script] if script else [binary], ctx["last"]), env, ctx["prompt"], "file"
 
 
@@ -253,6 +262,55 @@ def final_message(kind: str, output: str, last: str) -> str:
 # ---------------------------------------------------------------- one attempt
 
 
+def task_spec(task_dir: str) -> dict:
+    """`task.json` of a task that needs more than a repo and a prompt. All keys are optional:
+
+    - `harnesses`: the only harnesses the task makes sense for (it is skipped for the others);
+    - `config`: tables for the home's config.toml, e.g. an `[mcp_servers.x]`;
+    - `setup`: commands of the harness itself, run in the fresh home before the attempt
+      (`["plugin", "add", "x@market"]`);
+    - `need_tools`: the attempt only passes when the model called a tool whose name contains each.
+
+    Next to it, `home/` is copied into the harness's home (skills) and `extra/` next to the
+    workspace (an MCP server, a marketplace). In `config`, `setup` and the text files of both
+    folders `@EXTRA@` is the copied `extra/` and `@PYTHON@` the interpreter running the bench.
+    """
+    path = os.path.join(task_dir, "task.json")
+    return json.loads(read(path)) if os.path.exists(path) else {}
+
+
+def task_runs(harness: str, task: str) -> bool:
+    only = task_spec(os.path.join(TASKS_DIR, task)).get("harnesses")
+    return not only or harness in only
+
+
+def forward(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+def fill(text: str, extra: str) -> str:
+    return text.replace("@EXTRA@", forward(extra)).replace("@PYTHON@", forward(sys.executable))
+
+
+def copy_filled(source: str, target: str, extra: str) -> None:
+    """Copy a folder of the task, with the placeholders of its text files filled in."""
+    for root, _dirs, files in os.walk(source):
+        for name in files:
+            path = os.path.join(root, name)
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"@EXTRA@" in data or b"@PYTHON@" in data:
+                data = fill(data.decode("utf-8"), extra).encode("utf-8")
+            out = os.path.join(target, os.path.relpath(path, source))
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as f:
+                f.write(data)
+
+
+def missed_tools(needed: list[str], called: dict[str, int]) -> list[str]:
+    return [need for need in needed if not any(need in name for name in called)]
+
+
 def remove_tree(folder: str) -> None:
     """Delete an attempt's scratch folder. On Windows the pack files of a git clone are read-only
     and `rmtree` leaves them: a fresh home clones the plugin catalogue, some 30 MB an attempt."""
@@ -304,11 +362,23 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
     os.makedirs(ctx["home"], exist_ok=True)
     user_home = ctx["user_home"] = os.path.join(scratch, "user")
     os.makedirs(user_home, exist_ok=True)
+    spec, extra = task_spec(task_dir), os.path.join(scratch, "extra")
+    if os.path.isdir(os.path.join(task_dir, "extra")):
+        copy_filled(os.path.join(task_dir, "extra"), extra, extra)
+    if os.path.isdir(os.path.join(task_dir, "home")):
+        copy_filled(os.path.join(task_dir, "home"), ctx["home"], extra)
+    ctx["tables"] = fill(spec.get("config", ""), extra) + "\n" + HOME_CONFIG
     plan = HARNESSES[harness](ctx)
     if plan is None:
         remove_tree(scratch)
         return None
     argv, env, stdin, kind = plan
+    for step in spec.get("setup", []):
+        # The harness's own subcommand comes before `exec` and what follows it.
+        command = argv[: argv.index("exec")] + [fill(part, extra) for part in step]
+        done = subprocess.run(command, cwd=workspace, env=clean_env(env, workspace, user_home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+        if done.returncode != 0:
+            raise SystemExit(f"{task}: setup step {step} failed for {harness}:\n{done.stdout.decode('utf-8', 'replace')[-1500:]}")
 
     started = time.time()
     process = subprocess.Popen(argv, cwd=workspace, env=clean_env(env, workspace, user_home), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -323,27 +393,40 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
     output = (raw or b"").decode("utf-8", "replace")
 
     message = final_message(kind, output, ctx["last"])
+    rows = recorder.take(attempt)
+    # opencode on Windows can end without printing its last step; the answer is on the wire then.
+    answer_from = "harness"
+    if not message.strip() and kind == "opencode-json" and wire.last_reply(rows).strip():
+        message, answer_from = wire.last_reply(rows), "wire"
     check = subprocess.run(
-        [CHECK_PYTHON, "-I", os.path.join(task_dir, "check.py")], cwd=workspace, env=dict(os.environ, LAST_MESSAGE=message, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180
+        # `-I` makes Python ignore PYTHONIOENCODING, so UTF-8 is asked for with `-X utf8`: a checker
+        # that prints an answer holding an arrow must not die on a Windows console code page.
+        [CHECK_PYTHON, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], cwd=workspace, env=dict(os.environ, LAST_MESSAGE=message), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180
     )
-    numbers = wire.summarize(recorder.take(attempt))
+    numbers = wire.summarize(rows)
     if tree_digest(task_dir) != before:
         raise SystemExit(f"{harness} changed the task's own files in {task_dir} instead of its scratch copy; restore them (git checkout) before another run")
     served = numbers["requests"] - numbers["http_errors"]
+    missed = missed_tools(spec.get("need_tools", []), numbers["tools_called"])
+    passed = check.returncode == 0 and not missed
     row = {
         "harness": harness,
         "model": model,
         "task": task,
         "rep": rep,
-        "passed": check.returncode == 0,
+        "attempt": attempt,  # the name its dumped requests start with
+        "passed": passed,
+        "check_passed": check.returncode == 0,
+        "missed_tools": missed,
         # The provider answering nothing is not the harness failing the task.
-        "status": "pass" if check.returncode == 0 else ("unavailable" if served == 0 else "fail"),
+        "status": "pass" if passed else ("unavailable" if served == 0 else "fail"),
         "timed_out": code == 124,
         "exit_code": code,
         "seconds": round(seconds, 1),
         "last_message": message[-500:],
+        "answer_from": answer_from,  # "wire": the harness printed no answer, the last reply on the wire was scored
         "check_output": check.stdout.decode("utf-8", "replace")[-800:],
-        "output_tail": output[-1200:] if check.returncode != 0 else "",
+        "output_tail": output[-1200:] if not passed else "",
         **numbers,
     }
     if keep:
@@ -447,6 +530,8 @@ def main() -> int:
     parser.add_argument("--resume", default="")
     parser.add_argument("--max-requests", type=int, default=0, help="per harness and model: start no further attempt once it has made this many requests (the attempt in flight still finishes)")
     parser.add_argument("--report", default="")
+    parser.add_argument("--suite", default="coding", choices=sorted(SUITES), help="`features`: the tasks of feature-tasks/, which need a skill, an MCP server, a plugin, sub-agents or AGENTS.md")
+    parser.add_argument("--home-config", default="", help="a file of TOML tables appended to the config of every attempt's home (codex-family harnesses)")
     parser.add_argument("--keep", action="store_true", help="keep each attempt's scratch folder")
     parser.add_argument("--dump", action="store_true", help="keep each attempt's first agent request under <run>/requests")
     parser.add_argument("--dump-all", action="store_true", help="keep every request and response of every attempt (for reading one attempt)")
@@ -457,6 +542,9 @@ def main() -> int:
         return 0
     if not args.models:
         parser.error("--models is required")
+    global TASKS_DIR, HOME_CONFIG
+    TASKS_DIR = SUITES[args.suite]
+    HOME_CONFIG = read(args.home_config) if args.home_config else ""
     all_tasks = sorted(n for n in os.listdir(TASKS_DIR) if os.path.isfile(os.path.join(TASKS_DIR, n, "task.md")))
     tasks = [t for t in args.tasks.split(",") if t] or all_tasks
     harnesses = [h for h in args.harnesses.split(",") if h]
@@ -482,7 +570,7 @@ def main() -> int:
             used = sum(r.get("requests", 0) for r in rows if (r["harness"], r["model"]) == (harness, model))
         unanswered = 0
         for task, rep in attempt_order(tasks, args.repeat, bool(args.max_requests)):
-            if (harness, model, task, rep) in done:
+            if (harness, model, task, rep) in done or not task_runs(harness, task):
                 continue
             if args.max_requests and used >= args.max_requests:
                 print(f"cap   {harness:9} {model}: {used} requests, --max-requests is {args.max_requests}; no further attempts", flush=True)
