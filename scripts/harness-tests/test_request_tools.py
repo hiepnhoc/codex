@@ -303,12 +303,22 @@ class RequestTools(HarnessTest):
         self.assertNotIn("</think>", result.output)
 
     def test_RQ11_leaked_tool_call_marker_is_cut_from_the_answer(self):
-        """Text ending in a native tool-call opener (DeepSeek's `<|DSML|function_calls`) loses that tail; the words before it stay."""
-        provider, sandbox = self.single(replies=[say("I will look at the folder first.\n\n<｜DSML｜function_calls")])
+        """Text ending in a native tool-call opener (DeepSeek's `<|DSML|function_calls`) loses that tail; the words before it stay. When those words only promise work, the turn is reminded once, with the promise as it reads without the marker."""
+        provider, sandbox = self.single(replies=[say("The folder holds two files.\n\n<｜DSML｜function_calls")])
         result = sandbox.exec("go")
-        self.assertEqual(result.last_message.strip(), "I will look at the folder first.", result.output[-600:])
+        self.assertEqual(result.last_message.strip(), "The folder holds two files.", result.output[-600:])
         self.assertNotIn("DSML", result.output)
         self.assertEqual(len(provider.turns()), 1)
+
+        provider, sandbox = self.single(replies=[say("I will look at the folder first.\n\n<｜DSML｜function_calls"), say("It holds two files.")])
+        result = sandbox.exec("go")
+        self.assertEqual(result.last_message.strip(), "It holds two files.", result.output[-600:])
+        self.assertNotIn("DSML", result.output)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 2, "the call the model meant to make never came, so it is asked once to make it")
+        reminders = [t for t in user_texts(turns[1]) if t.startswith("[hcodex] Your reply said")]
+        self.assertEqual(len(reminders), 1, user_texts(turns[1]))
+        self.assertIn('"I will look at the folder first."', reminders[0])
 
     def test_RQ12_malformed_tool_arguments_get_an_error_the_model_can_act_on(self):
         """Arguments that are not JSON produce a tool error back to the model, and the turn continues to the answer."""
