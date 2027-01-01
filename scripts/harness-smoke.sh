@@ -20,6 +20,8 @@
 set -euo pipefail
 
 BIN="${1:-hcodex}"
+# A path is read from where the script was started: the checks below run in a throwaway folder.
+if [[ "$BIN" == */* && "$BIN" != /* && "$BIN" != [A-Za-z]:* ]]; then BIN="$PWD/$BIN"; fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORIG_PWD="$PWD"
 REAL_HOME="$HOME/.hcodex"
@@ -207,7 +209,7 @@ else
     echo "WARN: default proxy answers HTTP $status for $DEFAULT_MODEL when asked directly; skipping the turn (provider side, not hcodex)"
     head -c 200 "$TMP/direct.txt" | tr '\n' ' '; echo
   else
-    out="$(limited "$TURN_TIMEOUT" "$BIN" exec --skip-git-repo-check "$PROMPT" </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g' || true)"
+    out="$(limited "$TURN_TIMEOUT" "$BIN" exec --skip-git-repo-check "$PROMPT" </dev/null 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' || true)"
     if ! grep -q "provider: local-proxy" <<<"$out" || ! grep -qi "pong" <<<"$out"; then
       echo "FAIL: the proxy answers $DEFAULT_MODEL directly, but the exec turn through local-proxy did not answer 'pong':"; echo "$out" | tail -15; FAILED=1
     else
@@ -220,7 +222,8 @@ fi
 # Uses the real ~/.hcodex (providers and their credentials live there), not the throwaway home.
 TURNS="${HCODEX_SMOKE_TURNS:-}"
 if [[ -z "$TURNS" && -f "$REAL_HOME/smoke-turns.txt" ]]; then
-  TURNS="$(grep -vE '^\s*(#|$)' "$REAL_HOME/smoke-turns.txt" | awk '{print $1 ":" $2}' | paste -sd, -)"
+  # `|| true`: a file with comments only lists no turn, and `grep` finding no line is not an error here.
+  TURNS="$({ grep -vE '^\s*(#|$)' "$REAL_HOME/smoke-turns.txt" || true; } | awk '{print $1 ":" $2}' | paste -sd, -)"
 fi
 if [[ -z "$TURNS" ]]; then
   echo "provider turns: none listed (add lines 'provider model' to $REAL_HOME/smoke-turns.txt)"
@@ -250,7 +253,7 @@ EOF
       echo "provider turn: ok $provider/$model ($((SECONDS - started))s)"
     else
       echo "FAIL: $provider/$model answers directly, but the turn through hcodex did not answer 'pong' within ${TURN_TIMEOUT}s:"
-      sed 's/\x1b\[[0-9;]*m//g' "$TMP/turn.out" | grep -E "ERROR|error|Reconnecting|429|exhausted" | tail -5 || true
+      sed $'s/\x1b\\[[0-9;]*m//g' "$TMP/turn.out" | grep -E "ERROR|error|Reconnecting|429|exhausted" | tail -5 || true
       FAILED=1
     fi
     rm -f "$TMP/last.txt"

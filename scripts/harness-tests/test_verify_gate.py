@@ -162,6 +162,71 @@ class VerifyGate(HarnessTest):
         self.assertEqual(len(provider.turns()), 2, result.output[-1200:])
         self.assertNotIn("verify", result.output.lower().replace("verify_gate", ""))
 
+    def test_VG11_strict_makes_an_unverified_ending_an_error(self):
+        """Without `strict`, a check that still fails ends the turn as a success (exit 0, VG03). With `strict = true` the same ending is an error: `hcodex exec` exits non-zero, so a script can tell."""
+        replies = [call("apply_patch", {"input": ADD_WRONG}, "p-1"), say("done 1"), say("done 2"), say("never asked for")]
+        provider, sandbox = self.gated(list(replies), extra="max_rounds = 1")
+        advised = sandbox.exec("write the answer", *BYPASS)
+        self.assertIn("still fails after 1 round", advised.output)
+        self.assertEqual(advised.returncode, 0, advised.output[-1200:])
+        provider, sandbox = self.gated(list(replies), extra="max_rounds = 1\nstrict = true")
+        strict = sandbox.exec("write the answer", *BYPASS)
+        self.assertEqual(len(provider.turns()), 3, strict.output[-1200:])
+        self.assertIn("still fails after 1 round", strict.output)
+        self.assertNotEqual(strict.returncode, 0, strict.output[-1200:])
+        # The turn ended as a failed one: the model's answer is still printed, and the file of
+        # `-o` holds nothing a script could take for a verified answer.
+        self.assertIn("done 2", strict.output)
+        self.assertEqual(strict.last_message.strip(), "")
+        self.assertEqual(advised.last_message.strip(), "done 2")
+
+    def test_VG12_a_strict_check_that_cannot_start_is_an_error_too(self):
+        """`strict = true` and a program that does not exist: nothing was checked, and the exit code says so."""
+        provider, sandbox = self.gated(
+            [call("apply_patch", {"input": ADD_RIGHT}, "p-1"), say("done")], command=["no-such-program-hcodex-vg12"], extra="strict = true"
+        )
+        result = sandbox.exec("write the answer", *BYPASS)
+        self.assertEqual(len(provider.turns()), 2, result.output[-1200:])
+        self.assertIn("could not start `no-such-program-hcodex-vg12`", result.output)
+        self.assertNotEqual(result.returncode, 0, result.output[-1200:])
+
+    def test_VG13_a_check_that_prints_megabytes_reaches_the_model_as_its_last_lines(self):
+        """Four megabytes of output before the verdict: the harness keeps the end only, and the model reads the verdict in a message of a few thousand characters."""
+        noisy = "import sys\nfor n in range(40000):\n    print('noise %d ' % n + 'x' * 100)\nprint('VERDICT: 3 tests failed')\nsys.exit(5)\n"
+        replies = [call("apply_patch", {"input": ADD_WRONG}, "p-1"), say("done"), say("giving up")]
+        provider, sandbox = self.gated(replies, command=[sys.executable, "NOISY"], extra="max_rounds = 1")
+        noisy_path = sandbox.write(os.path.join("tools", "noisy.py"), noisy, base=sandbox.root)
+        with open(os.path.join(sandbox.home, "config.toml"), encoding="utf-8") as f:
+            sandbox.write_config(f.read().replace('"NOISY"', json.dumps(noisy_path)))
+        result = sandbox.exec("write the answer", *BYPASS)
+        turns = provider.turns()
+        self.assertEqual(len(turns), 3, result.output[-1200:])
+        told = self.gate_texts(turns[2])
+        self.assertEqual(len(told), 1, user_texts(turns[2]))
+        self.assertIn("VERDICT: 3 tests failed", told[0])
+        self.assertIn("Exit code: 5", told[0])
+        self.assertIn("[...]", told[0])
+        self.assertNotIn("noise 0 ", told[0])
+        self.assertLess(len(told[0]), 6000)
+
+    def test_VG14_an_edit_that_keeps_size_and_time_is_still_checked(self):
+        """In a git repository a file that was already changed is rewritten with other content of the same length, and its old time of change is put back: the tree differs in content only, and the check runs."""
+        swap = "import os\nst = os.stat('answer.txt')\nopen('answer.txt', 'w', newline='\\n').write('right\\n')\nos.utime('answer.txt', ns=(st.st_atime_ns, st.st_mtime_ns))\n"
+        python = "python" if WINDOWS else sys.executable
+        provider, sandbox = self.gated([call("exec_command", {"cmd": f"{python} ../tools/swap.py"}, "c-1"), say("swapped")], git=True)
+        sandbox.write(os.path.join("tools", "swap.py"), swap, base=sandbox.root)
+        answer = os.path.join(sandbox.cwd, "answer.txt")
+        with open(answer, "w", encoding="utf-8", newline="\n") as f:
+            f.write("wrong\n")
+        before = os.stat(answer)
+        result = sandbox.exec("swap the answer", *BYPASS)
+        after = os.stat(answer)
+        with open(answer, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "right\n", result.output[-1200:])
+        self.assertEqual((before.st_size, before.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+        self.assertEqual(len(provider.turns()), 2, result.output[-1200:])
+        self.assertEqual(self.runs(sandbox), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -166,10 +166,11 @@ async fn the_verify_gate_command_is_a_shell_line_or_a_program_with_arguments() -
             command: VerifyGateCommand::Shell("npm test && npm run lint".to_string()),
             max_rounds: None,
             timeout_sec: None,
+            strict: None,
         })
     );
     let argv = load(
-        "[verify_gate]\ncommand = [\"python3\", \"-m\", \"pytest\", \"-q\"]\nmax_rounds = 3\ntimeout_sec = 90\n",
+        "[verify_gate]\ncommand = [\"python3\", \"-m\", \"pytest\", \"-q\"]\nmax_rounds = 3\ntimeout_sec = 90\nstrict = true\n",
     )
     .await?;
     assert_eq!(
@@ -182,6 +183,7 @@ async fn the_verify_gate_command_is_a_shell_line_or_a_program_with_arguments() -
             ),
             max_rounds: Some(3),
             timeout_sec: Some(90),
+            strict: Some(true),
         })
     );
     Ok(())

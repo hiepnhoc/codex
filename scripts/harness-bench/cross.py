@@ -61,6 +61,8 @@ PLACEHOLDER_KEY = "bench-placeholder"
 # (Where `python3` is newer than the one running this script, code the agent saw pass, such as
 # nested quotes in an f-string, would be failed here for a syntax error.)
 CHECK_PYTHON = shutil.which("python3") or sys.executable
+# How long a task's `check.py`, and one `setup` step, may take.
+CHECK_SECONDS = 180
 # Settings of the session that starts the bench must not reach the harness under test.
 SCRUB = ("CLAUDE", "ANTHROPIC_", "OPENAI_", "CODEX_", "OPENCODE", "GEMINI_", "GOOGLE_", "HCODEX_", "XDG_")
 KEEP = ("CLAUDE_CODE_GIT_BASH_PATH",)
@@ -332,6 +334,22 @@ def kill_tree(process: subprocess.Popen) -> None:
         process.kill()
 
 
+def run_limited(argv: list[str], cwd: str, env: dict, timeout: float, stdin: str | None = None) -> tuple[int, str]:
+    """Run a program for at most `timeout` seconds. Out of time it is 124 with what it had printed:
+    the program and what it started are ended, and a survivor holding the pipe is not waited for."""
+    process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        raw, _ = process.communicate(stdin.encode("utf-8") if stdin else None, timeout=timeout)
+        return process.returncode, (raw or b"").decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        kill_tree(process)
+    try:
+        raw, _ = process.communicate(timeout=10)
+    except subprocess.TimeoutExpired as late:
+        raw = late.stdout
+    return 124, (raw or b"").decode("utf-8", "replace") + f"\n[timed out after {timeout:g}s]"
+
+
 def tree_digest(folder: str) -> str:
     digest = hashlib.sha256()
     for root, dirs, files in os.walk(folder):
@@ -376,21 +394,13 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
     for step in spec.get("setup", []):
         # The harness's own subcommand comes before `exec` and what follows it.
         command = argv[: argv.index("exec")] + [fill(part, extra) for part in step]
-        done = subprocess.run(command, cwd=workspace, env=clean_env(env, workspace, user_home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
-        if done.returncode != 0:
-            raise SystemExit(f"{task}: setup step {step} failed for {harness}:\n{done.stdout.decode('utf-8', 'replace')[-1500:]}")
+        step_code, step_output = run_limited(command, workspace, clean_env(env, workspace, user_home), CHECK_SECONDS)
+        if step_code != 0:
+            raise SystemExit(f"{task}: setup step {step} failed for {harness}:\n{step_output[-1500:]}")
 
     started = time.time()
-    process = subprocess.Popen(argv, cwd=workspace, env=clean_env(env, workspace, user_home), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    try:
-        raw, _ = process.communicate(stdin.encode("utf-8") if stdin else None, timeout=timeout)
-        code = process.returncode
-    except subprocess.TimeoutExpired:
-        kill_tree(process)
-        raw, _ = process.communicate()
-        code = 124
+    code, output = run_limited(argv, workspace, clean_env(env, workspace, user_home), timeout, stdin)
     seconds = time.time() - started
-    output = (raw or b"").decode("utf-8", "replace")
 
     message = final_message(kind, output, ctx["last"])
     rows = recorder.take(attempt)
@@ -398,17 +408,17 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
     answer_from = "harness"
     if not message.strip() and kind == "opencode-json" and wire.last_reply(rows).strip():
         message, answer_from = wire.last_reply(rows), "wire"
-    check = subprocess.run(
-        # `-I` makes Python ignore PYTHONIOENCODING, so UTF-8 is asked for with `-X utf8`: a checker
-        # that prints an answer holding an arrow must not die on a Windows console code page.
-        [CHECK_PYTHON, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], cwd=workspace, env=dict(os.environ, LAST_MESSAGE=message), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180
-    )
+    # `-I` makes Python ignore PYTHONIOENCODING, so UTF-8 is asked for with `-X utf8`: a checker
+    # that prints an answer holding an arrow must not die on a Windows console code page.
+    # A checker that runs out of time is a failed check: it runs the code the model wrote, and code
+    # that never returns is wrong code, not a provider that did not answer.
+    check_code, check_output = run_limited([CHECK_PYTHON, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], workspace, dict(os.environ, LAST_MESSAGE=message), CHECK_SECONDS)
     numbers = wire.summarize(rows)
     if tree_digest(task_dir) != before:
         raise SystemExit(f"{harness} changed the task's own files in {task_dir} instead of its scratch copy; restore them (git checkout) before another run")
     served = numbers["requests"] - numbers["http_errors"]
     missed = missed_tools(spec.get("need_tools", []), numbers["tools_called"])
-    passed = check.returncode == 0 and not missed
+    passed = check_code == 0 and not missed
     row = {
         "harness": harness,
         "model": model,
@@ -416,7 +426,7 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
         "rep": rep,
         "attempt": attempt,  # the name its dumped requests start with
         "passed": passed,
-        "check_passed": check.returncode == 0,
+        "check_passed": check_code == 0,
         "missed_tools": missed,
         # The provider answering nothing is not the harness failing the task.
         "status": "pass" if passed else ("unavailable" if served == 0 else "fail"),
@@ -425,7 +435,7 @@ def run_attempt(recorder: wire.Recorder, harness: str, model: str, task: str, re
         "seconds": round(seconds, 1),
         "last_message": message[-500:],
         "answer_from": answer_from,  # "wire": the harness printed no answer, the last reply on the wire was scored
-        "check_output": check.stdout.decode("utf-8", "replace")[-800:],
+        "check_output": check_output[-800:],
         "output_tail": output[-1200:] if not passed else "",
         **numbers,
     }
@@ -563,6 +573,12 @@ def main() -> int:
         recorder.dump_dir = os.path.join(run_dir, "requests")
         recorder.dump_all = args.dump_all
     lock = threading.Lock()
+    # What ended the run early. The attempts run on several threads, and an exit raised on one of
+    # them ends only that thread: the others would go on, on task files the message says are
+    # no longer the task's. So the reason is kept here and every thread looks before its next attempt.
+    stopped: list[str] = []
+    # A harness and model whose attempt the runner itself could not carry out; `--resume` runs the rest.
+    broken: list[str] = []
 
     def combo(harness: str, model: str) -> None:
         """One harness on one model: its attempts run one after another."""
@@ -575,7 +591,18 @@ def main() -> int:
             if args.max_requests and used >= args.max_requests:
                 print(f"cap   {harness:9} {model}: {used} requests, --max-requests is {args.max_requests}; no further attempts", flush=True)
                 return
-            row = run_attempt(recorder, harness, model, task, rep, args.timeout, args.keep)
+            if stopped:
+                return
+            try:
+                row = run_attempt(recorder, harness, model, task, rep, args.timeout, args.keep)
+            except SystemExit as reason:
+                with lock:
+                    stopped.append(str(reason))
+                return
+            except Exception as error:  # the other harnesses and models still have their run, and the summary is still written
+                with lock:
+                    broken.append(f"{harness} {model} {task}: {type(error).__name__}: {error}")
+                return
             if row is None:
                 print(f"skip  {harness:9} {model}: not installed, or cannot run this model", flush=True)
                 return
@@ -603,6 +630,13 @@ def main() -> int:
     write(os.path.join(run_dir, "summary.md"), text)
     print("\n" + text)
     print(f"results: {run_dir}")
+    for line in broken:
+        print(f"error {line}", file=sys.stderr)
+    for line in stopped[:1]:
+        print(f"stopped: {line}", file=sys.stderr)
+    if stopped or broken:
+        print(f"the run is not complete; when the cause is gone, go on with --resume {run_dir}", file=sys.stderr)
+        return 1
     return 0
 
 

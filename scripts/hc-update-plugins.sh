@@ -5,6 +5,11 @@
 #
 # Usage: scripts/hc-update-plugins.sh [marketplace] [cwd]   (default: openviking, $PWD)
 set -euo pipefail
+# Anything that looks like an option is a request for help: taken as a marketplace name, `--help`
+# went on to approve every hook of the current folder and to run a model turn.
+case "${1:-}" in
+  -*) sed -n '2,6p' "${BASH_SOURCE[0]}"; exit 2 ;;
+esac
 MARKET="${1:-openviking}"
 CWD="${2:-$PWD}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,7 +47,7 @@ echo "== re-approving hooks"
 echo "== verifying one turn"
 turn=0
 (cd "$CWD" && "$BIN" exec --skip-git-repo-check "Reply with exactly OK" </dev/null) >"$SNAP/turn.txt" 2>&1 || turn=$?
-sed 's/\x1b\[[0-9;]*m//g' "$SNAP/turn.txt" >"$SNAP/turn.plain"
+sed $'s/\x1b\\[[0-9;]*m//g' "$SNAP/turn.txt" >"$SNAP/turn.plain"
 if (( turn != 0 )); then
   echo "FAIL: the turn itself failed (exit $turn), so nothing is known about the hooks:"; tail -8 "$SNAP/turn.plain"
   exit 1

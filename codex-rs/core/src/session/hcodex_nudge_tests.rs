@@ -64,6 +64,62 @@ fn a_real_answer_is_left_alone() {
     }
 }
 
+/// Last lines of failed attempts in the bench of 2026-12-30 (deepseek-3.2, minimax-m2.1): the
+/// line opens with a statement, and the announcement is its last sentence.
+#[test]
+fn an_announcement_at_the_end_of_a_line_is_unfinished_too() {
+    for (text, announced) in [
+        (
+            "All tests pass. Now let me update `docs/api.md` to include the new function as required by AGENTS.md.",
+            "Now let me update `docs/api.md` to include the new function as required by AGENTS.md.",
+        ),
+        (
+            "I need to run the test command. Let me do that now.",
+            "Let me do that now.",
+        ),
+        (
+            "All sub-agents have reported. Now I'll write the `slowest.json` file with the results.",
+            "Now I'll write the `slowest.json` file with the results.",
+        ),
+        (
+            "It doesn't reject \"1h1h\" which should raise a ValueError. Let me check my implementation and fix this. First, let me see what I implemented.",
+            "First, let me see what I implemented.",
+        ),
+        (
+            "Let me apply the fix to the dedupe.py file. I need to convert DEDUPE_WINDOW_S from seconds to milliseconds for proper comparison.",
+            "I need to convert DEDUPE_WINDOW_S from seconds to milliseconds for proper comparison.",
+        ),
+        (
+            "The tests are green.\n\n**The docs are stale. Let me start with the money.py file.**",
+            "Let me start with the money.py file.",
+        ),
+    ] {
+        assert_eq!(
+            hcodex_unfinished_turn_nudge(Some(text)),
+            Some(format!(
+                "[hcodex] Your last reply ended with \"{announced}\" and no action followed. Continue: make the tool call you announced, or if the task is done, give the final answer."
+            )),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_last_sentence_that_closes_the_answer_is_left_alone() {
+    for text in [
+        "The caller is discount_for. I will not change anything else.",
+        "Fixed in parser.py. I'll never touch the generated files.",
+        "Both tests pass. Let me know if you want the other variant.",
+        "The patch is applied. Should I also update the README?",
+        "Done. The function now returns None.",
+        "Renamed in v1.2. All callers updated.",
+        // No white space after the stop: one sentence, and it opens with a statement.
+        "It is in config.py.Let me be exact about the line",
+    ] {
+        assert_eq!(hcodex_unfinished_turn_nudge(Some(text)), None, "{text:?}");
+    }
+}
+
 #[test]
 fn the_quoted_line_is_capped() {
     let long = format!("{}:", "x".repeat(500));
@@ -322,7 +378,7 @@ mod promise_without_a_start {
         assert_eq!(
             hcodex_promise_without_a_start(SECOND).as_deref(),
             Some(
-                "[hcodex] Your reply said \"Tao tạo ngay `HCODEX-EVALUATION.md` ở thư mục gốc repo.\" but made no tool call, so nothing has been done. Do it now with tool calls. If there is nothing to do, say so in one line."
+                "[hcodex] Your last reply said \"Tao tạo ngay `HCODEX-EVALUATION.md` ở thư mục gốc repo.\" but made no tool call, so nothing has been done. Do it now with tool calls. If you are waiting for the user's answer, or there is nothing to do, say so in one line."
             )
         );
         assert!(hcodex_promise_without_a_start(FIRST).is_some());
@@ -330,6 +386,9 @@ mod promise_without_a_start {
             hcodex_promise_without_a_start("I'll spawn a third sub-agent as requested.").is_some()
         );
         assert!(hcodex_promise_without_a_start("Let me check the config file first.").is_some());
+        // "confirm" and "sau khi" name no one to wait for.
+        assert!(hcodex_promise_without_a_start("I'll run the tests to confirm the fix.").is_some());
+        assert!(hcodex_promise_without_a_start("Tao sẽ chạy test sau khi sửa file.").is_some());
         assert!(hcodex_promise_without_a_start("Để tao kiểm tra lại file đó.").is_some());
         // Later replies of the same session.
         for text in [
@@ -348,6 +407,14 @@ mod promise_without_a_start {
             "Hi! What would you like to work on today?",
             "I'll create the file if you want.",
             "Tao sẽ tạo file nếu mày muốn.",
+            // Work that waits for the user: "do it now" would push the model past the answer
+            // it asked for.
+            "I'll run `git push --force` once you confirm.",
+            "I'll run the migration after you confirm the backup exists.",
+            "I will apply the patch as soon as you approve it.",
+            "I'll create the release tag, pending your go-ahead.",
+            "Tao sẽ chạy lệnh xoá sau khi mày xác nhận.",
+            "Tao sẽ ghi file, chờ mày duyệt đã.",
             "Should I run the tests now?",
             "Tao đã tạo file `HCODEX-EVALUATION.md` ở thư mục gốc.",
             "The fix is in `client.py`: the retry loop now stops after three attempts.",
@@ -381,5 +448,29 @@ mod promise_without_a_start {
         // An empty reply is unfinished only once tools have run.
         assert!(hcodex_nudge_for_reply(true, true, ModeKind::Default, None).is_some());
         assert!(hcodex_nudge_for_reply(false, true, ModeKind::Default, None).is_none());
+    }
+}
+
+/// The code that tells a harness note from the user's words goes by how the text opens. A
+/// reminder that opens another way is kept as a user message when the history is compacted.
+#[test]
+fn every_reminder_opens_the_way_a_harness_note_is_recognised() {
+    let reminders = [
+        hcodex_unfinished_turn_nudge(None),
+        hcodex_unfinished_turn_nudge(Some("Now let me check x:")),
+        hcodex_unfinished_turn_nudge(Some("All tests pass. Now let me update the docs.")),
+        hcodex_unfinished_turn_nudge(Some(
+            "*** Begin Patch\n*** Update File: a.py\n-x\n+y\n*** End Patch\n",
+        )),
+        super::hcodex_nudge::hcodex_promise_without_a_start("I'll create the file now."),
+    ];
+    for reminder in reminders {
+        let text = reminder.expect("a reminder");
+        assert!(
+            crate::context::HcodexNudge::is_in(&[codex_protocol::models::input_text(
+                text.clone()
+            )]),
+            "{text}"
+        );
     }
 }

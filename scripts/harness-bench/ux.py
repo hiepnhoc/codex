@@ -22,6 +22,7 @@ import collections
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -194,6 +195,11 @@ def measure(notes: list[tuple[float, dict]], started: float) -> dict:
     }
 
 
+def file_name(model: str) -> str:
+    """A model id as part of a file name: `org/model:tag` must not name a folder, a drive or a stream."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", model).lstrip(".") or "model"
+
+
 def run_attempt(recorder: wire.Recorder, binary: str, model: str, rep: int, timeout: float, notes_dir: str) -> dict:
     task_dir = os.path.join(cross.SUITES["coding"], TASK)
     scratch = tempfile.mkdtemp(prefix="hbu-")
@@ -219,20 +225,20 @@ def run_attempt(recorder: wire.Recorder, binary: str, model: str, rep: int, time
         server.close()
     row.update(measure(server.notes, started))
     row["questions_to_the_user"] = server.asked
-    check = subprocess.run([cross.CHECK_PYTHON, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], cwd=workspace, env=dict(os.environ, PYTHONIOENCODING="utf-8"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+    check_code, _ = cross.run_limited([cross.CHECK_PYTHON, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], workspace, dict(os.environ, PYTHONIOENCODING="utf-8"), cross.CHECK_SECONDS)
     calls = recorder.take(attempt)
     numbers = wire.summarize(calls)
     waits = [r["first_byte_s"] for r in calls if "first_byte_s" in r and r.get("tools")]
     served = numbers["requests"] - numbers["http_errors"]
     row.update(
-        passed=check.returncode == 0,
-        status="pass" if check.returncode == 0 else ("unavailable" if served == 0 else "fail"),
+        passed=check_code == 0,
+        status="pass" if check_code == 0 else ("unavailable" if served == 0 else "fail"),
         requests=numbers["requests"], http_errors=numbers["http_errors"], input_tokens=numbers["input_tokens"], output_tokens=numbers["output_tokens"],
         reasoning_tokens=numbers["reasoning_tokens"], tools_called=numbers["tools_called"],
         provider_first_byte_s=round(sum(waits) / len(waits), 2) if waits else None,
     )
     os.makedirs(notes_dir, exist_ok=True)
-    with open(os.path.join(notes_dir, f"{model}.{rep}.jsonl"), "w", encoding="utf-8") as f:
+    with open(os.path.join(notes_dir, f"{file_name(model)}.{rep}.jsonl"), "w", encoding="utf-8") as f:
         for at, note in server.notes:
             f.write(json.dumps({"t": round(at - started, 3), **note}, ensure_ascii=False)[:4000] + "\n")
     cross.remove_tree(scratch)

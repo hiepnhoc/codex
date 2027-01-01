@@ -30,6 +30,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die() { echo "release-local: $*" >&2; exit 1; }
 say() { echo "== $*"; }
+# Whether what a binary printed for `--version` names $VERSION as a word of its own:
+# `hcodex-cli 0.1.10` is not version 0.1.1.
+says_version() { local said=" ${1//$'\r'/} "; [[ "$said" == *" $VERSION "* ]]; }
 
 usage() {
   sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -143,7 +146,8 @@ v8_prebuilt() {
   for name in "$sums" "$archive" "$binding"; do
     [[ -s "$dir/$name" ]] || curl -fsSL --retry 3 -o "$dir/$name" "$url/$name" || die "cannot download $name"
   done
-  want="$(grep -F "  $sums" "$trusted" | cut -d' ' -f1)"
+  # `|| true`: without a line for this platform the message below is what ends the run, not `set -e`.
+  want="$(grep -F "  $sums" "$trusted" | cut -d' ' -f1 || true)"
   got="$(sha256_of "$dir/$sums")"
   [[ -n "$want" && "$want" == "$got" ]] || die "the V8 checksum list $sums is not the one the tree trusts (remove $dir and run again)"
   while read -r want name; do
@@ -165,7 +169,7 @@ pack() {
     cp "$from/$binary$EXE" "$stage/$binary$EXE"
   done
   got="$("$stage/hcodex$EXE" --version)" || die "the built hcodex does not start"
-  case "$got" in *"$VERSION"*) ;; *) die "the built binary says '$got', not $VERSION" ;; esac
+  says_version "$got" || die "the built binary says '$got', not $VERSION"
   rm -f "$OUT/$ASSET" "$OUT/$ASSET.sha256" "$OUT/verified-$TARGET.txt"
   if [[ "$ARCHIVE" == zip ]]; then
     "$PY" - "$(native "$stage")" "$(native "$OUT/$ASSET")" <<'PY'
@@ -284,7 +288,7 @@ cmd_verify() {
   fi
   HCODEX_BIN="$(native "$bin/hcodex$EXE")"; export HCODEX_BIN
   got="$("$bin/hcodex$EXE" --version)" || die "the hcodex in $ASSET does not start"
-  case "$got" in *"$VERSION"*) ;; *) die "the hcodex in $ASSET says '$got', not $VERSION" ;; esac
+  says_version "$got" || die "the hcodex in $ASSET says '$got', not $VERSION"
   log="$OUT/harness-tests-$TARGET.log"
   say "harness suite on $ASSET ($got), commit ${COMMIT:0:10}: about ten minutes, log in $log"
   set +e

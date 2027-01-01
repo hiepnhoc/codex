@@ -8,6 +8,7 @@ pub(crate) mod events;
 mod executed_tool_calls;
 pub(crate) mod flat_namespaces;
 pub(crate) mod handlers;
+mod hcodex_unknown_tool;
 pub(crate) mod hook_names;
 pub(crate) mod hosted_spec;
 pub(crate) mod lifecycle;

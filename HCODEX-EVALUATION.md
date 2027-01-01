@@ -174,3 +174,19 @@ https://code.claude.com/docs/en/errors.md#automatic-retries
 https://code.claude.com/docs/en/model-config.md
 https://github.com/openai/codex/tree/4c7187ed9a402e1fa20b8833552154d6c04d877c
 ```
+
+## 11. Trạng thái các phát hiện ở mục 5 (cập nhật 01/01/2027)
+
+Phần này do người sửa code viết thêm, sau tài liệu gốc. Các mục 1–10 giữ nguyên như lúc đánh giá; số dòng
+trong đó là của snapshot được đánh giá và không còn khớp với code hiện tại.
+
+| Phát hiện | Trạng thái | Cụ thể |
+|---|---|---|
+| P1: context chưa biết bị coi là một triệu token | Đã sửa | Model mà provider không báo kích thước được tính là **200.000** token. Có test cho `/models` thiếu metadata. Chưa chạy một phiên dài tới gần giới hạn thật của một provider |
+| P1: verify gate thu toàn bộ output rồi mới cắt | Đã sửa | Đọc hai luồng trong lúc lệnh chạy, giữ **64 KB cuối** của mỗi luồng; lệnh đã thoát mà còn tiến trình con giữ pipe thì đọc thêm 2 giây rồi thôi. Test: lệnh in vài MB (unit và `VG13`), tiến trình con để lại |
+| P1: verify gate chạy ngoài sandbox và luồng duyệt | **Chưa đổi hành vi**, đã ghi rõ ranh giới | `HCODEX.md` và chú thích của module nói thẳng: lệnh đến từ config, nhưng thứ nó chạy có thể là file model vừa viết, nên cổng này không dành cho phiên mà sandbox là thứ giữ code của model. Chạy lệnh của cổng trong sandbox của phiên là hướng đúng và chưa làm (chưa thử được trên macOS và Linux từ máy phát triển) |
+| P2: verify gate không fail-closed | Có chế độ strict, mặc định vẫn là khuyên | `[verify_gate] strict = true`: hết vòng mà còn đỏ, quá giờ hoặc không chạy được thì lượt là **lỗi**; `hcodex exec` thoát khác 0 và file của `-o` để trống. Test `VG11`, `VG12`. Chưa có trạng thái máy đọc được nào khác ngoài mã thoát và sự kiện lỗi của lượt |
+| P2: phát hiện thay đổi dựa trên metadata | Đã sửa | So theo **nội dung** (sha1) từng file đang khác HEAD, tới 4 MB mỗi file và 64 MB mỗi lần so; vượt mức đó thì về lại cỡ và giờ sửa. Test cùng cỡ cùng giờ: unit và `VG14` |
+
+Mục 8, ưu tiên 6 (đo lường trên binary được pin, cùng task và model): chưa làm. Các sửa ở trên mới được
+chứng minh về cơ chế bằng test với provider giả; chưa có số liệu model thật cho bản này.

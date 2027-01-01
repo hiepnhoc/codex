@@ -264,6 +264,25 @@ describe("start and stop", () => {
     expect(log).toHaveBeenCalledOnce();
     expect(exit).toHaveBeenCalledOnce();
   });
+
+  it("ends what is still waited for with an error when the server exits, before it tells who listens", async () => {
+    const rpc = await connected();
+    const order: string[] = [];
+    const waited = Promise.allSettled([rpc.request("turn/start"), rpc.request("thread/list")]).then((results) => {
+      order.push("ended");
+      return results;
+    });
+    rpc.onExit(() => order.push("told"));
+    handlers.onExit();
+    const results = await waited;
+    expect(results.map((r) => (r.status === "rejected" ? (r.reason as Error).message : "answered"))).toEqual([
+      "turn/start: app-server exited before it answered",
+      "thread/list: app-server exited before it answered",
+    ]);
+    expect(order).toEqual(["told", "ended"]);
+    // A line that comes late for one of them finds nobody waiting.
+    await fromServer({ id: 1, result: "late" });
+  });
 });
 
 describe("initialize", () => {

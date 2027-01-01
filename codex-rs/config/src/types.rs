@@ -1446,6 +1446,12 @@ pub struct VerifyGateToml {
     /// Seconds the command may run before it is stopped. Default 300.
     #[serde(default)]
     pub timeout_sec: Option<u64>,
+
+    /// What a check that still fails after the last round, cannot start or runs out of time
+    /// means for the turn. Default false: the user reads a warning and the turn ends as a
+    /// success. True: it ends with an error, so `hcodex exec` exits non-zero.
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 /// hcodex: the command of `[verify_gate]`.

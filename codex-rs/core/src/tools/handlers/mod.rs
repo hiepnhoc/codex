@@ -121,7 +121,10 @@ fn resolve_sandbox_permissions(
 ) -> Result<SandboxPermissions, FunctionCallError> {
     if justification.is_some() && sandbox_permissions.is_none() {
         return Err(FunctionCallError::RespondToModel(
-            "`justification` requires an explicit `sandbox_permissions`; use `sandbox_permissions: \"require_escalated\"` for unsandboxed execution, or omit `justification`.".to_string(),
+            // hcodex: "omit it" comes first. The advice used to open with `require_escalated`,
+            // and models that took it were refused again whenever the approval policy does not
+            // let them ask (bench of 2026-12-30: 239 of these refusals, 118 follow-up refusals).
+            "`justification` is only for a command that asks for escalated permissions. Send the same command again without `justification`. (Only if it has to run outside the sandbox: add `sandbox_permissions: \"require_escalated\"`, which the user may have to approve.)".to_string(),
         ));
     }
 

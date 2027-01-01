@@ -1,5 +1,11 @@
 use super::super::types::Tokens;
 use super::*;
+/// Retention for a test whose events carry fixed dates. With a real retention the purge a store
+/// runs when it opens drops such events once the calendar has passed them, and the test reads
+/// nothing: three tests with 2026-10-01 events and 90 days went red on 2026-12-30. This is the
+/// longest retention the store takes, so nothing is purged.
+const KEEP_FIXED_DATES: u32 = 36_600;
+
 fn event(source: &str, id: &str) -> Observation {
     let mut o = Observation::new(source, id.into(), "openai", Utc::now().timestamp_millis());
     o.actual_model = Some("gpt-6.1-sol".into());
@@ -580,7 +586,7 @@ async fn logical_requests_and_attempts_are_independent_of_replayed_charges() {
 #[tokio::test]
 async fn replay_lifecycle_counts_respect_raw_date_and_client_filters() {
     let p = path("lifecycle-range");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP_FIXED_DATES, None).unwrap();
     let mut a = event("proxy", "first-day");
     a.response_id = Some("shared-response".into());
     a.account_id = Some("same-account".into());
@@ -1090,7 +1096,7 @@ fn anthropic(source: &str, id: &str, response: Option<&str>, at: &str) -> Observ
 #[tokio::test]
 async fn combined_set_counts_shared_response_once_and_proxy_wins() {
     let p = path("combined");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP_FIXED_DATES, None).unwrap();
     let mut p1 = anthropic("proxy", "p1", Some("r1"), "2026-10-01T10:00:00Z");
     p1.account_id = Some("acct".into());
     let mut c1 = anthropic("claude_code", "c1", Some("r1"), "2026-10-01T10:00:00Z");
@@ -1193,7 +1199,7 @@ async fn combined_trend_groups_by_provider_and_model_across_dst() {
 #[tokio::test]
 async fn combined_observations_report_matched_sources_and_origin_label() {
     let p = path("combined-records");
-    let store = Store::open(&p, 8, 90, None).unwrap();
+    let store = Store::open(&p, 8, KEEP_FIXED_DATES, None).unwrap();
     let enrolled = super::super::collector::enroll(&store, "Work laptop".into()).await.unwrap();
     let origin = format!("collector:{}", enrolled["collector"]["id"].as_str().unwrap());
     let mut p1 = anthropic("proxy", "p1", Some("r1"), "2026-10-01T10:00:00Z");
@@ -1509,7 +1515,7 @@ async fn migrations_chain_to_the_current_schema_and_keep_existing_rows() {
     };
     for from in [3, 2, 1] {
         let p = path(&format!("migrate-v{from}"));
-        let store = Store::open(&p, 8, 90, None).unwrap();
+        let store = Store::open(&p, 8, KEEP_FIXED_DATES, None).unwrap();
         assert_eq!(store.call(move |c| Ok(indexed(c)?)).await.unwrap(), (VERSION, true, true));
         let mut proxy = anthropic("proxy", "p", Some("r"), "2026-10-01T10:00:00Z");
         proxy.account_id = Some("acct".into());
@@ -1529,7 +1535,7 @@ async fn migrations_chain_to_the_current_schema_and_keep_existing_rows() {
         c.pragma_update(None, "user_version", from).unwrap();
         assert_eq!(indexed(&c).unwrap(), (from, from == 3, from >= 2));
         drop(c);
-        let store = Store::open(&p, 8, 90, None).unwrap();
+        let store = Store::open(&p, 8, KEEP_FIXED_DATES, None).unwrap();
         assert_eq!(store.call(move |c| Ok(indexed(c)?)).await.unwrap(), (VERSION, true, true));
         let summary = store
             .reference_summary(query(json!({"start":"2026-10-01","end":"2026-10-02","timezone":"UTC"})))

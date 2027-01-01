@@ -13,6 +13,11 @@
 # Binaries land in %USERPROFILE%\.hcodex\bin, which is added to the user PATH.
 # The previous binaries are kept in %USERPROFILE%\.hcodex\backup. Works in
 # Windows PowerShell 5.1 and PowerShell 7.
+
+# Everything below runs in a scope of its own: `& {` here, closed on the last line. Under
+# `irm | iex` this script runs in the user's own session, and "Stop" set there would stay for the
+# rest of that session, with every variable and function of the script.
+& {
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -147,4 +152,5 @@ try {
 } finally {
     $ProgressPreference = $OldProgress
     Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
 }

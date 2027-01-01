@@ -147,6 +147,13 @@ function Link({ url, children }: { url: string; children: ReactNode }) {
         e.preventDefault();
         openExternal(url);
       }}
+      // A middle click is not a `click`: left alone, the webview would load the page itself,
+      // in a window of the app.
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        openExternal(url);
+      }}
     >
       {children}
     </a>

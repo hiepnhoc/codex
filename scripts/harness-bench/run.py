@@ -81,6 +81,10 @@ def kill_tree(process: subprocess.Popen) -> None:
         process.kill()
 
 
+# How long a task's `check.py` may take.
+CHECK_SECONDS = 120
+
+
 def run_limited(args: list[str], cwd: str, env: dict, timeout: float) -> tuple[int, str]:
     """Run a program to its end or to the time limit; (exit code, output). 124 is the limit."""
     process = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -123,8 +127,11 @@ def run_attempt(provider: str, model: str, task: str, effort: str | None, timeou
 
     message = read(last) if os.path.exists(last) else ""
     check_env = dict(os.environ, LAST_MESSAGE=message)
-    check = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], cwd=workspace, env=check_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-    passed = check.returncode == 0
+    # A checker that runs out of time is a failed check: it runs the code the model wrote, and code
+    # that never returns is wrong code. Raised as an error it would be a "runner error", left out of
+    # the model's pass rate and run again by --resume.
+    check_code, check_output = run_limited([sys.executable, "-I", "-X", "utf8", os.path.join(task_dir, "check.py")], workspace, check_env, CHECK_SECONDS)
+    passed = check_code == 0
 
     # The provider refusing the model is not the model failing a task. Two kinds are kept apart:
     # quota/overload (try again later) and protocol mismatch (the harness or the provider has
@@ -142,7 +149,7 @@ def run_attempt(provider: str, model: str, task: str, effort: str | None, timeou
         "exit_code": code,
         "seconds": round(seconds, 1),
         "tokens": tokens_from_output(output),
-        "check_output": check.stdout.decode("utf-8", "replace")[-1500:],
+        "check_output": check_output[-1500:],
         "last_message": message[-600:],
         "error_tail": "" if code == 0 else output[-800:],
         "workspace": workspace,

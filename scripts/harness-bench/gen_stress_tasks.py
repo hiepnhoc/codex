@@ -654,6 +654,11 @@ STRESS = {
 
 
 def main() -> int:
+    other = [a for a in sys.argv[1:] if a != "--verify"]
+    if other:  # `--help`, or an option that was mistyped: the committed tasks are not written again
+        asked = other[0] in ("-h", "--help")
+        print(__doc__.strip(), file=sys.stdout if asked else sys.stderr)
+        return 0 if asked else 2
     for name, (writer, task, check, _reply) in STRESS.items():
         folder = os.path.join(TASKS, name)
         shutil.rmtree(folder, ignore_errors=True)

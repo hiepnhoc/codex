@@ -801,3 +801,18 @@ class Ps1Installer(Scenarios):
         off, download, back = (script.index(text) for text in ('$ProgressPreference = "SilentlyContinue"', "Invoke-WebRequest -", "$ProgressPreference = $OldProgress"))
         self.assertLess(off, download)
         self.assertLess(script.index("} finally {"), back)
+
+    def test_IN31_ps1_leaves_the_session_it_ran_in_as_it_was(self):
+        """ps1: run the way `irm | iex` runs it, inside a session, the script leaves that session's $ErrorActionPreference as it was and none of its variables or functions behind (a dry run: nothing is downloaded)."""
+        command = (
+            "$ErrorActionPreference = 'Continue'; "
+            "Invoke-Expression (Get-Content -LiteralPath $env:IN31_SCRIPT -Raw); "
+            "Write-Output ('after: ' + $ErrorActionPreference + ' ' + [bool](Get-Variable Repo -ErrorAction SilentlyContinue) + ' ' + [bool](Get-Command Step -ErrorAction SilentlyContinue))"
+        )
+        self.run_installer = lambda env: self.launch([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], dict(env, IN31_SCRIPT=PS1))
+        code, output = self.install(None, HCODEX_DRY_RUN="1")
+        self.assertEqual(code, 0, output)
+        lines = output.strip().splitlines()
+        self.assertTrue(lines[0].startswith("==> dry run: would download "), output)
+        self.assertEqual(lines[-1], "after: Continue False False", "the script left its error preference, a variable or a function in the session")
+        self.assert_nothing_installed()

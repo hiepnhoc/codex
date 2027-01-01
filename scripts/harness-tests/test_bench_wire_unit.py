@@ -22,7 +22,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from harness_lib import WINDOWS
+from harness_lib import PROCESS_GLOBALS, WINDOWS
 from test_bench_unit import BENCH, BenchCase, load, row
 
 sys.path.insert(0, BENCH)  # cross.py imports wire.py by name
@@ -217,7 +217,7 @@ class BenchWire(BenchCase):
 
     def probe_main(self, *args: str) -> tuple[int, str]:
         out = io.StringIO()
-        with mock.patch.object(sys, "argv", ["probe.py", *args]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        with PROCESS_GLOBALS, mock.patch.object(sys, "argv", ["probe.py", *args]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = probe.main()
         return code, out.getvalue()
 
@@ -340,7 +340,7 @@ class BenchWire(BenchCase):
                     "http_errors": cost if status == "unavailable" else 0, "usage_reported": 1}
 
         out = io.StringIO()
-        with mock.patch.object(cross, "run_attempt", attempt), mock.patch.object(cross, "provider_endpoint", lambda provider: ("http://127.0.0.1:1", "k")), \
+        with PROCESS_GLOBALS, mock.patch.object(cross, "run_attempt", attempt), mock.patch.object(cross, "provider_endpoint", lambda provider: ("http://127.0.0.1:1", "k")), \
                 mock.patch.object(cross.wire, "Recorder", lambda base, token: types.SimpleNamespace(close=lambda: None)), \
                 mock.patch.object(sys, "argv", ["cross.py", "--harnesses", "hcodex", "--pause", "0", "--resume", folder, *argv]), contextlib.redirect_stdout(out):
             self.assertEqual(cross.main(), 0)
@@ -584,6 +584,80 @@ class BenchWire(BenchCase):
         self.assertEqual(arrow["status"], "pass", "a checker that prints the answer must not fall over a character the console's code page lacks: " + arrow["check_output"])
         other = self.answer_attempt("claude-json", "", "pricing.py")
         self.assertEqual((other["status"], other["last_message"], other["answer_from"]), ("fail", "", "harness"), "only opencode's missing print is made up for")
+
+    def checked_attempt(self, check: str) -> dict:
+        """One real `cross.run_attempt` of a task whose `check.py` is `check`, with three seconds for it; a script that prints and ends plays the harness."""
+        tasks = self.scratch()
+        task = os.path.join(tasks, "slow-task")
+        self.write(os.path.join(task, "task.md"), "do it\n")
+        self.write(os.path.join(task, "repo", "README.md"), "x\n")
+        self.write(os.path.join(task, "check.py"), check)
+        agent = self.write(os.path.join(self.scratch(), "agent.py"), "print('done')\n")
+
+        def harness(ctx):
+            return [sys.executable, agent], {}, None, "file"
+
+        rows = [{"method": "POST", "status": 200, "path": "/v1/responses", "model": "m", "tools": 2}]
+        recorder = types.SimpleNamespace(base=lambda attempt: "http://127.0.0.1:1/a/" + attempt, take=lambda attempt: rows)
+        with mock.patch.object(cross, "TASKS_DIR", tasks), mock.patch.dict(cross.HARNESSES, {"hcodex": harness}), mock.patch.object(cross, "CHECK_SECONDS", 3), \
+                mock.patch.object(tempfile, "tempdir", self.scratch()):
+            return cross.run_attempt(recorder, "hcodex", "m", "slow-task", 0, 60, False)
+
+    def test_BN92_a_checker_that_never_ends_is_a_failed_check(self):
+        """cross.py: a `check.py` over its time limit is a failed check with the reason in the row, not an error that ends the run; one that ends in time is scored as before."""
+        started = time.time()
+        hung = self.checked_attempt("import time\nprint('checking', flush=True)\ntime.sleep(120)\n")
+        self.assertLess(time.time() - started, 60)
+        self.assertEqual((hung["status"], hung["check_passed"], hung["timed_out"]), ("fail", False, False), hung)
+        self.assertIn("[timed out after 3s]", hung["check_output"])
+        self.assertIn("checking", hung["check_output"])
+        self.assertEqual(self.checked_attempt("print('fine')\n")["status"], "pass")
+
+    def failing_run(self, error: BaseException) -> tuple[int, list[tuple[str, str, int]], str, str]:
+        """cross.py's main loop where the first attempt of the model `bad` raises `error`; a second model follows. Returns (exit code, attempts started, stderr, run folder)."""
+        folder = self.run_dir([])
+        started: list[tuple[str, str, int]] = []
+
+        def attempt(recorder, harness, model, task, rep, timeout, keep):
+            started.append((model, task, rep))
+            if model == "bad":
+                raise error
+            return {"harness": harness, "model": model, "task": task, "rep": rep, "passed": True, "status": "pass", "seconds": 1.0, "requests": 1,
+                    "input_tokens": 10, "cached_tokens": 0, "output_tokens": 1, "peak_input_tokens": 10, "first_request_bytes": 1, "first_tools": 1, "wire_tool_calls": 1, "http_errors": 0, "usage_reported": 1}
+
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["cross.py", "--harnesses", "hcodex", "--pause", "0", "--resume", folder, "--models", "bad,good", "--tasks", "add-feature-parse-duration,find-the-caller"]
+        with PROCESS_GLOBALS, mock.patch.object(cross, "run_attempt", attempt), mock.patch.object(cross, "provider_endpoint", lambda provider: ("http://127.0.0.1:1", "k")), \
+                mock.patch.object(cross.wire, "Recorder", lambda base, token: types.SimpleNamespace(close=lambda: None)), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cross.main()
+        return code, started, err.getvalue(), folder
+
+    def test_BN93_a_run_that_cannot_go_on_stops_for_every_model(self):
+        """cross.py: an attempt that says the run cannot go on (the task's own files were changed) stops the models that have not started their next attempt too, the summary of what was done is written, and the exit code is not zero."""
+        code, started, err, folder = self.failing_run(SystemExit("hcodex changed the task's own files"))
+        self.assertEqual(code, 1)
+        self.assertEqual(started, [("bad", "add-feature-parse-duration", 0)], "no attempt starts after the stop")
+        self.assertIn("stopped: hcodex changed the task's own files", err)
+        self.assertIn("--resume " + folder, err)
+        self.assertTrue(os.path.exists(os.path.join(folder, "summary.md")))
+
+    def test_BN94_an_attempt_the_runner_could_not_carry_out_leaves_the_other_models_their_run(self):
+        """cross.py: an error of the runner itself in one model's attempt ends that model's attempts and is named at the end; the other model runs all of its own, its rows are recorded, and the exit code is not zero."""
+        code, started, err, folder = self.failing_run(OSError("no such program"))
+        self.assertEqual(code, 1)
+        self.assertEqual([a for a in started if a[0] == "bad"], [("bad", "add-feature-parse-duration", 0)])
+        self.assertEqual(len([a for a in started if a[0] == "good"]), 2)
+        self.assertIn("error hcodex bad add-feature-parse-duration: OSError: no such program", err)
+        self.assertEqual(len(cross.load(folder)), 2)
+
+    def test_BN95_a_model_id_is_safe_as_a_file_name(self):
+        """ux.py: the notes of an attempt are named after the model with every character a path could read as a folder, a drive or a stream replaced."""
+        self.assertEqual(ux.file_name("claude-sonnet-5.5"), "claude-sonnet-5.5")
+        self.assertEqual(ux.file_name("org/model:free"), "org_model_free")
+        self.assertEqual(ux.file_name("..\\..\\up"), "_.._up")
+        self.assertEqual(ux.file_name("../"), "_")
+        self.assertEqual(ux.file_name(""), "model")
 
 
 if __name__ == "__main__":

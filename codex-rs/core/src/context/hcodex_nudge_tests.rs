@@ -39,6 +39,13 @@ fn a_nudge_is_not_the_user_whichever_build_wrote_it() {
         bare(TEXT),
         bare("[hcodex] Your last reply was empty. If the task is done, give the final answer."),
         bare("[hcodex] Your last reply contains a patch as plain text; nothing was applied."),
+        bare(
+            "[hcodex] Your last reply said \"I'll create the file.\" but made no tool call, so nothing has been done. Do it now with tool calls.",
+        ),
+        // As two builds wrote it.
+        bare(
+            "[hcodex] Your reply said \"I'll create the file.\" but made no tool call, so nothing has been done. Do it now with tool calls.",
+        ),
     ] {
         assert!(HcodexNudge::is_in(content(&item)), "{item:?}");
         assert!(is_contextual_user_fragment(&content(&item)[0]), "{item:?}");

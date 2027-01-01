@@ -59,6 +59,14 @@ harness_files() {
 
 say() { printf '\n==> %s\n' "$*"; }
 
+# put_binary <from> <to>: copy next to the target, then rename over it. Each step ends the script
+# when it fails. Written as `cp ... && mv ...` a failed copy (a full disk) passed `set -e`, and
+# the run went on to report the old binary as the one just installed.
+put_binary() {
+  cp -f "$1" "$2.new" || { echo "FAIL: could not copy $1 to $2.new; $2 is unchanged" >&2; exit 1; }
+  mv -f "$2.new" "$2" || { echo "FAIL: could not move $2.new over $2" >&2; exit 1; }
+}
+
 # Files that are generated from the code. A conflict in one of these is never
 # merged by hand: the sync takes upstream's copy and regenerates it afterwards.
 GENERATED_RE='^codex-rs/core/config\.schema\.json$|^codex-rs/Cargo\.lock$|^codex-rs/.*/snapshots/.*\.snap$'
@@ -247,7 +255,7 @@ rollback() {
   # it has run, and may kill a program whose bytes were replaced in place.
   local b
   for b in hcodex codex-code-mode-host; do
-    cp -f "$BACKUP_DIR/$b" "$INSTALL_DIR/$b.new" && mv -f "$INSTALL_DIR/$b.new" "$INSTALL_DIR/$b"
+    put_binary "$BACKUP_DIR/$b" "$INSTALL_DIR/$b"
   done
   ln -sf "$INSTALL_DIR/hcodex" "$BIN_DIR/hcodex"
   ln -sf "$INSTALL_DIR/codex-code-mode-host" "$BIN_DIR/codex-code-mode-host"
@@ -440,8 +448,8 @@ build_gate_install() {
   say "install"
   # Copy, don't symlink: the installed hcodex must survive `rm -rf target` (31/10/2026).
   mkdir -p "$INSTALL_DIR"
-  cp -f "$PWD/target/release/hcodex" "$INSTALL_DIR/hcodex.new" && mv -f "$INSTALL_DIR/hcodex.new" "$INSTALL_DIR/hcodex"
-  cp -f "$PWD/target/release/codex-code-mode-host" "$INSTALL_DIR/codex-code-mode-host.new" && mv -f "$INSTALL_DIR/codex-code-mode-host.new" "$INSTALL_DIR/codex-code-mode-host"
+  put_binary "$PWD/target/release/hcodex" "$INSTALL_DIR/hcodex"
+  put_binary "$PWD/target/release/codex-code-mode-host" "$INSTALL_DIR/codex-code-mode-host"
   ln -sf "$INSTALL_DIR/hcodex" "$BIN_DIR/hcodex"
   ln -sf "$INSTALL_DIR/codex-code-mode-host" "$BIN_DIR/codex-code-mode-host"
   rm -f "$HCODEX_HOME"/models_cache*.json

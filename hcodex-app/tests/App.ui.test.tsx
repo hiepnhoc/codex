@@ -2,6 +2,7 @@
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
 import { act, fireEvent, flush, render, screen, waitFor, within } from "./dom";
+import { askUser } from "../src/lib/dialog";
 
 import type { ChatPane } from "../src/components/ChatPane";
 import type { RightPane } from "../src/components/RightPane";
@@ -900,6 +901,20 @@ describe("App: shortcuts of the workspace pane", () => {
     expect(press("j", { ctrlKey: true })).toBe(true);
     expect(press("j", { altKey: true })).toBe(true);
     expect(rightProps().panes.active).toBe("files");
+  });
+
+  it("leaves the panes alone while a question of the app is on screen, and takes the shortcut again once it is answered", async () => {
+    await ready();
+    let answered: string | null | undefined;
+    act(() => void askUser({ title: "Close?", text: "A file has edits.", choices: [{ id: "save", label: "Save" }] }).then((a) => (answered = a)));
+    expect(screen.queryByRole("alertdialog")).not.toBeNull();
+    // The app's listener hears the key first, on the window: the question cannot stop it there.
+    expect(press("j")).toBe(true);
+    expect(rightProps().panes.active).toBe("files");
+    await act(async () => fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" })));
+    expect(answered).toBeNull();
+    expect(press("j")).toBe(false);
+    expect(rightProps().panes.active).toBe("terminal-1");
   });
 
   it("ignores a bare key and ⌘ with a key that is no shortcut", async () => {

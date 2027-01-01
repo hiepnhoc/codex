@@ -36,6 +36,13 @@ WINDOWS = sys.platform == "win32"
 MACOS = sys.platform == "darwin"
 
 
+# `run.py` runs the test modules in threads of one process. A test that replaces `sys.argv` or
+# `sys.stdout` (to call a script's `main()`) holds this while it does: two such tests at once
+# read each other's arguments, and the one that ends last puts back the other's buffer as
+# `sys.stdout`, after which the runner's own report goes nowhere.
+PROCESS_GLOBALS = threading.RLock()
+
+
 def test_root_dir() -> str:
     """Where throwaway homes go. hcodex refuses to create its helper binaries under the system
     temporary directory and says so on stdout (which breaks exact-output checks), so homes

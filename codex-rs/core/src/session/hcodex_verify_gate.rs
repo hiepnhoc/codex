@@ -11,7 +11,14 @@
 //! told and the turn ends as it would have.
 //!
 //! The command runs as the user's own process, outside the sandbox, like a hook: it comes from
-//! the user's config, not from the model.
+//! the user's config, not from the model. What it runs is another matter: a test command runs
+//! the project's tests, and those are files the model may have written in this very turn. The
+//! gate is therefore not for a session whose sandbox is what keeps the model's code in.
+//!
+//! By default the gate advises: when the check still fails after the last round, cannot start or
+//! runs out of time, the user reads a warning and the turn ends as a success. With
+//! `strict = true` the same endings are an error, so that `hcodex exec` exits non-zero and a
+//! script can tell a verified answer from one that is not.
 
 use crate::context::ContextualUserFragment;
 use crate::context::HcodexNudge;
@@ -24,10 +31,15 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
 #[cfg(windows)]
 use codex_utils_pty::JobObject;
+use sha1::Digest;
+use std::collections::VecDeque;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use std::time::SystemTime;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 const DEFAULT_MAX_ROUNDS: u8 = 2;
@@ -35,7 +47,17 @@ const DEFAULT_TIMEOUT_SECS: u64 = 300;
 /// What the model is shown of each stream. Test runners put the verdict last.
 const TAIL_LINES: usize = 40;
 const TAIL_CHARS: usize = 4000;
+/// What is held of each stream while the command runs: enough for `TAIL_CHARS` characters of any
+/// encoding, and a bound on what a check that prints without end can take.
+const KEPT_BYTES: usize = 64 * 1024;
+/// How long the streams are read on once the command has ended. A server it left running holds
+/// them open for as long as it lives.
+const DRAIN: Duration = Duration::from_secs(2);
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A changed file up to this size is told apart by what is in it; a larger one, and every file
+/// once this turn end has read `HASHED_BYTES_IN_ALL`, by its size and time of change.
+const HASHED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const HASHED_BYTES_IN_ALL: u64 = 64 * 1024 * 1024;
 
 /// The gate's state for one turn.
 pub(super) struct HcodexVerifyGate {
@@ -59,6 +81,24 @@ pub(super) struct Checked {
     pub(super) retry: Option<String>,
     /// Tell the user.
     pub(super) warning: Option<String>,
+    /// `strict = true`: tell the user, and the turn did not succeed.
+    pub(super) error: Option<String>,
+}
+
+impl Checked {
+    /// The gate steps aside without a verdict on the work: a warning, or an error when strict.
+    fn unverified(strict: bool, message: String) -> Self {
+        match strict {
+            true => Self {
+                error: Some(message),
+                ..Self::default()
+            },
+            false => Self {
+                warning: Some(message),
+                ..Self::default()
+            },
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,8 +121,16 @@ struct WorkspaceMark {
     files: Vec<(String, OnDisk)>,
 }
 
-/// A file's size and time of change; `None` when the file is gone.
-type OnDisk = Option<(u64, Option<SystemTime>)>;
+/// How a file that differs from HEAD looks on disk.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum OnDisk {
+    Gone,
+    /// What is in it. A size and a time of change can both stay the same across an edit (a
+    /// coarse clock, a tool that puts the old time back); the content cannot.
+    Content([u8; 20]),
+    /// Too large to read at every turn end, or not a file: its size and time of change.
+    Seen(u64, Option<SystemTime>),
+}
 
 impl HcodexVerifyGate {
     /// Only sessions a person started are checked: a sub-agent's changes are part of its
@@ -128,6 +176,7 @@ impl HcodexVerifyGate {
         }
         self.tools_ran = false;
         let max_rounds = setting.max_rounds.unwrap_or(DEFAULT_MAX_ROUNDS);
+        let strict = setting.strict.unwrap_or(false);
         let shown = display(&setting.command);
         match run(&setting, cwd).await {
             Run::Passed => {
@@ -156,7 +205,7 @@ impl HcodexVerifyGate {
                         self.rounds,
                         max_rounds,
                     )),
-                    warning: None,
+                    ..Checked::default()
                 }
             }
             Run::Failed { code, .. } => {
@@ -166,31 +215,29 @@ impl HcodexVerifyGate {
                     1 => "after 1 round".to_string(),
                     n => format!("after {n} rounds"),
                 };
-                Checked {
-                    retry: None,
-                    warning: Some(format!(
+                Checked::unverified(
+                    strict,
+                    format!(
                         "verify gate: `{shown}` still fails {rounds} ({}). The answer above is not verified.",
                         exit_text(code)
-                    )),
-                }
+                    ),
+                )
             }
             Run::TimedOut(seconds) => {
                 self.finished = true;
-                Checked {
-                    retry: None,
-                    warning: Some(format!(
+                Checked::unverified(
+                    strict,
+                    format!(
                         "verify gate: `{shown}` did not finish within {seconds} seconds and was stopped. Nothing was checked; raise `timeout_sec` in [verify_gate] if the command needs longer."
-                    )),
-                }
+                    ),
+                )
             }
             Run::CannotStart(why) => {
                 self.finished = true;
-                Checked {
-                    retry: None,
-                    warning: Some(format!(
-                        "verify gate: could not start `{shown}`: {why}. Nothing was checked."
-                    )),
-                }
+                Checked::unverified(
+                    strict,
+                    format!("verify gate: could not start `{shown}`: {why}. Nothing was checked."),
+                )
             }
         }
     }
@@ -329,26 +376,91 @@ async fn run(setting: &VerifyGateToml, cwd: &Path) -> Run {
         Err(error) => return Run::CannotStart(error.to_string()),
     };
     #[cfg(windows)]
-    let (child, job) = child;
+    let (mut child, job) = child;
+    #[cfg(not(windows))]
+    let mut child = child;
     // An interrupted turn, or a timeout, drops this and with it everything the command started.
     let mut tree = ProcessTree {
         leader: child.id(),
         #[cfg(windows)]
         job,
     };
-    let ended = tokio::time::timeout(Duration::from_secs(seconds), child.wait_with_output()).await;
-    if ended.is_ok() {
+    let (mut out, mut err) = (Tail::default(), Tail::default());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let ended = {
+        let reading = async {
+            tokio::join!(out.fill(stdout), err.fill(stderr));
+        };
+        tokio::pin!(reading);
+        let waited = tokio::time::timeout(Duration::from_secs(seconds), async {
+            let mut read_all = false;
+            loop {
+                tokio::select! {
+                    status = child.wait() => break (status, read_all),
+                    _ = &mut reading, if !read_all => read_all = true,
+                }
+            }
+        })
+        .await;
+        match waited {
+            Ok((status, read_all)) => {
+                if !read_all {
+                    let _ = tokio::time::timeout(DRAIN, &mut reading).await;
+                }
+                Some(status)
+            }
+            Err(_) => None,
+        }
+    };
+    if ended.is_some() {
         tree.release();
     }
     match ended {
-        Err(_) => Run::TimedOut(seconds),
-        Ok(Err(error)) => Run::CannotStart(error.to_string()),
-        Ok(Ok(output)) if output.status.success() => Run::Passed,
-        Ok(Ok(output)) => Run::Failed {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        None => Run::TimedOut(seconds),
+        Some(Err(error)) => Run::CannotStart(error.to_string()),
+        Some(Ok(status)) if status.success() => Run::Passed,
+        Some(Ok(status)) => Run::Failed {
+            code: status.code(),
+            stdout: out.text(),
+            stderr: err.text(),
         },
+    }
+}
+
+/// The end of a stream. It is read as it comes, so a check that prints without end takes
+/// `KEPT_BYTES` of memory and no more.
+#[derive(Default)]
+struct Tail {
+    bytes: VecDeque<u8>,
+}
+
+impl Tail {
+    fn push(&mut self, chunk: &[u8]) {
+        let chunk = &chunk[chunk.len().saturating_sub(KEPT_BYTES)..];
+        let over = (self.bytes.len() + chunk.len()).saturating_sub(KEPT_BYTES);
+        self.bytes.drain(..over);
+        self.bytes.extend(chunk);
+    }
+
+    /// Reads until the stream closes or fails.
+    async fn fill(&mut self, stream: Option<impl AsyncRead + Unpin>) {
+        let Some(mut stream) = stream else {
+            return;
+        };
+        let mut chunk = [0u8; 8192];
+        while let Ok(read) = stream.read(&mut chunk).await {
+            if read == 0 {
+                break;
+            }
+            self.push(&chunk[..read]);
+        }
+    }
+
+    /// A character cut in half at the front shows as a replacement mark; `tail` drops the line
+    /// it is in.
+    fn text(&self) -> String {
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
@@ -426,17 +538,43 @@ async fn workspace_mark(cwd: &Path) -> Option<WorkspaceMark> {
         ],
     )
     .await?;
-    let mut files: Vec<_> = status_paths(&status)
-        .into_iter()
-        .map(|entry| {
-            let seen = std::fs::metadata(Path::new(&top).join(&entry[3..]))
-                .ok()
-                .map(|meta| (meta.len(), meta.modified().ok()));
-            (entry, seen)
-        })
-        .collect();
+    let (top, entries) = (PathBuf::from(top), status_paths(&status));
+    // Off the async threads: this reads the changed files.
+    let mut files = tokio::task::spawn_blocking(move || on_disk(&top, entries))
+        .await
+        .ok()?;
     files.sort();
     Some(WorkspaceMark { head, files })
+}
+
+fn on_disk(top: &Path, entries: Vec<String>) -> Vec<(String, OnDisk)> {
+    let mut left = HASHED_BYTES_IN_ALL;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let seen = look(&top.join(&entry[3..]), &mut left);
+            (entry, seen)
+        })
+        .collect()
+}
+
+/// `left` is what this turn end may still read; the entries come in git's order, so the same
+/// tree is read the same way twice.
+fn look(path: &Path, left: &mut u64) -> OnDisk {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return OnDisk::Gone;
+    };
+    let seen = OnDisk::Seen(meta.len(), meta.modified().ok());
+    if !meta.is_file() || meta.len() > HASHED_FILE_BYTES.min(*left) {
+        return seen;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            *left = left.saturating_sub(bytes.len() as u64);
+            OnDisk::Content(sha1::Sha1::digest(&bytes).into())
+        }
+        Err(_) => seen,
+    }
 }
 
 /// The `XY path` entries of `git status --porcelain=v1 -z --no-renames`.

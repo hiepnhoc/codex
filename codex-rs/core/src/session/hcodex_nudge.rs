@@ -18,8 +18,9 @@ use codex_utils_stream_parser::extract_proposed_plan_text;
 /// answer. Seen in the per-model bench: deepseek-3.2 stops at "Now let me check the client.py
 /// file:" (3 of 4 failed runs), minimax-m2.5 ends with an empty message (3 runs). Both are the
 /// model giving up the turn by accident, so the turn gets a short user message asking it to
-/// go on. Only two shapes count, to stay out of the way of real answers: an empty message,
-/// and a last line that announces an action (`hcodex_line_announces_an_action`).
+/// go on. Only these shapes count, to stay out of the way of real answers: an empty message,
+/// a last line that announces an action (`hcodex_line_announces_an_action`), and a last line
+/// whose last sentence does (`hcodex_last_sentence_announces_an_action`).
 pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option<String> {
     let text = final_answer.unwrap_or("").trim();
     // minimax-m2.5 answers with the literal word "(empty)" when its answer stayed in reasoning.
@@ -41,10 +42,12 @@ pub(super) fn hcodex_unfinished_turn_nudge(final_answer: Option<&str>) -> Option
         .rev()
         .find(|line| !line.trim().is_empty())?
         .trim();
-    if !hcodex_line_announces_an_action(last_line) {
-        return None;
-    }
-    let shown: String = last_line.chars().take(120).collect();
+    let announcement = if hcodex_line_announces_an_action(last_line) {
+        last_line
+    } else {
+        hcodex_last_sentence_announces_an_action(last_line)?
+    };
+    let shown: String = announcement.chars().take(120).collect();
     Some(format!(
         "[hcodex] Your last reply ended with \"{shown}\" and no action followed. Continue: make the tool call you announced, or if the task is done, give the final answer."
     ))
@@ -98,19 +101,51 @@ pub(super) fn hcodex_promise_without_a_start(final_answer: &str) -> Option<Strin
         .find(|sentence| hcodex_sentence_promises_work(sentence))?;
     let shown: String = promise.chars().take(120).collect();
     Some(format!(
-        "[hcodex] Your reply said \"{shown}\" but made no tool call, so nothing has been done. Do it now with tool calls. If there is nothing to do, say so in one line."
+        "[hcodex] Your last reply said \"{shown}\" but made no tool call, so nothing has been done. Do it now with tool calls. If you are waiting for the user's answer, or there is nothing to do, say so in one line."
     ))
 }
 
 /// A reply longer than this is an answer that happens to mention what comes next.
 const HCODEX_PROMISE_MAX_CHARS: usize = 600;
 
-/// Words that turn "I'll do X" into an offer the user has yet to accept.
+/// Words that turn "I'll do X" into an offer the user has yet to accept, or into work that
+/// waits for the user ("I'll run the migration once you confirm the backup exists."): telling
+/// the model to do it now would push it past the very answer it asked for.
 const HCODEX_OFFERS: &[&str] = &[
+    // Each names the user: "I'll run the tests to confirm the fix" and "tao sẽ chạy test sau
+    // khi sửa" promise work and wait for nobody.
+    "once you",
+    "after you",
+    "when you",
+    "as soon as you",
+    "until you",
+    "if you",
+    "you confirm",
+    "your confirmation",
+    "you approve",
+    "your approval",
+    "your permission",
+    "your go-ahead",
+    "your answer",
+    "khi mày",
+    "khi bạn",
+    "khi anh",
+    "mày xác nhận",
+    "bạn xác nhận",
+    "anh xác nhận",
+    "mày đồng ý",
+    "bạn đồng ý",
+    "anh đồng ý",
+    "mày cho phép",
+    "bạn cho phép",
+    "anh cho phép",
+    "chờ mày",
+    "chờ bạn",
+    "chờ anh",
+    "đợi mày",
+    "đợi bạn",
+    "đợi anh",
     "let me know",
-    "if you want",
-    "if you'd like",
-    "if you would like",
     "would you like",
     "do you want",
     "shall i",
@@ -217,18 +252,62 @@ pub(super) fn hcodex_line_announces_an_action(line: &str) -> bool {
     if line.ends_with('?') {
         return false;
     }
-    let mut rest = lower.as_str();
+    // A second clause after the opener ("I'll be honest: ...") carries an answer; a bare
+    // announcement does not.
+    let rest = hcodex_after_lead(&lower);
+    HCODEX_OPENERS.iter().any(|opener| rest.starts_with(opener))
+        && !rest.contains(". ")
+        && !rest.contains(": ")
+}
+
+/// How a sentence that announces an action opens, in lower case.
+const HCODEX_OPENERS: &[&str] = &[
+    "let me ",
+    "let's ",
+    "i'll ",
+    "i will ",
+    "i am going to ",
+    "i'm going to ",
+    "i need to ",
+    "i should ",
+    "we need to ",
+    "going to ",
+];
+
+/// `lower` without a leading "now", "next", "first" and the like.
+fn hcodex_after_lead(lower: &str) -> &str {
     for lead in [
         "now,", "now", "next,", "next", "then,", "then", "first,", "first", "okay,", "ok,", "okay",
         "ok",
     ] {
-        if let Some(after) = rest.strip_prefix(lead)
+        if let Some(after) = lower.strip_prefix(lead)
             && after.starts_with(' ')
         {
-            rest = after.trim_start();
-            break;
+            return after.trim_start();
         }
     }
+    lower
+}
+
+/// The announcement a line ends with when something else comes before it on the same line: "All
+/// tests pass. Now let me update `docs/api.md` to include the new function." The line as a whole
+/// opens with a statement, so `hcodex_line_announces_an_action` passes it by.
+///
+/// Measured on the recorded last messages of the bench of 2026-12-30 (1,810 hcodex attempts, 34
+/// models): this rule reads 12 of the 181 failed attempts as unfinished, on top of the 32 the
+/// two older shapes read so, and none of the 1,629 attempts that passed. What the model does
+/// once it is told has not been measured.
+///
+/// "I will not change anything else." closes an answer; it announces nothing. The openers are
+/// fewer than for a whole line, and none of the 12 needed the ones left out.
+fn hcodex_last_sentence_announces_an_action(line: &str) -> Option<&str> {
+    let sentence = hcodex_last_sentence(line)?;
+    let lower = sentence.to_lowercase();
+    if lower.contains("let me know") || sentence.ends_with('?') {
+        return None;
+    }
+    // Not "we need to" and "I should": at the end of an answer those are advice to the user
+    // ("The tests pass. We need to restart the server to pick up the change.").
     const OPENERS: &[&str] = &[
         "let me ",
         "let's ",
@@ -237,15 +316,36 @@ pub(super) fn hcodex_line_announces_an_action(line: &str) -> bool {
         "i am going to ",
         "i'm going to ",
         "i need to ",
-        "i should ",
-        "we need to ",
-        "going to ",
     ];
-    // A second clause after the opener ("I'll be honest: ...") carries an answer; a bare
-    // announcement does not.
-    OPENERS.iter().any(|opener| rest.starts_with(opener))
-        && !rest.contains(". ")
-        && !rest.contains(": ")
+    let rest = hcodex_after_lead(&lower);
+    let after_opener = OPENERS
+        .iter()
+        .find_map(|opener| rest.strip_prefix(opener))?;
+    let denied = matches!(
+        after_opener.split_whitespace().next(),
+        Some("not" | "never" | "no")
+    );
+    // "I'll be honest: this is a workaround." carries an answer after the colon.
+    (!denied && !rest.contains(": ")).then_some(sentence)
+}
+
+/// The last sentence of a line that holds more than one: what follows the last `.`, `!` or `?`
+/// that has white space and then a capital letter after it. Emphasis marks around it are left
+/// out.
+fn hcodex_last_sentence(line: &str) -> Option<&str> {
+    let (mut start, mut after_stop, mut gap) = (None, false, false);
+    for (at, c) in line.char_indices() {
+        if c.is_whitespace() {
+            gap = after_stop;
+            continue;
+        }
+        if after_stop && gap && c.is_ascii_uppercase() {
+            start = Some(at);
+        }
+        after_stop = matches!(c, '.' | '!' | '?');
+        gap = false;
+    }
+    start.map(|at| line[at..].trim_matches(|c: char| matches!(c, '*' | '_' | ' ')))
 }
 
 /// Whether the reply that just ended was a proposed plan. Plan mode takes the plan out of the

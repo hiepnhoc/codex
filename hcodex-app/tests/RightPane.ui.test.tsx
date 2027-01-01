@@ -788,6 +788,23 @@ describe("RightPane: Changes", () => {
     });
     expect(seen.diff?.diff).toBe(TURN_DIFF);
   });
+
+  it("does not show the changes of the workspace it has left while those of the new one are read", async () => {
+    const next = deferred<CommandExecResponse>();
+    workspace = (cwd) => (cwd === CWD ? Promise.resolve(exec(GIT_DIFF)) : next.promise);
+    const { show } = setup(panesOf("changes", CHANGES));
+    await settle();
+    expect(screen.getByTestId("diff").textContent).toBe(GIT_DIFF);
+    show({ cwd: "/work/other" });
+    await settle();
+    expect(screen.queryByTestId("diff")).toBeNull();
+    expect(tab("Changes").querySelector(".count")).toBeNull();
+    await act(async () => {
+      next.resolve(exec(TURN_DIFF));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("diff").textContent).toBe(TURN_DIFF);
+  });
 });
 
 describe("RightPane: Files", () => {

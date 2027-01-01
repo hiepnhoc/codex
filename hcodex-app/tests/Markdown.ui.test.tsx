@@ -263,6 +263,16 @@ describe("links", () => {
     expect(open.mock.calls).toEqual([["https://example.com/docs"]]);
   });
 
+  it("opens a link in the system browser on a middle click too, and leaves the other buttons alone", () => {
+    md("[docs](https://example.com/docs)");
+    const click = (button: number) => fireEvent(screen.getByText("docs"), new MouseEvent("auxclick", { bubbles: true, cancelable: true, button }));
+    // Left to the webview, a middle click would load the page in a window of the app.
+    expect(click(1)).toBe(false);
+    expect(open.mock.calls).toEqual([["https://example.com/docs"]]);
+    expect(click(2)).toBe(true);
+    expect(open.mock.calls).toHaveLength(1);
+  });
+
   it("opens a bare address the same way", () => {
     md("go to https://example.com/x now");
     expect(fireEvent.click(screen.getByText("https://example.com/x"))).toBe(false);

@@ -102,6 +102,7 @@ async fn a_command_passes_fails_times_out_or_cannot_start() {
         command: VerifyGateCommand::Shell(command.to_string()),
         max_rounds: None,
         timeout_sec,
+        strict: None,
     };
     assert_eq!(run(&gate("exit 0", None), dir.path()).await, Run::Passed);
     match run(&gate("echo seen && exit 7", None), dir.path()).await {
@@ -124,6 +125,7 @@ async fn a_command_passes_fails_times_out_or_cannot_start() {
         command: VerifyGateCommand::Argv(vec!["no-such-program-hcodex-gate".to_string()]),
         max_rounds: None,
         timeout_sec: None,
+        strict: None,
     };
     assert!(matches!(
         run(&missing, dir.path()).await,
@@ -145,6 +147,7 @@ async fn a_timeout_and_a_dropped_check_stop_what_the_shell_started_too() {
         command: VerifyGateCommand::Shell(line.to_string()),
         max_rounds: None,
         timeout_sec,
+        strict: None,
     };
     let (timed_out, dropped, finished) = (
         tempfile::tempdir().expect("a temp dir"),
@@ -197,7 +200,157 @@ async fn a_mark_changes_with_a_new_file_and_with_new_content_of_a_changed_one() 
     std::fs::write(dir.path().join("new.txt"), "new\n").expect("write");
     let second = workspace_mark(dir.path()).await.expect("a mark");
     assert_ne!(first, second);
-    // Same path, same state letter, other content: the size on disk tells.
+    // Same path, same state letter, other content.
     std::fs::write(dir.path().join("new.txt"), "new and longer\n").expect("write");
     assert_ne!(workspace_mark(dir.path()).await, Some(second));
+}
+
+/// A size and a time of change survive an edit on a file system with a coarse clock, and after a
+/// tool that puts the old time back. The gate must still see the edit.
+#[tokio::test]
+async fn a_mark_changes_with_new_content_of_the_same_size_and_time() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    if git(dir.path(), &["init", "-q"]).await.is_none() {
+        return; // no git on this machine
+    }
+    let file = dir.path().join("answer.txt");
+    std::fs::write(&file, "wrong\n").expect("write");
+    let before = std::fs::metadata(&file).expect("metadata");
+    let first = workspace_mark(dir.path()).await.expect("a mark");
+    std::fs::write(&file, "right\n").expect("write");
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .and_then(|f| f.set_modified(before.modified()?))
+        .expect("the old time back");
+    let after = std::fs::metadata(&file).expect("metadata");
+    assert_eq!(
+        (before.len(), before.modified().ok()),
+        (after.len(), after.modified().ok())
+    );
+    assert_ne!(workspace_mark(dir.path()).await, Some(first));
+}
+
+#[test]
+fn a_file_is_told_by_its_content_until_it_is_too_large_or_the_turn_end_has_read_enough() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let small = dir.path().join("small.txt");
+    std::fs::write(&small, "12345").expect("write");
+    let mut left = HASHED_BYTES_IN_ALL;
+    assert!(matches!(look(&small, &mut left), OnDisk::Content(_)));
+    assert_eq!(left, HASHED_BYTES_IN_ALL - 5);
+    // The turn end has read its share: the file is told by size and time.
+    let mut left = 4;
+    assert!(matches!(look(&small, &mut left), OnDisk::Seen(5, _)));
+    assert_eq!(left, 4);
+    let large = dir.path().join("large.bin");
+    let file = std::fs::File::create(&large).expect("create");
+    file.set_len(HASHED_FILE_BYTES + 1).expect("a long file");
+    drop(file);
+    let mut left = HASHED_BYTES_IN_ALL;
+    assert!(matches!(look(&large, &mut left), OnDisk::Seen(..)));
+    assert_eq!(left, HASHED_BYTES_IN_ALL);
+    assert!(matches!(look(dir.path(), &mut left), OnDisk::Seen(..)));
+    assert_eq!(look(&dir.path().join("missing"), &mut left), OnDisk::Gone);
+}
+
+#[test]
+fn the_kept_end_of_a_stream_is_bounded() {
+    let mut kept = Tail::default();
+    kept.push(b"first\n");
+    assert_eq!(kept.text(), "first\n");
+    for _ in 0..KEPT_BYTES / 4 {
+        kept.push(b"0123456789abcdef");
+    }
+    kept.push(b"\nLAST\n");
+    assert_eq!(kept.bytes.len(), KEPT_BYTES);
+    assert!(kept.text().ends_with("cdef\nLAST\n"));
+    assert!(!kept.text().contains("first"));
+    // One chunk larger than everything that is kept.
+    let mut kept = Tail::default();
+    kept.push(&[b"head".as_slice(), &vec![b'x'; KEPT_BYTES], b"end"].concat());
+    assert_eq!(kept.bytes.len(), KEPT_BYTES);
+    assert!(kept.text().ends_with("xend") && !kept.text().contains("head"));
+}
+
+/// `wait_with_output` held every byte the check printed until it ended.
+#[tokio::test]
+async fn a_check_that_prints_a_great_deal_is_told_by_its_end() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let pad = "x".repeat(100);
+    let line = if cfg!(windows) {
+        format!("(for /L %i in (1,1,3000) do @echo line %i {pad}) & echo LAST & exit 1")
+    } else {
+        format!(
+            "i=0; while [ $i -lt 3000 ]; do echo \"line $i {pad}\"; i=$((i+1)); done; echo LAST; exit 1"
+        )
+    };
+    let gate = VerifyGateToml {
+        command: VerifyGateCommand::Shell(line),
+        max_rounds: None,
+        timeout_sec: Some(120),
+        strict: None,
+    };
+    match run(&gate, dir.path()).await {
+        Run::Failed { code, stdout, .. } => {
+            assert_eq!(code, Some(1));
+            assert!(stdout.len() <= KEPT_BYTES, "{}", stdout.len());
+            assert!(stdout.len() > KEPT_BYTES / 2, "{}", stdout.len());
+            assert!(stdout.trim_end().ends_with("LAST"), "{}", tail(&stdout));
+            assert!(tail(&stdout).starts_with("[...]\nline "), "{}", tail(&stdout));
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+/// A dev server the check started in the background keeps the check's output open. The check
+/// itself has ended, and that is what counts.
+#[tokio::test]
+async fn what_a_finished_check_left_running_does_not_hold_the_turn() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let line = if cfg!(windows) {
+        "start /B ping -n 20 127.0.0.1 >NUL & echo done & exit 1"
+    } else {
+        "sleep 20 & echo done; exit 1"
+    };
+    let gate = VerifyGateToml {
+        command: VerifyGateCommand::Shell(line.to_string()),
+        max_rounds: None,
+        timeout_sec: Some(60),
+        strict: None,
+    };
+    let started = std::time::Instant::now();
+    match run(&gate, dir.path()).await {
+        Run::Failed { code, stdout, .. } => {
+            assert_eq!(code, Some(1));
+            assert_eq!(stdout.trim(), "done");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn an_unverified_ending_is_a_warning_and_an_error_when_strict() {
+    let told = "verify gate: `make check` still fails".to_string();
+    assert_eq!(
+        Checked::unverified(/*strict*/ false, told.clone()),
+        Checked {
+            retry: None,
+            warning: Some(told.clone()),
+            error: None,
+        }
+    );
+    assert_eq!(
+        Checked::unverified(/*strict*/ true, told.clone()),
+        Checked {
+            retry: None,
+            warning: None,
+            error: Some(told),
+        }
+    );
 }

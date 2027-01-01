@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { rpc } from "./lib/rpc";
 import { transport } from "./lib/transport";
-import { askUser } from "./lib/dialog";
+import { askUser, dialogOpen } from "./lib/dialog";
 import { basename, dirname, join, rememberWorkspace, resolveIn, samePath, startFolder } from "./lib/fs";
 import { locateGitBash } from "./lib/git";
 import { loadCatalog, type Catalog } from "./lib/models";
@@ -296,6 +296,9 @@ export default function App() {
   useEffect(() => {
     if (kind !== "code") return;
     const onKey = (e: KeyboardEvent) => {
+      // This listener hears a key before the question does (it captures, on the window), so the
+      // question cannot keep the key to itself: a pane must not open behind it.
+      if (dialogOpen()) return;
       const hit = paneForKey(e, isWindows);
       if (!hit) return;
       e.preventDefault();

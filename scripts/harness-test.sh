@@ -14,4 +14,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ $# -gt 0 && "$1" != -* ]]; then
   HCODEX_BIN="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; export HCODEX_BIN; shift
 fi
-exec python3 "$HERE/harness-tests/run.py" "$@"
+# `python3` on Windows can be the Microsoft Store stub that only prints an install hint.
+PY=python3
+if ! { command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; }; then PY=python; fi
+exec "$PY" "$HERE/harness-tests/run.py" "$@"

@@ -880,6 +880,7 @@ pub(crate) async fn run_turn(
 
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
+                    hcodex_tool_called,
                     worker_self_stop,
                     mailbox_preempted,
                     last_agent_message: sampling_request_last_agent_message,
@@ -900,9 +901,14 @@ pub(crate) async fn run_turn(
                     stop_ran: false,
                 };
                 if model_needs_follow_up {
-                    hcodex_saw_tool_calls = true;
                     hcodex_nudges.went_on();
-                    hcodex_verify.tools_ran();
+                    // A steer or mail in the middle of a chat answer is no tool call: the turn
+                    // keeps the narrow rule of a turn without one, and the gate has nothing to
+                    // check.
+                    if hcodex_tool_called {
+                        hcodex_saw_tool_calls = true;
+                        hcodex_verify.tools_ran();
+                    }
                 } else if !worker_self_stop
                     && !mailbox_preempted
                     && hcodex_nudges.has_room()
@@ -934,6 +940,15 @@ pub(crate) async fn run_turn(
                     if let Some(message) = checked.warning {
                         sess.send_event(&turn_context, EventMsg::Warning(WarningEvent { message }))
                             .await;
+                    }
+                    // `strict = true`: the turn did not succeed, and `hcodex exec` exits non-zero.
+                    if let Some(message) = checked.error {
+                        let event = EventMsg::Error(ErrorEvent {
+                            message,
+                            codex_error_info: None,
+                            misalignment: None,
+                        });
+                        sess.send_event(&turn_context, event).await;
                     }
                     if let Some(text) = checked.retry {
                         hcodex_pending_nudge.push(hcodex_verify_gate::hcodex_verify_entry(text));
@@ -2557,6 +2572,7 @@ async fn run_sampling_request(
                 SamplingRequestResult {
                     lineage: None,
                     needs_follow_up: true,
+                    hcodex_tool_called: false,
                     worker_self_stop: false,
                     mailbox_preempted: draining_for_mailbox,
                     last_agent_message: AssistantMessages::default(),
@@ -2700,6 +2716,9 @@ impl AssistantMessages {
 struct SamplingRequestResult {
     lineage: Option<SampleResult>,
     needs_follow_up: bool,
+    /// hcodex: the response held a tool call. `needs_follow_up` is also set by a steer, by mail
+    /// and by a provider that says the turn is not over, none of which is the model at work.
+    hcodex_tool_called: bool,
     worker_self_stop: bool,
     /// Queued mail interrupted sampling and must be drained before the next request.
     mailbox_preempted: bool,
@@ -3518,6 +3537,7 @@ async fn try_run_sampling_request(
     let mut in_flight = FuturesOrdered::new();
     let mut response_work = ResponseWork::default();
     let mut needs_follow_up = false;
+    let mut hcodex_tool_called = false;
     let mut last_agent_message = AssistantMessages::default();
     let mut active_item = None;
     let mut active_tool_argument_diff_consumer: Option<(
@@ -3571,6 +3591,7 @@ async fn try_run_sampling_request(
             break Ok(SamplingRequestResult {
                 lineage,
                 needs_follow_up,
+                hcodex_tool_called,
                 worker_self_stop: false,
                 mailbox_preempted,
                 last_agent_message,
@@ -3652,6 +3673,7 @@ async fn try_run_sampling_request(
                 break Ok(SamplingRequestResult {
                     lineage: None,
                     needs_follow_up: true,
+                    hcodex_tool_called,
                     worker_self_stop: false,
                     mailbox_preempted: *draining_for_mailbox,
                     last_agent_message,
@@ -3683,6 +3705,7 @@ async fn try_run_sampling_request(
                     break Ok(SamplingRequestResult {
                         lineage: None,
                         needs_follow_up: true,
+                        hcodex_tool_called,
                         worker_self_stop: false,
                         mailbox_preempted: true,
                         last_agent_message,
@@ -3873,6 +3896,8 @@ async fn try_run_sampling_request(
                     last_agent_message.record(agent_message);
                 }
                 needs_follow_up |= output_result.needs_follow_up;
+                // hcodex: an item asks for a follow-up when it is a tool call, run or refused.
+                hcodex_tool_called |= output_result.needs_follow_up;
                 // Hosts can keep the current response intact and deliver mail before the next
                 // model request instead of cutting off its remaining tool calls.
                 if preempt_for_mailbox_mail
@@ -4149,6 +4174,7 @@ async fn try_run_sampling_request(
                     break Ok(SamplingRequestResult {
                         lineage: None,
                         needs_follow_up: true,
+                        hcodex_tool_called,
                         worker_self_stop: false,
                         mailbox_preempted: *draining_for_mailbox,
                         last_agent_message,

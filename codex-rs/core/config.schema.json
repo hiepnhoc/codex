@@ -8528,6 +8528,11 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "strict": {
+          "default": null,
+          "description": "What a check that still fails after the last round, cannot start or runs out of time means for the turn. Default false: the user reads a warning and the turn ends as a success. True: it ends with an error, so `hcodex exec` exits non-zero.",
+          "type": "boolean"
+        },
         "timeout_sec": {
           "default": null,
           "description": "Seconds the command may run before it is stopped. Default 300.",

@@ -395,6 +395,17 @@ describe("items", () => {
     expect(c.stream).toBe("a.txt\n");
   });
 
+  it("collect the summary of thinking while it is written, each part after the first on a line of its own", () => {
+    emit("item/started", { threadId: "t1", item: { type: "reasoning", id: "r1", summary: [], content: [] } });
+    emit("item/reasoning/summaryPartAdded", { threadId: "t1", itemId: "r1", summaryIndex: 0 });
+    emit("item/reasoning/summaryTextDelta", { threadId: "t1", itemId: "r1", delta: "Reading ", summaryIndex: 0 });
+    emit("item/reasoning/summaryTextDelta", { threadId: "t1", itemId: "r1", delta: "the store", summaryIndex: 0 });
+    emit("item/reasoning/summaryPartAdded", { threadId: "t1", itemId: "r1", summaryIndex: 1 });
+    emit("item/reasoning/summaryTextDelta", { threadId: "t1", itemId: "r1", delta: "Then the tests", summaryIndex: 1 });
+    emit("item/reasoning/summaryTextDelta", { threadId: "t1", itemId: "nobody", delta: "lost", summaryIndex: 0 });
+    expect(read(() => store.useItems("t1"))[0].stream).toBe("Reading the store\nThen the tests");
+  });
+
   it("keep the streamed text when the item completes", () => {
     emit("item/started", { threadId: "t1", item: command("c1", "ls") });
     emit("item/commandExecution/outputDelta", { threadId: "t1", itemId: "c1", delta: "a.txt\n" });
@@ -598,6 +609,23 @@ describe("approvals", () => {
     emit("serverRequest/resolved", { threadId: "main", requestId: 1 });
     expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["2"]);
     await expect(Promise.race([first, Promise.resolve("no answer")])).resolves.toBe("no answer");
+  });
+
+  it("stay one card, in its place, when the server asks the same question again, and answer the later asking", async () => {
+    // What the server does when a thread that waits for an answer is opened again.
+    const first = ask("item/commandExecution/requestApproval", { threadId: "main", command: "ls" }, 7);
+    void ask("item/fileChange/requestApproval", { threadId: "main" }, 8);
+    const again = ask("item/commandExecution/requestApproval", { threadId: "main", command: "ls -la" }, 7);
+    const cards = read(() => store.useApprovals("main"));
+    expect(cards.map((a) => [a.key, (a.params as { command?: string }).command])).toEqual([
+      ["7", "ls -la"],
+      ["8", undefined],
+    ]);
+
+    cards[0].resolve("accept");
+    await expect(again).resolves.toEqual({ decision: "accept" });
+    await expect(Promise.race([first, Promise.resolve("no answer")])).resolves.toBe("no answer");
+    expect(read(() => store.useApprovals("main")).map((a) => a.key)).toEqual(["8"]);
   });
 
   it("stay when the request the server took back is not one of theirs", () => {

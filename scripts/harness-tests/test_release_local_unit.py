@@ -154,6 +154,12 @@ class ReleaseLocal(unittest.TestCase):
         self.assertEqual(other.returncode, 1)
         self.assertIn("says 'hcodex-cli 9.9.9', not 9.9.8", other.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.out, "9.9.8", MAC)))
+        # The version is a word of what the binary says: 9.9.91 and 19.9.9 are not 9.9.9.
+        for longer in ("9.9.91", "19.9.9"):
+            near = self.run_script("build", "9.9.9", "--from-dir", self.binaries(longer), "--no-verify", HCODEX_RELEASE_DIR=os.path.join(self.box, "near").replace("\\", "/"))
+            self.assertEqual(near.returncode, 1, near.stdout + near.stderr)
+            self.assertIn(f"says 'hcodex-cli {longer}', not 9.9.9", near.stderr)
+        built = self.binaries("9.9.9")
 
         os.remove(os.path.join(built, "codex-code-mode-host"))
         missing = self.run_script("build", "9.9.9", "--from-dir", built, "--no-verify")

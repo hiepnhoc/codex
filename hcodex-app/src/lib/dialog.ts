@@ -37,6 +37,11 @@ export function askUser(question: DialogQuestion): Promise<string | null> {
   });
 }
 
+/** Whether a question is on screen: what is behind it takes no shortcut until it is answered. */
+export function dialogOpen(): boolean {
+  return waiting.length > 0;
+}
+
 /** The question on screen, or null. */
 export function useDialog(): OpenDialog | null {
   return useSyncExternalStore(

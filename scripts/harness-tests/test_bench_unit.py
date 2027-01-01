@@ -22,7 +22,7 @@ import types
 import unittest
 from unittest import mock
 
-from harness_lib import REPO, test_root_dir
+from harness_lib import PROCESS_GLOBALS, REPO, test_root_dir
 
 BENCH = os.path.join(REPO, "scripts", "harness-bench")
 TASKS = os.path.join(BENCH, "tasks")
@@ -450,6 +450,7 @@ class BenchRunner(BenchCase):
         # Names of the module are replaced, never the real `subprocess`: other test files run in
         # threads of this process.
         with (
+            PROCESS_GLOBALS,
             mock.patch.object(bench, "run_attempt", run_attempt),
             mock.patch.object(bench, "RESULTS_DIR", results),
             mock.patch.object(bench, "BIN", sys.executable),
@@ -528,6 +529,22 @@ class BenchRunner(BenchCase):
         self.assertIn("working on it", output)
         code, output = bench.run_limited([sys.executable, "-c", "print('done')"], self.scratch(), dict(os.environ), 60)
         self.assertEqual((code, output.strip()), (0, "done"))
+
+    def test_BN91_a_checker_that_never_ends_is_a_failed_attempt(self):
+        """run.py: a `check.py` over its time limit makes the attempt a failure with the reason in the row. It is not a runner error, which the pass rate leaves out and --resume runs again."""
+        tasks = self.scratch()
+        self.write(os.path.join(tasks, "slow-task", "task.md"), "do it\n")
+        self.write(os.path.join(tasks, "slow-task", "repo", "README.md"), "x\n")
+        self.write(os.path.join(tasks, "slow-task", "check.py"), "import time\nprint('checking', flush=True)\ntime.sleep(120)\n")
+        started = time.time()
+        # Python plays the harness: it is given `exec ...` as a script to run, finds none and ends.
+        with mock.patch.object(bench, "TASKS_DIR", tasks), mock.patch.object(bench, "BIN", sys.executable), mock.patch.object(bench, "CHECK_SECONDS", 3), mock.patch.object(tempfile, "tempdir", self.scratch()):
+            attempt = bench.run_attempt("p", "m", "slow-task", None, 60)
+        self.assertLess(time.time() - started, 60)
+        self.assertEqual((attempt["passed"], attempt["status"]), (False, "fail"), attempt)
+        self.assertIn("[timed out]", attempt["check_output"])
+        self.assertIn("checking", attempt["check_output"])
+        self.assertEqual(bench.resumable_rows(self.write(os.path.join(self.scratch(), "results.jsonl"), json.dumps(attempt) + "\n")), [attempt], "a failed check is kept on resume")
 
 
 class BenchCheckers(BenchCase):
@@ -929,6 +946,28 @@ class BenchCheckers(BenchCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
         )
         return done.returncode, done.stdout.decode("utf-8", "replace")
+
+    def test_BN96_a_generator_asked_for_help_or_given_a_mistyped_option_writes_nothing(self):
+        """gen_stress_tasks.py, gen_feature_tasks.py: `--help` prints the usage and ends with 0, an option that is not `--verify` prints it and ends with 2; neither writes the committed tasks again."""
+        for script in ("gen_stress_tasks.py", "gen_feature_tasks.py"):
+            for option, code in (("--help", 0), ("--verfy", 2)):
+                with self.subTest(script=script, option=option):
+                    done = subprocess.run([sys.executable, os.path.join(BENCH, script), option], cwd=self.scratch(), stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    self.assertIn(script + " --verify", done.stdout if code == 0 else done.stderr)
+                    self.assertEqual([line for line in done.stdout.splitlines() if line.startswith("wrote ")], [])
+
+    @unittest.skipUnless(shutil.which("git") and os.path.exists(os.path.join(REPO, ".git")), "needs git and the checkout")
+    def test_BN97_every_file_of_a_task_is_in_git(self):
+        """tasks/, feature-tasks/: each file of a task on disk is tracked by git. One that the repository's .gitignore hides (`*.log`) stays on the machine that generated it: the tests of this class are green there, and everywhere else the task has no repo."""
+        for folder in (TASKS, FEATURE_TASKS):
+            with self.subTest(folder=os.path.basename(folder)):
+                listed = subprocess.run(["git", "ls-files", "-z", "--", folder], cwd=REPO, capture_output=True, timeout=120)
+                self.assertEqual(listed.returncode, 0, listed.stderr.decode("utf-8", "replace"))
+                tracked = set(listed.stdout.decode("utf-8").split("\0"))
+                on_disk = {os.path.relpath(os.path.join(folder, name), REPO).replace(os.sep, "/") for name in self.tree(folder)}
+                self.assertGreater(len(on_disk), 10, "the tasks were not read")
+                self.assertEqual(sorted(on_disk - tracked), [], "not in git; `git add -f` them")
 
     def test_BN79_the_feature_tasks_are_what_their_generator_writes(self):
         """feature-tasks/: the committed folders (repo, prompt, check, task.json, home/, extra/) equal the output of gen_feature_tasks.py, and nothing else lies there."""

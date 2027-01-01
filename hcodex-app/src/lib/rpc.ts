@@ -47,7 +47,14 @@ export class CodexRpc {
     return transport.start({
       onLine: (line) => this.onLine(line),
       onLog: (line) => this.logHandlers.forEach((h) => h(line)),
-      onExit: () => this.exitHandlers.forEach((h) => h()),
+      onExit: () => {
+        // Nothing will answer what is still waited for: each request ends with an error its
+        // caller can show, and not with a promise that stays open for good.
+        const waiting = [...this.pending.values()];
+        this.pending.clear();
+        for (const p of waiting) p.reject(new Error(`${p.method}: app-server exited before it answered`));
+        this.exitHandlers.forEach((h) => h());
+      },
     });
   }
 

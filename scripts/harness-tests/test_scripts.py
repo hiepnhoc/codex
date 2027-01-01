@@ -246,6 +246,16 @@ class Scripts(HarnessTest):
                     package = re.search(r'(?m)^name = "([^"]+)"', f.read()).group(1)
                 self.assertIn(package, packages, f"{package} is in no group of harness-unit-groups.txt")
 
+    def test_SC23_a_test_id_names_one_test(self):
+        """Each id of this suite (`RQ22`, `VG03`) is the name of one test: two tests under one id read as one line in a report and in the docs, and `-k` cannot tell them apart."""
+        seen: dict[str, list[str]] = {}
+        for path in sorted(glob.glob(os.path.join(SCRIPTS, "harness-tests", "test_*.py"))):
+            with open(path, encoding="utf-8") as f:
+                for name in re.findall(r"(?m)^\s+def test_([A-Z]{2}\d+)_", f.read()):
+                    seen.setdefault(name, []).append(os.path.basename(path))
+        self.assertGreater(len(seen), 300, "the tests were not read")
+        self.assertEqual({name: files for name, files in seen.items() if len(files) > 1}, {})
+
     def test_SC22_every_filter_of_a_rust_group_names_a_test(self):
         """Each word after `--` in scripts/harness-unit-groups.txt is part of the name, or of the module, of a test in that group's crates: cargo is just as green when a filter matches nothing, so a misspelt or renamed one never runs."""
         files, folders = rust_tree()

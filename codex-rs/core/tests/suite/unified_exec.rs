@@ -829,7 +829,7 @@ async fn unified_exec_rejects_justification_without_sandbox_permissions() -> Res
         .expect("rejected tool call should include model-visible text");
     assert_eq!(
         output,
-        "`justification` requires an explicit `sandbox_permissions`; use `sandbox_permissions: \"require_escalated\"` for unsandboxed execution, or omit `justification`."
+        "`justification` is only for a command that asks for escalated permissions. Send the same command again without `justification`. (Only if it has to run outside the sandbox: add `sandbox_permissions: \"require_escalated\"`, which the user may have to approve.)"
     );
 
     Ok(())

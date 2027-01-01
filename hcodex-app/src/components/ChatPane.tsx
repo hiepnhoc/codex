@@ -631,9 +631,10 @@ function ItemView({ ui, time, onOpenFile, onOpenAgent }: ItemProps) {
       );
     }
     case "reasoning": {
-      if (!item.summary.length) return null;
+      // While the agent is thinking there is no summary yet: what has streamed of it is shown.
+      if (!item.summary.length && !stream.trim()) return null;
       // The summary's first line says what the agent was thinking about; the rest opens on click.
-      const text = item.summary.join("\n").replace(/\*\*/g, "").trim();
+      const text = (item.summary.length ? item.summary.join("\n") : stream).replace(/\*\*/g, "").trim();
       const first = text.split("\n").find((l) => l.trim()) ?? "";
       const title = first.length > 120 ? `${first.slice(0, 120)}…` : first || "Thought";
       return (

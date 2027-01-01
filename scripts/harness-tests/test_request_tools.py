@@ -25,6 +25,7 @@ and recover from their own tool-call mistakes.
   tool step: its context use and the turn's elapsed time.
 """
 
+import json
 import os
 import sys
 import unittest
@@ -316,9 +317,39 @@ class RequestTools(HarnessTest):
         self.assertNotIn("DSML", result.output)
         turns = provider.turns()
         self.assertEqual(len(turns), 2, "the call the model meant to make never came, so it is asked once to make it")
-        reminders = [t for t in user_texts(turns[1]) if t.startswith("[hcodex] Your reply said")]
+        reminders = [t for t in user_texts(turns[1]) if t.startswith("[hcodex] Your last reply said")]
         self.assertEqual(len(reminders), 1, user_texts(turns[1]))
         self.assertIn('"I will look at the folder first."', reminders[0])
+
+    def test_RQ31_a_tool_of_another_harness_is_sent_to_the_one_here_that_does_the_job(self):
+        """`read_file` and `write_file` do not exist here. The answer keeps its first line ("unsupported call: read_file") and adds which tool of this session reads or writes a file; a name that means nothing gets the first line alone."""
+        replies = [
+            _stream([{"type": "function_call", "call_id": "r-1", "name": "read_file", "arguments": json.dumps({"path": "a.txt"})}]),
+            _stream([{"type": "function_call", "call_id": "w-1", "name": "write_file", "arguments": json.dumps({"path": "a.txt", "content": "x"})}]),
+            _stream([{"type": "function_call", "call_id": "n-1", "name": "frobnicate", "arguments": "{}"}]),
+            say("understood"),
+        ]
+        provider, sandbox = self.single(replies=replies)
+        result = sandbox.exec("read a.txt", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 4, result.output[-800:])
+        read = output_for(turns[1], "r-1") or ""
+        self.assertTrue(read.startswith("unsupported call: read_file\n"), read)
+        self.assertIn("There is no `read_file` tool in this session. To read a file, run a command with `exec_command`", read)
+        written = output_for(turns[2], "w-1") or ""
+        self.assertIn("To create or change a file, call `apply_patch`.", written)
+        self.assertEqual((output_for(turns[3], "n-1") or "").strip(), "unsupported call: frobnicate")
+
+    def test_RQ32_a_justification_without_a_permission_request_is_told_to_drop_it(self):
+        """`justification` with no `sandbox_permissions` is refused, and the refusal's first advice is to send the command again without it (it used to open with `require_escalated`, which is refused in turn when the session cannot ask)."""
+        args = {"cmd": "echo hi", "justification": "need to look"}
+        replies = [_stream([{"type": "function_call", "call_id": "j-1", "name": "exec_command", "arguments": json.dumps(args)}]), say("ok")]
+        provider, sandbox = self.single(replies=replies)
+        result = sandbox.exec("say hi", "--dangerously-bypass-approvals-and-sandbox")
+        turns = provider.turns()
+        self.assertEqual(len(turns), 2, result.output[-800:])
+        told = output_for(turns[1], "j-1") or ""
+        self.assertTrue(told.startswith("`justification` is only for a command that asks for escalated permissions. Send the same command again without `justification`."), told)
 
     def test_RQ12_malformed_tool_arguments_get_an_error_the_model_can_act_on(self):
         """Arguments that are not JSON produce a tool error back to the model, and the turn continues to the answer."""

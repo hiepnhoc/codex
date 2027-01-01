@@ -13,6 +13,9 @@ use codex_protocol::models::input_text;
 /// How every nudge starts, the ones in rollouts of older builds included. Longer than the
 /// `[hcodex]` tag alone, so that a user who writes about hcodex is still the user.
 const OPENING: &str = "[hcodex] Your last reply ";
+/// How the reminder for a promise with no tool call started in builds of 2026-12-31 and
+/// 2027-01-01, which recognised it nowhere.
+const PROMISE_OPENING_BEFORE: &str = "[hcodex] Your reply said \"";
 
 pub(crate) struct HcodexNudge {
     pub(crate) text: String,
@@ -57,7 +60,8 @@ impl ContextualUserFragment for HcodexNudge {
     }
 
     fn matches_text(text: &str) -> bool {
-        text.trim_start().starts_with(OPENING)
+        let text = text.trim_start();
+        text.starts_with(OPENING) || text.starts_with(PROMISE_OPENING_BEFORE)
     }
 
     fn body(&self) -> ContentItem {

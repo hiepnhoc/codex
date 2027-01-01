@@ -1926,6 +1926,16 @@ describe("transcript: reasoning", () => {
     expect(row()!.querySelector('[data-icon="spark"]')).not.toBeNull();
   });
 
+  it("shows thinking while it is still written, from what has streamed of its summary, then the finished summary", () => {
+    itemStarted(reasoning("r1"));
+    expect(row()).toBeNull();
+    emit("item/reasoning/summaryTextDelta", { threadId: ROOT, turnId: "turn-1", itemId: "r1", delta: "**Reading the store**\n\nI need", summaryIndex: 0 });
+    expect(row()!.querySelector(".title")!.textContent).toBe("Reading the store");
+    expect(row()!.querySelector(".act-body")!.textContent).toBe("Reading the store\n\nI need");
+    itemCompleted(reasoning("r1", "**Reading the store**\n\nI need to see how it is wired."));
+    expect(row()!.querySelector(".act-body")!.textContent).toBe("Reading the store\n\nI need to see how it is wired.");
+  });
+
   it("joins the parts of a summary, one per line", () => {
     itemCompleted(reasoning("r1", "First part", "Second part"));
     expect(row()!.querySelector(".title")!.textContent).toBe("First part");

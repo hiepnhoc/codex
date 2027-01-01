@@ -78,16 +78,18 @@ function useWorkspaceVersion(cwd: string, enabled: boolean): number {
 
 /** The workspace's uncommitted changes, read again when a turn finishes or a file changes. */
 function useWorkspaceDiff(cwd: string, enabled: boolean, refreshKey: number, version: number): WorkspaceDiff | null {
-  const [diff, setDiff] = useState<WorkspaceDiff | null>(null);
+  // Kept with the folder it was read in: after a change of workspace the old folder's changes
+  // are not shown as the new one's while the new ones are read, or when they are not read at all.
+  const [held, setHeld] = useState<{ cwd: string; diff: WorkspaceDiff } | null>(null);
   useEffect(() => {
     if (!enabled || !cwd) return;
     let live = true;
-    workspaceDiff(cwd).then((d) => live && setDiff(d));
+    workspaceDiff(cwd).then((diff) => live && setHeld({ cwd, diff }));
     return () => {
       live = false;
     };
   }, [cwd, enabled, refreshKey, version]);
-  return diff;
+  return held && held.cwd === cwd ? held.diff : null;
 }
 
 /** The panes that can be opened, as a list: the "+" menu, and the whole pane when no tab is open. */

@@ -29,6 +29,8 @@ import type { ItemStartedNotification } from "../protocol/v2/ItemStartedNotifica
 import type { ItemCompletedNotification } from "../protocol/v2/ItemCompletedNotification";
 import type { AgentMessageDeltaNotification } from "../protocol/v2/AgentMessageDeltaNotification";
 import type { CommandExecutionOutputDeltaNotification } from "../protocol/v2/CommandExecutionOutputDeltaNotification";
+import type { ReasoningSummaryPartAddedNotification } from "../protocol/v2/ReasoningSummaryPartAddedNotification";
+import type { ReasoningSummaryTextDeltaNotification } from "../protocol/v2/ReasoningSummaryTextDeltaNotification";
 import type { TurnStartedNotification } from "../protocol/v2/TurnStartedNotification";
 import type { TurnPlanUpdatedNotification } from "../protocol/v2/TurnPlanUpdatedNotification";
 import type { TurnPlanStep } from "../protocol/v2/TurnPlanStep";
@@ -727,6 +729,18 @@ export function wireStore() {
     const { threadId, turnId, itemId, delta } = p as CommandExecutionOutputDeltaNotification;
     appendStream(threadId, turnId ?? "", itemId, delta);
   });
+  // Thinking is drawn while it arrives, from its summary as that is written; the finished item
+  // brings the same text again as `summary`. A part after the first begins on a line of its
+  // own, the way the parts of the finished summary are joined.
+  rpc.onNotification("item/reasoning/summaryPartAdded", (p) => {
+    const { threadId, turnId, itemId, summaryIndex } = p as ReasoningSummaryPartAddedNotification;
+    if (summaryIndex > 0) appendStream(threadId, turnId ?? "", itemId, "\n");
+  });
+  rpc.onNotification("item/reasoning/summaryTextDelta", (p) => {
+    const { threadId, turnId, itemId, delta } = p as ReasoningSummaryTextDeltaNotification;
+    clearRetry(threadId);
+    appendStream(threadId, turnId ?? "", itemId, delta);
+  });
 
   // The server takes a question back when its turn ends or is stopped, and says so. The card
   // then goes without an answer: there is nobody left to hear one.
@@ -749,7 +763,11 @@ export function wireStore() {
           resolve(typeof answer === "string" ? { decision: answer } : answer);
         },
       } as Approval;
-      set({ approvals: [...state.approvals, approval] });
+      // The server asks again, under the same id, when a thread that waits for an answer is
+      // opened again. It stays one card, in its place, and the answer goes to the later asking.
+      const again = state.approvals.some((a) => a.key === key);
+      set({ approvals: again ? state.approvals.map((a) => (a.key === key ? approval : a)) : [...state.approvals, approval] });
+      if (again) return;
       const root = rootOf(state.threads, approval.threadId);
       tell("question", state.threads[root] ? root : null, asksFor(kind, params));
     });

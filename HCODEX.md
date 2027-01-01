@@ -682,8 +682,8 @@ binary 24/12, đọc lại từ file rollout):
 | `The sub-agent is still running. Since 40 seconds have likely already passed, let me check if it's completed its task by sending it a follow-up message.` | Câu báo việc nằm **giữa dòng**. `hcodex_line_announces_an_action` chỉ nhận dòng **mở đầu** bằng "let me / I'll…", và loại dòng có `. ` ở giữa |
 | `I'll spawn a third sub-agent as requested.` (reply đầu tiên của turn, hai turn liền) | Turn đó chưa có tool call nào, mà nudge chỉ xét **sau ít nhất một tool call** (để một câu chat "I'll keep that in mind." không bị nhắc) |
 
-Kiểu thứ nhất chưa sửa: nới điều kiện dễ nhắc nhầm một câu trả lời thật, cần bench trước. Kiểu
-thứ hai đã sửa ngày 31/12/2026, xem mục dưới.
+Kiểu thứ hai sửa ngày 31/12/2026. Kiểu thứ nhất sửa ngày 01/01/2027, sau khi đo trên các câu trả
+lời đã ghi của bench 30/12. Xem hai mục dưới.
 
 ### Lượt mở đầu bằng một lời hứa rồi dừng (31/12/2026)
 
@@ -696,8 +696,8 @@ tới vì lượt chưa có tool call.
 
 | Hành vi | Ở đâu |
 |---|---|
-| Lượt **chưa có tool call nào**, reply không kèm tool call và có một câu **mở đầu** ở ngôi thứ nhất, thì tương lai hoặc đang làm, và trong 4 từ kế có một động từ làm việc (`I'll / I will / I'm going to / let me` + create, write, run, check, spawn…; `tao/tôi/mình/em sẽ`, `để tao…`, `tao đang…`, `tao … ngay` + tạo, ghi, viết, sửa, chạy, kiểm, đọc…) thì hcodex gửi thêm một request: `[hcodex] Your reply said "…" but made no tool call, so nothing has been done. Do it now with tool calls. If there is nothing to do, say so in one line.` | `core/src/session/hcodex_nudge.rs`: `hcodex_nudge_for_reply`, `hcodex_promise_without_a_start` |
-| Không nhắc khi: reply dài hơn 600 ký tự, kết thúc bằng `?`, có lời mời ("if you want", "let me know", "nếu mày muốn", "nếu cần"…), đang ở Plan mode, hoặc lượt đã được nhắc một lần. **Mỗi lượt tối đa một lần**: model hứa lần hai thì lượt kết thúc như cũ | `HcodexNudgeBudget::untouched` |
+| Lượt **chưa có tool call nào**, reply không kèm tool call và có một câu **mở đầu** ở ngôi thứ nhất, thì tương lai hoặc đang làm, và trong 4 từ kế có một động từ làm việc (`I'll / I will / I'm going to / let me` + create, write, run, check, spawn…; `tao/tôi/mình/em sẽ`, `để tao…`, `tao đang…`, `tao … ngay` + tạo, ghi, viết, sửa, chạy, kiểm, đọc…) thì hcodex gửi thêm một request: `[hcodex] Your last reply said "…" but made no tool call, so nothing has been done. Do it now with tool calls. If you are waiting for the user's answer, or there is nothing to do, say so in one line.` | `core/src/session/hcodex_nudge.rs`: `hcodex_nudge_for_reply`, `hcodex_promise_without_a_start` |
+| Không nhắc khi: reply dài hơn 600 ký tự, kết thúc bằng `?`, có lời mời ("let me know", "nếu mày muốn", "nếu cần"…) hoặc cụm cho thấy đang chờ người dùng ("once you confirm", "if you approve", "khi mày đồng ý"…, xem mục dưới), đang ở Plan mode, hoặc lượt đã được nhắc một lần. **Mỗi lượt tối đa một lần**: model hứa lần hai thì lượt kết thúc như cũ | `HcodexNudgeBudget::untouched` |
 | Cùng cờ và cùng phạm vi với nudge cũ: `[features] hcodex_unfinished_turn_nudge = false` để tắt, chỉ với provider không phải OpenAI | `turn.rs` |
 
 Giá phải trả: một câu chat kiểu "I'll check that next time." bị nhắc nhầm thì tốn thêm một request
@@ -705,6 +705,47 @@ và model trả lời lại một dòng. Test: `hcodex_nudge_tests.rs` (`promise
 gồm đúng các câu của phiên trên) và `core/tests/suite/hcodex_nudge.rs`
 (`hcodex_a_first_reply_that_only_promises_work_is_reminded_once`). **Chưa đo bằng bench và chưa
 thử với model thật.**
+
+### Câu báo việc ở cuối dòng, lời hứa đang chờ người dùng, và hai chỗ sửa quanh nudge (01/01/2027)
+
+**Đo trước khi nới.** Bench 30/12 ghi lại câu trả lời cuối của 1.810 lượt hcodex (181 rớt, 1.629
+qua). Chấm lại hai quy tắc trên đúng các câu đó, không gọi model:
+
+| Quy tắc | Trúng lượt rớt | Trúng lượt qua |
+|---|---|---|
+| Đang có: reply rỗng | 25 | 6 |
+| Đang có: dòng cuối báo việc | 7 | 3 |
+| Mới: **câu cuối** của dòng cuối báo việc | 12 | 0 |
+
+Quy tắc mới (`hcodex_last_sentence_announces_an_action`): lấy câu cuối của dòng cuối (sau `.`, `!`
+hoặc `?`, một khoảng trắng và một chữ hoa), câu đó mở đầu bằng `let me`, `let's`, `I'll`, `I will`,
+`I am going to`, `I'm going to` hoặc `I need to`. Không tính: "let me know", câu hỏi, câu phủ định
+ngay sau phần mở đầu ("I will not change anything else."), và câu có `: ` (có mệnh đề sau). Vẫn
+chỉ xét sau ít nhất một tool call và dùng chung ngân sách 5 lần liên tiếp, 30 lần một lượt. Lời nhắc
+trích đúng câu đó. Đây là kiểu rớt thứ nhất trong bảng ngày 25/12 ở trên.
+
+Con số 12 và 0 nói quy tắc trúng đúng chỗ trên dữ liệu đã ghi. Nó **chưa** nói nhắc xong thì lượt có
+qua bài hay không: việc đó cần chạy model thật.
+
+**Lời hứa đang chờ người dùng thì không nhắc.** "I'll create the file once you confirm." là model
+đang đợi, không phải bỏ dở. Danh sách lời mời (`HCODEX_OFFERS`) thêm các cụm **có nhắc tới người
+dùng**: `once you`, `after you`, `when you`, `as soon as you`, `until you`, `if you`, `you confirm`,
+`your confirmation`, `you approve`, `your approval`, `your permission`, `your go-ahead`,
+`your answer`, và tiếng Việt `khi mày/bạn/anh`, `mày/bạn/anh xác nhận|đồng ý|cho phép`,
+`chờ|đợi mày/bạn/anh`. Từ trần như "confirm" hay "sau khi" không nằm trong danh sách: "I'll run the
+tests to confirm the fix." và "Tao sẽ chạy test sau khi sửa file." vẫn được nhắc. Lời nhắc cũng nói
+rõ lối ra: đang chờ người dùng thì trả lời một dòng.
+
+**Hai chỗ sửa:**
+
+| Lỗi | Sửa |
+|---|---|
+| Lời nhắc của quy tắc lời hứa mở đầu bằng `[hcodex] Your reply said "`, trong khi một tin được nhận là của harness nhờ phần mở đầu `[hcodex] Your last reply ` (`core/src/context/hcodex_nudge.rs`). Sau khi nén lịch sử hoặc mở lại phiên, tin đó bị tính là lời người dùng | Lời nhắc mở đầu như mọi lời nhắc khác. Phần mở đầu cũ vẫn được nhận, cho các phiên ghi bằng bản build ngày 31/12 và 01/01. Test `every_reminder_opens_the_way_a_harness_note_is_recognised` đỏ nếu một lời nhắc mới mở đầu khác đi |
+| Điều kiện "lượt đã có tool call" (cho nudge và cho cổng kiểm tra) bật theo `needs_follow_up` của vòng lặp. Cờ đó cũng bật khi có tin steer hay thư của agent khác đang chờ, hoặc provider trả `end_turn = false`: một lượt chỉ chat vẫn bị coi là đã dùng tool | `SamplingRequestResult.hcodex_tool_called` chỉ bật khi response có một item cần chạy tiếp (một tool call). `turn.rs` dùng nó cho cả hai |
+
+Test: `hcodex_nudge_tests.rs` (`an_announcement_at_the_end_of_a_line_is_unfinished_too`,
+`a_last_sentence_that_closes_the_answer_is_left_alone`, các câu chờ người dùng trong nhóm
+`promise_without_a_start`), `context/hcodex_nudge_tests.rs`, suite `RQ11`.
 
 ## Cổng kiểm tra: lệnh test của dự án có tiếng nói trước khi lượt kết thúc (28/12/2026)
 
@@ -719,6 +760,7 @@ command = "npm test && npm run lint"        # một chuỗi: chạy qua shell (s
 # command = ["python3", "-m", "pytest", "-q"]   # một danh sách: chương trình và tham số, chạy thẳng
 max_rounds = 2      # số lần đưa lỗi lại cho model trong một lượt (mặc định 2)
 timeout_sec = 300   # quá giờ thì dừng lệnh (mặc định 300)
+strict = false      # true: kết thúc mà chưa kiểm được thì là lỗi, `hcodex exec` thoát khác 0
 ```
 
 | Tình huống | hcodex làm gì |
@@ -726,27 +768,65 @@ timeout_sec = 300   # quá giờ thì dừng lệnh (mặc định 300)
 | Lượt có đổi file, model trả lời xong | chạy `command` ở thư mục làm việc của phiên |
 | Lệnh thoát 0 | lượt kết thúc như thường, không thêm request nào |
 | Lệnh thoát khác 0 | model nhận một tin của harness: lệnh, mã thoát, 40 dòng cuối của stdout và stderr; lượt chạy tiếp |
-| Vẫn đỏ sau `max_rounds` lần | lượt kết thúc với câu trả lời cuối của model, người dùng thấy cảnh báo "still fails after N rounds" |
-| Lệnh quá `timeout_sec`, hoặc không khởi động được | không đổ lỗi cho model: cảnh báo cho người dùng, lượt kết thúc |
-| Lượt không đổi file nào | không chạy. Trong repo git: so `git status` (kèm cỡ và giờ sửa của từng file đang khác HEAD) và HEAD lúc đầu lượt với lúc cuối. Ngoài git: lượt có gọi tool thì coi như có thể đã đổi |
+| Vẫn đỏ sau `max_rounds` lần | lượt kết thúc với câu trả lời cuối của model, người dùng thấy cảnh báo "still fails after N rounds". Với `strict = true`: thêm một lỗi, lượt không tính là thành công |
+| Lệnh quá `timeout_sec`, hoặc không khởi động được | không đổ lỗi cho model: cảnh báo cho người dùng, lượt kết thúc. Với `strict = true`: là lỗi như dòng trên |
+| Lượt không đổi file nào | không chạy. Trong repo git: so `git status` và HEAD lúc đầu lượt với lúc cuối, kèm **nội dung** (sha1) của từng file đang khác HEAD. File trên 4 MB, hoặc khi một lần so đã đọc 64 MB, thì so cỡ và giờ sửa. Ngoài git: lượt có gọi tool thì coi như có thể đã đổi |
 | Sub-agent, phiên nội bộ (memory, review) | không chạy; thay đổi của sub-agent được kiểm ở cuối lượt của agent cha |
 
 - Tin gửi model dặn rõ: không sửa hay xoá test cho qua; lỗi có sẵn từ trước và ngoài phạm vi thì để
   nguyên, nói đó là lỗi nào rồi trả lời. Nó là tin của harness như nudge (`HcodexNudge`), không tính
   là lời người dùng khi nén lịch sử.
 - Lệnh chạy bằng quyền của người dùng, ngoài sandbox, giống hook: nó đến từ config, không đến từ model.
-  Đừng trỏ `command` vào script mà model sửa được nếu không tin model.
+  Nhưng **thứ nó chạy** thì khác: lệnh test chạy test của dự án, mà test là file model có thể vừa viết
+  trong chính lượt đó. Vậy cổng này không dành cho phiên mà sandbox là thứ giữ code của model ở trong:
+  bật cổng ở đó là cho code của model một lối ra ngoài sandbox. (Chạy lệnh của cổng trong sandbox của
+  phiên là hướng đúng, chưa làm: chưa thử được trên macOS và Linux từ máy này.)
+- `[verify_gate]` đọc được từ `.codex/config.toml` của một dự án **đã trust**, ngang quyền với MCP server
+  mà config dự án khai (cũng là lệnh chạy trên máy). Trust một repo lạ là cho nó cả hai.
+- Mặc định cổng chỉ **khuyên**: hết vòng mà còn đỏ, quá giờ hoặc không chạy được thì người dùng đọc cảnh
+  báo và lượt vẫn thành công. Script gọi `hcodex exec` muốn phân biệt "đã kiểm" với "chưa kiểm" thì đặt
+  `strict = true`: các kết thúc đó thành lỗi và `exec` thoát khác 0. Lượt khi đó là một lượt lỗi như mọi
+  lượt lỗi khác: câu trả lời của model vẫn được in ra, còn file của `-o` để trống, để script không lấy
+  nhầm một câu trả lời chưa kiểm.
+- Output của lệnh được giữ có trần: 64 KB cuối của mỗi luồng, model nhận 40 dòng (tối đa 4.000 ký tự)
+  cuối. Lệnh in hàng trăm MB không làm phình bộ nhớ. Lệnh đã thoát mà còn tiến trình con giữ pipe (một
+  server nó để lại) thì đọc thêm 2 giây rồi thôi, lượt không bị treo theo.
+- Sửa một file mà giữ nguyên cỡ và giờ sửa (công cụ ghi lại giờ cũ, hoặc hai lần ghi trong cùng một
+  tích tắc của hệ file) trước đây bị coi là không đổi gì và cổng không chạy. Giờ so theo nội dung.
 - Mỗi vòng đỏ tốn thêm ít nhất một request và thời gian chạy test.
 - Quá giờ, hoặc người dùng bấm Stop lúc lệnh đang chạy: dừng cả lệnh lẫn mọi tiến trình nó đẻ ra (job
   object trên Windows, process group trên Unix). Bản đầu chỉ dừng `cmd`/`sh`, nên `npm test` vẫn chạy
   ngầm (sửa 29/12/2026). Lệnh tự chạy xong thì server hay daemon nó để lại không bị đụng tới.
 - **Chưa đo:** cổng này có nâng tỉ lệ qua bài của model yếu hay không. Bộ test chỉ chứng minh cơ chế
-  (VG01–VG10 với provider giả, unit test của `hcodex_verify_gate`). Đo bật/tắt bằng model thật là việc
-  tiếp theo.
+  (VG01–VG14 với provider giả, unit test của `hcodex_verify_gate`). Đo bật/tắt bằng model thật là việc
+  tiếp theo. VG11–VG12: `strict`; VG13: lệnh in vài MB; VG14: sửa file giữ nguyên cỡ và giờ (01/01/2027).
 
 Code: `codex-rs/core/src/session/hcodex_verify_gate.rs`, móc trong `core/src/session/turn.rs`; config
 `VerifyGateToml` ở `codex-rs/config/src/types.rs`. Test: `scripts/harness-tests/test_verify_gate.py`,
 `hcodex_verify_gate_tests.rs`, `config_hcodex_tests.rs`.
+
+## Gọi tool không có thì được chỉ tool đang có, và `justification` thừa (01/01/2027)
+
+Hai kiểu ma sát đo được ở bench 30/12 (1.810 lượt hcodex qua một proxy), không phải lỗi của model
+mà là câu trả lời của harness không nói phải làm gì:
+
+| Đo được | Trước | Giờ |
+|---|---|---|
+| qwen3-coder-next gọi `read_file` 228 lần trong 86 lượt; minimax-m2.1 gọi `view_file` và `read_file` 44 lần trong 75 lượt | `unsupported call: read_file`, và model gọi lại đúng tool đó | Dòng đầu giữ nguyên, thêm dòng hai chỉ tool của phiên làm được việc đó, ví dụ: ``There is no `read_file` tool in this session. To read a file, run a command with `exec_command`: `cat <path>`, or `Get-Content <path>` in PowerShell.`` |
+| 239 lần bị từ chối vì gửi `justification` mà không xin quyền; 118 lần bị từ chối tiếp ngay sau đó | Lời từ chối mở đầu bằng cách xin `require_escalated`; model làm theo thì lại bị từ chối khi chính sách duyệt không cho xin | "Gửi lại đúng lệnh đó, bỏ `justification`" đứng trước; cách xin quyền chỉ còn là phần trong ngoặc |
+
+- Gợi ý theo bốn nhóm tên (đọc file, liệt kê và tìm, ghi và sửa file, chạy lệnh) trong
+  `core/src/tools/hcodex_unknown_tool.rs`. Tên không nằm trong danh sách thì không có gợi ý, câu trả
+  lời như cũ. Gợi ý chỉ nêu tool mà phiên **đang có** (`exec_command`, `shell_command` hoặc `shell`;
+  `apply_patch` cho nhóm ghi): phiên không có tool chạy lệnh thì không gợi ý chạy lệnh.
+- Chỉ áp dụng cho tên ở namespace mặc định; tool MCP gọi sai tên vẫn nhận câu của upstream.
+- `justification` vẫn bị từ chối như upstream (upstream có test cho việc đó); chỉ đổi lời khuyên.
+  Test upstream `unified_exec_rejects_justification_without_sandbox_permissions` được sửa theo câu mới.
+- **Chưa đo:** hai câu mới có làm số lần gọi lại giảm hay không. Cần chạy model thật.
+
+Code: `core/src/tools/hcodex_unknown_tool.rs`, một đoạn móc trong `core/src/tools/registry.rs`, câu
+trong `core/src/tools/handlers/mod.rs`. Test: `hcodex_unknown_tool_tests.rs` (nhóm `hcodex_unknown_tool`
+của `scripts/harness-unit-groups.txt`), suite `RQ31` và `RQ32`.
 
 ## Thử nghiệm: dòng meter sau mỗi bước tool (08/12/2026, tắt mặc định)
 
@@ -1349,6 +1429,92 @@ Mỗi test mới đều được xem **đỏ** khi bỏ bản sửa của nó.
   trước/sau**.
 - `cargo clippy` mới chạy cho lib và bin của các crate harness có sửa (trừ Fusebox và app): không còn lỗi; chưa chạy cho code test.
 
+## Rà toàn bộ source lần hai: harness, script, app (01/01/2027)
+
+Ba agent đọc độc lập ba vùng (lõi Rust của harness, script và bench, app), không kèm kết luận nào của
+người viết. Từng điểm được đối chiếu với code hoặc chạy thử trước khi sửa; điểm nào không xác nhận
+được thì không sửa và ghi ở cuối mục.
+
+**Lõi harness.** Chi tiết ở các mục riêng: cổng kiểm tra (`strict`, output có trần, so theo nội
+dung file, lời cảnh báo về sandbox), nudge (câu báo việc ở cuối dòng, lời hứa đang chờ người dùng,
+hai chỗ sửa), tool không có và `justification`.
+
+**Script và bench**
+
+| Thấy | Sửa |
+|---|---|
+| `check.py` của một bài treo (code model viết không bao giờ trả về): `run.py` ghi lượt đó là "runner error", **không tính vào tỉ lệ qua** và `--resume` chạy lại; `cross.py` và `ux.py` dừng cả lượt chạy bằng một traceback | checker quá giờ là một lượt **rớt**, lý do nằm trong `check_output`; checker và cây tiến trình của nó bị dừng, không chờ tiến trình con còn giữ pipe (`BN91`, `BN92`) |
+| `cross.py`: lỗi "harness đã sửa file của chính bài" là `SystemExit` ném trong một luồng của pool. Nó chỉ kết thúc luồng đó: các model khác chạy tiếp trên bài đã hỏng, và `summary.md` không được ghi | lý do dừng được giữ chung; mọi luồng xem trước mỗi lượt. Phần đã chạy vẫn được tổng kết, mã thoát 1, kèm dòng `--resume` (`BN93`) |
+| `cross.py`: lỗi của chính runner ở một model (không mở được chương trình…) kết thúc cả lượt chạy không có tổng kết | model đó dừng, các model khác chạy hết, lỗi được nêu ở cuối, mã thoát 1 (`BN94`) |
+| `cross.py`: sau khi hết giờ, chờ output của harness **không có hạn**; một tiến trình con sống sót giữ pipe là treo cả bench | chờ thêm 10 giây rồi thôi, như `run.py` |
+| `ux.py`: file ghi chú đặt tên bằng model id nguyên văn; `org/model:tag` là một thư mục không có, lượt đo xong rồi mới đổ | tên file chỉ còn chữ, số, `.`, `_`, `-` (`BN95`) |
+| `gen_stress_tasks.py`, `gen_feature_tasks.py`: tham số nào cũng ghi lại các bài đã commit, kể cả `--help` hay gõ nhầm `--verfy` | `--help` in cách dùng; tham số lạ in cách dùng và thoát 2; không ghi gì (`BN96`) |
+| `release-local.sh`: so phiên bản bằng phép "có chứa", `0.1.10` qua được kiểm tra của `0.1.1` | phiên bản phải là một **từ** trong dòng `--version` (`RL02`) |
+| `release-local.sh`: không có dòng checksum V8 cho nền tảng thì `grep` rỗng làm `set -e` kết thúc script trong im lặng, trước câu báo lỗi | câu báo lỗi là thứ kết thúc script |
+| `harness-smoke.sh`: binary truyền bằng đường dẫn tương đối không còn tìm thấy sau khi script `cd` vào thư mục tạm; `smoke-turns.txt` chỉ có chú thích làm script chết im lặng ở bước 5 | đường dẫn được tính từ nơi gọi; file không có dòng nào là "không có lượt nào" |
+| `harness-smoke.sh`, `hc-update-plugins.sh`: `sed 's/\x1b…'` không lọc được mã màu với `sed` của macOS | bash viết sẵn ký tự ESC (`$'…'`), `sed` nào cũng hiểu |
+| `harness-test.sh`: gọi thẳng `python3`, trên Windows có thể là bản giả của Microsoft Store | thử `python3`, không chạy được thì `python`, như `harness-unit.sh` |
+| `hc-update-plugins.sh --help`: `--help` bị coi là tên marketplace, script đi tiếp tới bước duyệt hook và chạy một lượt model | tham số mở đầu bằng `-` in cách dùng và thoát 2 |
+| `sync-upstream.sh`: `cp … && mv …` dưới `set -e`: chép hỏng (đĩa đầy) không dừng script, bước sau báo binary cũ là bản vừa cài | `put_binary`: bước nào hỏng thì báo và dừng |
+| `hcodex-install.ps1` chạy bằng `irm … \| iex` là chạy **trong phiên của người dùng**: `$ErrorActionPreference = "Stop"` ở lại suốt phiên đó, cùng mọi biến và hàm của script | cả script chạy trong một scope riêng (`& { … }`). Chạy thử bản cũ: sau khi cài, phiên còn `Stop`; bản mới: còn nguyên `Continue` (`IN31`) |
+| Bộ test chạy các file test trong nhiều luồng của một tiến trình; hai test cùng thay `sys.argv` và `sys.stdout` để gọi `main()` của một script thì đọc nhầm tham số của nhau, và test xong sau trả lại `sys.stdout` của test kia | `PROCESS_GLOBALS` (một khoá trong `harness_lib.py`) giữ quanh các đoạn đó |
+| `proxies/fusebox/src/usage/store_tests.rs`: năm test mở store với hạn giữ 90 ngày trên dữ liệu ghi ngày cố định; ba test đỏ từ 30/12/2026, test thứ tư từ 03/01/2027 | các test đó dùng `KEEP_FIXED_DATES` (36.600 ngày, mức cao nhất store nhận) |
+| Bài `subagents-fanout` của bench commit ngày 01/01 **không có `repo/`** ở mọi máy khác: ba file `access.log` của nó bị `.gitignore` (`*.log`) giấu nên không vào commit. Trên máy đã sinh ra chúng mọi test đều xanh; CI Linux đỏ ở `BN79` | ba file được thêm bằng `git add -f` (như `app.log` của bài `root-cause-from-logs`). `BN97`: file nào của một bài có trên đĩa mà không có trong git thì đỏ ngay trên máy viết |
+| `gen_feature_tasks.py` và `ux.py` mở đầu bằng `#!` nhưng commit không có quyền chạy (`SC02` đỏ) | đặt mode 100755 trong git |
+| Hai test mới của chính đợt này lấy trùng id `RQ22`, `RQ23` của hai test có sẵn; bộ test không thấy | đổi thành `RQ31`, `RQ32`. `SC23`: mỗi id là tên của đúng một test |
+| `HCODEX.md` (repo công khai) có tên host proxy của công ty và một user id thật | thay bằng mô tả và `<user_id>`. **Chỉ ở HEAD**: commit `6cf6d8aa37` trở đi trong lịch sử vẫn còn tên host |
+
+**App** (`hcodex-app/`)
+
+| Thấy | Sửa |
+|---|---|
+| Mở lại một phiên đang chờ duyệt: server hỏi lại đúng câu đó với cùng id, app vẽ **thêm** một thẻ | thẻ cũ được thay tại chỗ, không báo lại; câu trả lời đi cho lần hỏi sau |
+| app-server thoát giữa chừng: mọi request đang chờ treo mãi, nút và spinner chờ theo | mỗi request kết thúc bằng lỗi `<method>: app-server exited before it answered` |
+| Đổi workspace: tab Changes còn hiện diff của thư mục **cũ** cho tới khi diff mới đọc xong (hoặc mãi, nếu không đọc) | diff được giữ kèm thư mục nó thuộc về |
+| Phím tắt mở pane (⌘J, ⇧⌘D…) vẫn chạy khi một hộp hỏi của app đang mở: listener của app nghe phím trước hộp hỏi | hộp hỏi đang mở thì bỏ qua phím tắt |
+| Bấm chuột giữa vào một link web: webview tự tải trang đó trong cửa sổ của app | chuột giữa mở trình duyệt hệ thống như bấm thường |
+| Thinking chỉ hiện khi đã **xong**: app bỏ qua `item/reasoning/summaryTextDelta` (bench UX 30/12: 2.659 sự kiện như vậy trong 68 lượt) | dòng Thinking hiện ngay từ chữ đầu và dài dần; khi xong lấy bản tóm tắt cuối |
+
+**Kiểm** (máy bàn Windows, 01/01/2027, bản debug build từ cây này):
+
+| Gì | Kết quả |
+|---|---|
+| `codex-core --lib`, các nhóm cổng kiểm tra, nudge, tool không có, schema của config, `hcodex_tests` | 91 xanh |
+| Bộ harness trên binary đó (`scripts/harness-tests/run.py`) | 408 xanh, 0 đỏ, 1 khoảng trống đã biết (`MD16`), 14 test bỏ qua vì chỉ chạy được ngoài Windows |
+| App: `tsc` nguồn (kèm `--noUnusedLocals --noUnusedParameters`), `tsc -p tests`, vitest | sạch; 52 file, 2.721 test xanh |
+| Fusebox: `cargo test --locked` | 1.114 xanh, 13 bỏ qua |
+| Chấm lại quy tắc nudge trên 1.810 câu trả lời đã ghi | bảng ở mục nudge |
+
+**Chưa kiểm:**
+
+- Phần Rust chưa build trên macOS và Linux (có một dòng `#[cfg(not(windows))]` mới trong
+  `hcodex_verify_gate.rs`). Nhóm `codex-core --test all` (test tích hợp của nudge) chưa chạy ở máy này:
+  C: còn 8 GB, build đó cần vài GB. Test upstream `unified_exec_rejects_justification_without_sandbox_permissions`
+  không chạy được trên Windows; chuỗi nó mong đợi đã được so khớp với chuỗi trong code bằng script.
+- Chưa có lượt nào với model thật: câu nhắc mới, gợi ý tool, `strict` mới chỉ chạy với provider giả.
+- App chưa mở thử bằng tay sau sáu chỗ sửa; chỉ có unit test.
+- CI của `a20c73260c` (commit trước đợt này) đỏ ở ba job: test ngày tháng của Fusebox và `BN79` (cả hai đã
+  sửa ở trên), còn job build Linux thì máy chạy của GitHub mất kết nối giữa chừng, không có log. Lần chạy
+  sau mới biết job đó có tự qua không.
+
+**Đã xem và không đổi**
+
+- Lời nhắc khi model dán patch thành chữ, khối `<think>…</think>` dính vào câu trả lời: 0 lần trong
+  1.810 câu trả lời đã ghi của bench 30/12. Chưa có bằng chứng thì chưa sửa.
+- `apply_patch`: tiêu đề hunk kiểu unified diff bị bỏ qua (có chủ đích, đã ghi ở mục 20/12); rủi ro
+  sửa nhầm chỗ khi các dòng cũ lặp lại trong file vẫn còn.
+- Cổng kiểm tra vẫn chạy ngoài sandbox và vẫn đọc được từ config của dự án đã trust: ghi rõ ở mục của
+  nó, chưa đổi hành vi.
+- `hc-approve-hooks.sh` duyệt **mọi** hook chưa được duyệt của thư mục, kể cả hook do config của dự án
+  khai chứ không riêng hook của plugin. Nó in ra từng hook trước khi ghi; trong repo lạ nên chạy
+  `--dry-run` trước.
+- App, để bàn trước khi làm vì là thay đổi giao diện: tin vừa gửi chưa hiện cho tới khi server trả về,
+  dòng đang chờ duyệt ghi "running…", nhiều thẻ xin phép cho một việc nhỏ, đổi workspace tắt shell của
+  terminal không hỏi, mỗi delta phân tích lại mọi diff, thẻ lệnh bỏ qua `cwd` và các lựa chọn server đưa,
+  steer bằng model của provider khác, tab terminal chết sau `exit`.
+- App, về bảo mật (chưa đổi): `csp: null`, không có danh sách lệnh Tauri được phép trong
+  `src-tauri/build.rs`, iframe của pane Browser có `allow-scripts allow-same-origin`.
+
 ## Đo lại với prompt đầy đủ, và dòng context mất dấu cách (12/12/2026)
 
 Đo lại 7 model trên bản có system prompt đầy đủ (chi tiết:
@@ -1487,7 +1653,7 @@ Running/Finished với badge Failed. Hai điều rút ra:
 |---|---|
 | hcodex | `install.ps1` của release → `%USERPROFILE%\.hcodex\bin` (0.1.3). Khi `hcodex.exe` đang chạy (app-server của app) thì installer rename nó thành `.old` rồi mới ghi |
 | Config, skill, role | Gói trên Mac: `cd ~/.hcodex && tar -chzf ~/hcodex-config.tgz config.toml *.config.toml AGENTS.md hooks.json agents skills rules provider-credentials jira.env proxy`, giải nén vào `%USERPROFILE%\.hcodex`, rồi đổi `/Users/you/` → `C:/Users/<user>/`; riêng `~/.cargo/bin/hcodex` → `.hcodex/bin/hcodex.exe`, `uvx` → `uvx.exe`. Dấu `/` dùng được trong TOML và trong lệnh của Windows |
-| Provider | `cliproxy.acbs.tech` bị chặn từ mạng nhà (TCP 443 timeout). Dùng **Fusebox cài trên Windows** (`%LOCALAPPDATA%\Fusebox\fusebox.exe`, config `%USERPROFILE%\.fusebox\config.yaml`, cùng cổng 8317) nên provider `hibox` trong config dùng y nguyên; account của Fusebox là file JSON trong `~/.fusebox`, login bằng `fusebox --config ... login <provider>`, xoá account = xoá file |
+| Provider | Proxy của công ty bị chặn từ mạng nhà (TCP 443 timeout). Dùng **Fusebox cài trên Windows** (`%LOCALAPPDATA%\Fusebox\fusebox.exe`, config `%USERPROFILE%\.fusebox\config.yaml`, cùng cổng 8317) nên provider `hibox` trong config dùng y nguyên; account của Fusebox là file JSON trong `~/.fusebox`, login bằng `fusebox --config ... login <provider>`, xoá account = xoá file |
 | Build app | Cần Visual Studio Build Tools 2022 (workload C++, cài bằng `winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`, ~4 GB trên C:) và toolchain `stable-x86_64-pc-windows-msvc` pin riêng cho `hcodex-app/src-tauri` (`rustup override set`). Vỏ Tauri compile ~3 phút, `pnpm tauri build` ra `…/release/bundle/nsis/hcodex_0.1.0_x64-setup.exe` |
 | App trên Windows | Terminal mở PowerShell; Changes/Files chạy script qua `C:/Program Files/Git/bin/bash.exe` (Git for Windows). `command/exec` của app-server **không tìm được program viết bằng dấu `\`**, phải dùng `/`; `bash.exe` theo PATH có thể trúng launcher WSL nên dùng đường dẫn tuyệt đối. Trang Proxies không có trên Windows: sidebar ẩn nó vì start/stop là job launchd. Từ 26/12/2026 `bash.exe` được tìm ở 4 chỗ cài quen thuộc, xem "Rà app để build và dùng được trên Windows và macOS" |
 | Smoke | `CODEX_BIN=… node scripts/smoke-fs-process.mjs` qua hết trên Windows (fs/*, PTY PowerShell, resize, kill) |
@@ -2490,8 +2656,8 @@ ROOT=$(cat ~/.openviking/root.key); OV=http://127.0.0.1:1933
 curl -s -X POST $OV/api/v1/admin/accounts -H "Authorization: Bearer $ROOT" \
   -H 'Content-Type: application/json' -d '{"account_id":"default"}'        # đã có → ALREADY_EXISTS, bỏ qua
 curl -s -X POST $OV/api/v1/admin/accounts/default/users -H "Authorization: Bearer $ROOT" \
-  -H 'Content-Type: application/json' -d '{"user_id":"hiep2","role":"user"}' # trả về "user_key"
-curl -s -X POST $OV/api/v1/admin/accounts/default/users/hiep2/key -H "Authorization: Bearer $ROOT"  # cấp lại key
+  -H 'Content-Type: application/json' -d '{"user_id":"<user_id>","role":"user"}' # trả về "user_key"
+curl -s -X POST $OV/api/v1/admin/accounts/default/users/<user_id>/key -H "Authorization: Bearer $ROOT"  # cấp lại key
 ```
 
 Người nhận chỉ cần `~/.openviking/ovcli.conf` `{"url":"http://<host>:1933","api_key":"<key>"}`

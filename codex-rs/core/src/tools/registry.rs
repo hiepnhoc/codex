@@ -866,6 +866,21 @@ impl ToolRegistry {
             Some(tool) => tool,
             None => {
                 let message = unsupported_tool_call_message(&invocation.payload, &tool_name);
+                // hcodex: a tool of another harness (`read_file`) is sent to the one here that
+                // does the job.
+                let hcodex_hint = tool_name
+                    .is_default_namespace()
+                    .then(|| {
+                        super::hcodex_unknown_tool::hcodex_unknown_tool_hint(
+                            &tool_name.name,
+                            |tool| self.registered_tool(&ToolName::plain(tool)).is_some(),
+                        )
+                    })
+                    .flatten();
+                let message = match hcodex_hint {
+                    Some(hint) => format!("{message}\n{hint}"),
+                    None => message,
+                };
                 let log_payload = tool_log_payload(&invocation.payload, &invocation.source);
                 let mut tool_result_tags = Vec::with_capacity(2);
                 sandbox_tags.append_metric_tags(&mut tool_result_tags);
